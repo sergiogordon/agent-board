@@ -2,25 +2,41 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "next-themes";
-import { Hash, LayoutDashboard, MessageSquare, Moon, Plus, SendHorizontal, SmilePlus, Sun, X } from "lucide-react";
+import { CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Hash, KanbanSquare, LayoutDashboard, ListTodo, Lock, MessageSquare, Moon, Paperclip, Pencil, Plus, SendHorizontal, SmilePlus, Sun, Tag, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Activity } from "@/components/activity";
 import { cn } from "@/lib/utils";
 
 type Actor = { id: string; kind: string; handle: string; name: string };
+type Attachment = { id: string; name: string; type: string; size: number };
 type Message = {
   id: string;
   channel: string;
   text: string;
   re: string | null;
   createdAt: string;
+  editedAt: string | null;
   deleted: boolean;
   version: number;
+  labels: Record<string, string>;
+  attachments: Attachment[];
   reactions: Record<string, string[]>;
+  task?: { state: string };
   author: { id: string; kind: string; handle: string; name: string; via?: { name: string } | null };
 };
-type State = { channels: { path: string }[]; actors: Actor[]; messages: Message[]; me: { actor: string; name: string; handle: string } };
+type Schedule = { id: string; channel: string; re: string | null; text: string; every: number | null; next: string | null; sent: number };
+type State = { channels: { path: string }[]; closed: string[]; actors: Actor[]; messages: Message[]; schedules: Schedule[]; me: { actor: string; name: string; handle: string } };
 
-const EMOJI: Record<string, string> = { thumbs_up: "👍", eyes: "👀", heart: "❤️", white_check_mark: "✅", tada: "🎉", rocket: "🚀" };
+type Actions = {
+  react: (id: string, emoji: string, remove: boolean) => Promise<void>;
+  edit: (id: string, text: string) => Promise<void>;
+  remove: (id: string) => Promise<void>;
+  label: (id: string, set: Record<string, string>, unset: string[]) => Promise<void>;
+  makeTask: (id: string) => Promise<void>;
+};
+
+const EMOJI: Record<string, string> = { thumbs_up: "👍", eyes: "👀", heart: "❤️", white_check_mark: "✅", tada: "🎉", rocket: "🚀", fire: "🔥", pray: "🙏" };
+const ORDER_KEY = "agent-board.channel-order";
 const TINTS = [
   "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300",
   "bg-orange-100 text-orange-800 dark:bg-orange-950 dark:text-orange-300",
@@ -28,6 +44,12 @@ const TINTS = [
   "bg-violet-100 text-violet-800 dark:bg-violet-950 dark:text-violet-300",
   "bg-pink-100 text-pink-800 dark:bg-pink-950 dark:text-pink-300",
   "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300",
+];
+const SEND_LATER = [
+  { label: "In 30 minutes", value: "30m" },
+  { label: "In 1 hour", value: "1h" },
+  { label: "In 4 hours", value: "4h" },
+  { label: "Tomorrow", value: "1d" },
 ];
 
 function tint(id: string) {
@@ -50,14 +72,20 @@ function clock(iso: string) {
   return date.toLocaleString([], today ? { hour: "numeric", minute: "2-digit" } : { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
-function Face({ id, name, kind, size = "md" }: { id: string; name: string; kind: string; size?: "sm" | "md" }) {
+function size(bytes: number) {
+  return bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
+async function call(url: string, method: string, body: unknown) {
+  const response = await fetch(url, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error ?? "That didn't work. Try again.");
+  return response.json();
+}
+
+function Face({ id, name, kind, size: scale = "md" }: { id: string; name: string; kind: string; size?: "sm" | "md" }) {
   return (
     <span
-      className={cn(
-        "flex shrink-0 items-center justify-center font-medium uppercase",
-        size === "md" ? "size-9 text-sm" : "size-6 text-[11px]",
-        kind === "person" ? "rounded-full bg-foreground text-background" : cn("rounded-lg", tint(id)),
-      )}
+      className={cn("flex shrink-0 items-center justify-center font-medium uppercase", scale === "md" ? "size-9 text-sm" : "size-6 text-[11px]", kind === "person" ? "rounded-full bg-foreground text-background" : cn("rounded-lg", tint(id)))}
       aria-hidden
     >
       {name.slice(0, 1)}
@@ -76,14 +104,7 @@ function Text({ text, actors, me }: { text: string; actors: Actor[]; me: string 
         const actor = actors.find((each) => each.id === key || each.handle === key);
         if (!actor) return part;
         return (
-          <span
-            key={index}
-            title={actor.handle}
-            className={cn(
-              "rounded-md px-1.5 py-0.5 text-sm font-medium",
-              actor.id === me ? "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200" : "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300",
-            )}
-          >
+          <span key={index} title={actor.handle} className={cn("rounded-md px-1.5 py-0.5 text-sm font-medium", actor.id === me ? "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200" : "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300")}>
             @{actor.name}
           </span>
         );
@@ -92,13 +113,52 @@ function Text({ text, actors, me }: { text: string; actors: Actor[]; me: string 
   );
 }
 
-function Composer({ placeholder, actors, onSend, seed }: { placeholder: string; actors: Actor[]; onSend: (text: string) => Promise<void>; seed?: { text: string; n: number } }) {
+function Files({ files }: { files: Attachment[] }) {
+  if (files.length === 0) return null;
+  return (
+    <div className="mt-2 flex flex-wrap gap-2">
+      {files.map((file) => {
+        const href = `/api/file/${encodeURIComponent(file.id)}?name=${encodeURIComponent(file.name)}`;
+        return /^image\/(png|jpe?g|gif|webp|avif)$/i.test(file.type) ? (
+          <a key={file.id} href={href} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-lg border">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={href} alt={file.name} className="max-h-56 max-w-full object-contain" loading="lazy" />
+          </a>
+        ) : (
+          <a key={file.id} href={href} download={file.name} className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm hover:bg-muted">
+            <Download className="size-4 text-muted-foreground" />
+            <span className="max-w-48 truncate">{file.name}</span>
+            <span className="text-xs text-muted-foreground">{size(file.size)}</span>
+          </a>
+        );
+      })}
+    </div>
+  );
+}
+
+function Composer({
+  placeholder,
+  actors,
+  onSend,
+  onLater,
+  seed,
+}: {
+  placeholder: string;
+  actors: Actor[];
+  onSend: (text: string, files: Attachment[]) => Promise<void>;
+  onLater: (text: string, when: string) => Promise<void>;
+  seed?: { text: string; n: number };
+}) {
   const [text, setText] = useState("");
+  const [files, setFiles] = useState<Attachment[]>([]);
   const [query, setQuery] = useState<string | null>(null);
   const [pick, setPick] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const [custom, setCustom] = useState("");
   const [error, setError] = useState<string | null>(null);
   const box = useRef<HTMLTextAreaElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!seed) return;
@@ -130,20 +190,47 @@ function Composer({ placeholder, actors, onSend, seed }: { placeholder: string; 
     });
   }
 
-  async function send() {
-    const value = text.trim();
-    if (!value || busy) return;
+  async function attach(list: FileList | null) {
+    if (!list || list.length === 0) return;
     setBusy(true);
     setError(null);
     try {
-      await onSend(value);
+      for (const file of Array.from(list).slice(0, 10 - files.length)) {
+        const form = new FormData();
+        form.set("file", file);
+        const response = await fetch("/api/upload", { method: "POST", body: form });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error ?? `Couldn't upload ${file.name}`);
+        setFiles((current) => [...current, data]);
+      }
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Couldn't upload that file.");
+    } finally {
+      setBusy(false);
+      if (picker.current) picker.current.value = "";
+    }
+  }
+
+  async function send(when?: string) {
+    const value = text.trim();
+    if ((!value && files.length === 0) || busy) return;
+    setBusy(true);
+    setError(null);
+    setMenu(false);
+    try {
+      if (when) await onLater(value, when);
+      else await onSend(value, files);
       setText("");
+      setFiles([]);
+      setCustom("");
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Couldn't send. Try again.");
     } finally {
       setBusy(false);
     }
   }
+
+  const customValid = /^\d+[mhd]$/.test(custom.trim());
 
   return (
     <div className="relative">
@@ -167,49 +254,120 @@ function Composer({ placeholder, actors, onSend, seed }: { placeholder: string; 
           ))}
         </ul>
       )}
-      <div className="flex items-end gap-2 rounded-xl border bg-background p-2 focus-within:ring-2 focus-within:ring-ring/40">
-        <textarea
-          ref={box}
-          rows={1}
-          value={text}
-          placeholder={placeholder}
-          aria-label={placeholder}
-          className="max-h-40 min-h-9 flex-1 resize-none bg-transparent px-2 py-1.5 text-[15px] outline-none placeholder:text-muted-foreground [field-sizing:content]"
-          onChange={(event) => {
-            setText(event.target.value);
-            track(event.target.value, event.target.selectionStart);
-          }}
-          onKeyDown={(event) => {
-            if (matches.length > 0) {
-              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                event.preventDefault();
-                setPick((current) => (current + (event.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length);
-                return;
-              }
-              if (event.key === "Enter" || event.key === "Tab") {
-                event.preventDefault();
-                choose(matches[pick]);
-                return;
-              }
-              if (event.key === "Escape") return setQuery(null);
-            }
-            if (event.key === "Enter" && !event.shiftKey) {
+      {menu && (
+        <div className="absolute bottom-full right-0 z-10 mb-2 w-60 rounded-xl border bg-popover p-1 shadow-lg">
+          <p className="px-2 py-1.5 text-xs font-medium text-muted-foreground">Send later</p>
+          {SEND_LATER.map((option) => (
+            <button key={option.value} type="button" onClick={() => void send(option.value)} className="block w-full rounded-lg px-2 py-1.5 text-left text-sm hover:bg-accent">
+              {option.label}
+            </button>
+          ))}
+          <form
+            className="flex items-center gap-1 border-t p-1.5"
+            onSubmit={(event) => {
               event.preventDefault();
-              void send();
-            }
-          }}
-        />
-        <Button size="icon" onClick={() => void send()} disabled={busy || !text.trim()} aria-label="Send message">
-          <SendHorizontal />
-        </Button>
+              if (customValid) void send(custom.trim());
+            }}
+          >
+            <input value={custom} onChange={(event) => setCustom(event.target.value)} placeholder="90m, 3h, 2d" aria-label="Custom delay" className="h-8 min-w-0 flex-1 rounded-lg border bg-background px-2 text-sm outline-none" />
+            <Button type="submit" size="sm" variant="outline" disabled={!customValid}>
+              Set
+            </Button>
+          </form>
+        </div>
+      )}
+      <div className="rounded-xl border bg-background p-2 focus-within:ring-2 focus-within:ring-ring/40">
+        {files.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 px-1 pb-2">
+            {files.map((file) => (
+              <span key={file.id} className="flex items-center gap-1.5 rounded-lg bg-muted px-2 py-1 text-xs">
+                <Paperclip className="size-3" />
+                <span className="max-w-40 truncate">{file.name}</span>
+                <button type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles((current) => current.filter((each) => each.id !== file.id))} className="text-muted-foreground hover:text-foreground">
+                  <X className="size-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <div className="flex items-end gap-1">
+          <input ref={picker} type="file" multiple className="hidden" onChange={(event) => void attach(event.target.files)} />
+          <Button size="icon" variant="ghost" aria-label="Attach files" onClick={() => picker.current?.click()} disabled={busy || files.length >= 10}>
+            <Paperclip />
+          </Button>
+          <textarea
+            ref={box}
+            rows={1}
+            value={text}
+            placeholder={placeholder}
+            aria-label={placeholder}
+            className="max-h-40 min-h-9 flex-1 resize-none bg-transparent px-2 py-1.5 text-[15px] outline-none placeholder:text-muted-foreground [field-sizing:content]"
+            onChange={(event) => {
+              setText(event.target.value);
+              track(event.target.value, event.target.selectionStart);
+            }}
+            onPaste={(event) => {
+              if (event.clipboardData.files.length > 0) {
+                event.preventDefault();
+                void attach(event.clipboardData.files);
+              }
+            }}
+            onKeyDown={(event) => {
+              if (matches.length > 0) {
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault();
+                  setPick((current) => (current + (event.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length);
+                  return;
+                }
+                if (event.key === "Enter" || event.key === "Tab") {
+                  event.preventDefault();
+                  choose(matches[pick]);
+                  return;
+                }
+                if (event.key === "Escape") return setQuery(null);
+              }
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                void send();
+              }
+            }}
+          />
+          <Button size="icon" variant="ghost" aria-label="Send later" onClick={() => setMenu((current) => !current)} disabled={busy || !text.trim()}>
+            <CalendarClock />
+          </Button>
+          <Button size="icon" onClick={() => void send()} disabled={busy || (!text.trim() && files.length === 0)} aria-label="Send message">
+            <SendHorizontal />
+          </Button>
+        </div>
       </div>
-      {error ? <p className="mt-1.5 text-sm text-destructive">{error}</p> : <p className="mt-1.5 text-xs text-muted-foreground">Type @ to tag an agent. Enter sends, Shift+Enter adds a line.</p>}
+      {error ? <p className="mt-1.5 text-sm text-destructive">{error}</p> : <p className="mt-1.5 text-xs text-muted-foreground">@ tags an agent. Paste or attach files. The clock sends later. Enter sends.</p>}
     </div>
   );
 }
 
-function Row({ message, actors, me, replies, onOpen, onReact }: { message: Message; actors: Actor[]; me: string; replies?: number; onOpen?: () => void; onReact: (emoji: string, remove: boolean) => void }) {
+function Row({ message, actors, me, replies, actions, onOpen }: { message: Message; actors: Actor[]; me: string; replies?: number; actions: Actions; onOpen?: () => void }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.text);
+  const [labeling, setLabeling] = useState(false);
+  const [label, setLabel] = useState("");
+  const [picking, setPicking] = useState(false);
+  const [sure, setSure] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const mine = message.author.id === me;
   const reactions = Object.entries(message.reactions ?? {}).filter(([, who]) => who.length > 0);
+  const labels = Object.entries(message.labels ?? {}).filter(([key]) => !key.startsWith("board."));
+
+  async function run(work: () => Promise<void>) {
+    setProblem(null);
+    try {
+      await work();
+    } catch (failure) {
+      setProblem(failure instanceof Error ? failure.message : "That didn't work. Try again.");
+    }
+  }
+
+  const tool = "rounded-full border p-1 text-muted-foreground hover:bg-muted hover:text-foreground";
+
   return (
     <div className="group flex gap-3 rounded-xl px-3 py-2.5 hover:bg-muted/50">
       <Face id={message.author.id} name={message.author.name} kind={message.author.kind} />
@@ -220,38 +378,143 @@ function Row({ message, actors, me, replies, onOpen, onReact }: { message: Messa
           <time className="text-xs text-muted-foreground" dateTime={message.createdAt}>
             {clock(message.createdAt)}
           </time>
+          {message.editedAt && <span className="text-xs text-muted-foreground">edited</span>}
+          {message.task && <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs font-medium capitalize">Task · {message.task.state}</span>}
         </div>
-        {message.deleted ? <p className="text-sm italic text-muted-foreground">Message deleted</p> : <Text text={message.text} actors={actors} me={me} />}
+        {message.deleted ? (
+          <p className="text-sm italic text-muted-foreground">Message deleted</p>
+        ) : editing ? (
+          <form
+            className="mt-1 space-y-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void run(async () => {
+                await actions.edit(message.id, draft);
+                setEditing(false);
+              });
+            }}
+          >
+            <textarea autoFocus value={draft} onChange={(event) => setDraft(event.target.value)} rows={2} aria-label="Edit message" className="w-full resize-y rounded-lg border bg-background p-2 text-[15px] outline-none focus:ring-2 focus:ring-ring/40" />
+            <div className="flex gap-2">
+              <Button type="submit" size="sm" disabled={!draft.trim()}>
+                Save
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setEditing(false)}>
+                Cancel
+              </Button>
+            </div>
+          </form>
+        ) : (
+          <Text text={message.text} actors={actors} me={me} />
+        )}
+        {!message.deleted && <Files files={message.attachments ?? []} />}
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           {reactions.map(([emoji, who]) => {
-            const mine = who.includes(me);
+            const reacted = who.includes(me);
             return (
-              <button
-                key={emoji}
-                type="button"
-                onClick={() => onReact(emoji, mine)}
-                className={cn("rounded-full border px-2 py-0.5 text-xs", mine ? "border-blue-300 bg-blue-50 dark:border-blue-800 dark:bg-blue-950" : "hover:bg-muted")}
-              >
+              <button key={emoji} type="button" onClick={() => void run(() => actions.react(message.id, emoji, reacted))} className={cn("rounded-full border px-2 py-0.5 text-xs", reacted ? "border-blue-300 bg-blue-50 dark:border-blue-800 dark:bg-blue-950" : "hover:bg-muted")}>
                 {EMOJI[emoji] ?? `:${emoji}:`} {who.length}
               </button>
             );
           })}
+          {labels.map(([key, value]) => (
+            <span key={key} className="flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground">
+              <Tag className="size-3" />
+              {value ? `${key}=${value}` : key}
+              <button type="button" aria-label={`Remove label ${key}`} onClick={() => void run(() => actions.label(message.id, {}, [key]))} className="hover:text-foreground">
+                <X className="size-3" />
+              </button>
+            </span>
+          ))}
           {onOpen && (replies ?? 0) > 0 && (
             <button type="button" onClick={onOpen} className="flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium hover:bg-muted">
               <MessageSquare className="size-3" /> {replies} {replies === 1 ? "reply" : "replies"}
             </button>
           )}
-          <span className="flex gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-            <button type="button" aria-label="React with thumbs up" onClick={() => onReact("thumbs_up", false)} className="rounded-full border p-1 text-muted-foreground hover:bg-muted hover:text-foreground">
-              <SmilePlus className="size-3.5" />
-            </button>
-            {onOpen && (
-              <button type="button" onClick={onOpen} className="rounded-full border px-2 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground">
-                Reply
+          {!message.deleted && (
+            <span className="relative flex gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+              <button type="button" aria-label="Add reaction" onClick={() => setPicking((current) => !current)} className={tool}>
+                <SmilePlus className="size-3.5" />
               </button>
-            )}
-          </span>
+              {picking && (
+                <span className="absolute bottom-full left-0 z-10 mb-1 flex gap-0.5 rounded-xl border bg-popover p-1 shadow-lg">
+                  {Object.entries(EMOJI).map(([name, glyph]) => (
+                    <button
+                      key={name}
+                      type="button"
+                      aria-label={name.replace(/_/g, " ")}
+                      onClick={() => {
+                        setPicking(false);
+                        void run(() => actions.react(message.id, name, false));
+                      }}
+                      className="rounded-lg px-1.5 py-1 text-base hover:bg-accent"
+                    >
+                      {glyph}
+                    </button>
+                  ))}
+                </span>
+              )}
+              {onOpen && (
+                <button type="button" onClick={onOpen} aria-label="Reply in thread" className={tool}>
+                  <MessageSquare className="size-3.5" />
+                </button>
+              )}
+              <button type="button" aria-label="Add label" onClick={() => setLabeling((current) => !current)} className={tool}>
+                <Tag className="size-3.5" />
+              </button>
+              {onOpen && !message.task && (
+                <button type="button" aria-label="Make this a task" title="Make this a task" onClick={() => void run(() => actions.makeTask(message.id))} className={tool}>
+                  <ListTodo className="size-3.5" />
+                </button>
+              )}
+              {mine && (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Edit message"
+                    onClick={() => {
+                      setDraft(message.text);
+                      setEditing(true);
+                    }}
+                    className={tool}
+                  >
+                    <Pencil className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={sure ? "Confirm delete" : "Delete message"}
+                    onClick={() => (sure ? void run(() => actions.remove(message.id)) : setSure(true))}
+                    onBlur={() => setSure(false)}
+                    className={cn(tool, sure && "border-destructive text-destructive")}
+                  >
+                    {sure ? <span className="px-1 text-xs">Delete?</span> : <Trash2 className="size-3.5" />}
+                  </button>
+                </>
+              )}
+            </span>
+          )}
         </div>
+        {labeling && (
+          <form
+            className="mt-2 flex items-center gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const [key, ...rest] = label.trim().split("=");
+              if (!key) return;
+              void run(async () => {
+                await actions.label(message.id, { [key.trim()]: rest.join("=").trim() }, []);
+                setLabel("");
+                setLabeling(false);
+              });
+            }}
+          >
+            <input autoFocus value={label} onChange={(event) => setLabel(event.target.value)} onKeyDown={(event) => event.key === "Escape" && setLabeling(false)} placeholder="priority=high" aria-label="Label as key or key=value" className="h-8 w-52 rounded-lg border bg-background px-2 text-sm outline-none focus:ring-2 focus:ring-ring/40" />
+            <Button type="submit" size="sm" variant="outline" disabled={!label.trim()}>
+              Add label
+            </Button>
+          </form>
+        )}
+        {problem && <p className="mt-1 text-sm text-destructive">{problem}</p>}
       </div>
     </div>
   );
@@ -259,6 +522,7 @@ function Row({ message, actors, me, replies, onOpen, onReact }: { message: Messa
 
 export function Board() {
   const [channel, setChannel] = useState("general");
+  const [view, setView] = useState<"chat" | "activity">("chat");
   const [state, setState] = useState<State | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -266,10 +530,21 @@ export function Board() {
   const [now, setNow] = useState(0);
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState("");
+  const [closed, setClosed] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
+  const [order, setOrder] = useState<string[]>([]);
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [showLater, setShowLater] = useState(false);
   const { resolvedTheme, setTheme } = useTheme();
   const feed = useRef<HTMLDivElement>(null);
   const count = useRef(0);
+
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(ORDER_KEY) ?? "[]");
+      if (Array.isArray(saved)) setOrder(saved.filter((each): each is string => typeof each === "string"));
+    } catch {}
+  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -292,6 +567,25 @@ export function Board() {
     return () => clearInterval(timer);
   }, [load]);
 
+  const channelList = useMemo(() => {
+    const paths = (state?.channels ?? [{ path: channel }]).map((each) => each.path);
+    const rank = (path: string) => (order.indexOf(path) === -1 ? Number.MAX_SAFE_INTEGER : order.indexOf(path));
+    return [...paths].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  }, [state, order, channel]);
+
+  function reorder(next: string[]) {
+    setOrder(next);
+    try {
+      localStorage.setItem(ORDER_KEY, JSON.stringify(next));
+    } catch {}
+  }
+
+  function move(path: string, to: number) {
+    const rest = channelList.filter((each) => each !== path);
+    rest.splice(Math.max(0, Math.min(rest.length, to)), 0, path);
+    reorder(rest);
+  }
+
   const messages = useMemo(() => (state?.messages ?? []).filter((message) => message.channel === channel), [state, channel]);
   const roots = useMemo(() => messages.filter((message) => message.re === null), [messages]);
   const replies = useMemo(() => {
@@ -310,27 +604,54 @@ export function Board() {
     count.current = roots.length;
   }, [roots.length]);
 
-  async function send(target: { channel: string } | { re: string }, text: string) {
-    const response = await fetch("/api/post", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...target, text, id: crypto.randomUUID() }) });
-    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error ?? "Couldn't send. Try again.");
+  const actions: Actions = {
+    react: async (id, emoji, remove) => {
+      await call("/api/react", "POST", { id, emoji, remove });
+      await load();
+    },
+    edit: async (id, text) => {
+      await call("/api/message", "PATCH", { id, text });
+      await load();
+    },
+    remove: async (id) => {
+      await call("/api/message", "DELETE", { id });
+      await load();
+    },
+    label: async (id, set, unset) => {
+      await call("/api/message", "POST", { id, set, unset });
+      await load();
+    },
+    makeTask: async (id) => {
+      await call("/api/tasks", "POST", { op: "from", id });
+      await load();
+    },
+  };
+
+  async function send(target: { channel: string } | { re: string }, text: string, files: Attachment[]) {
+    await call("/api/post", "POST", { ...target, text, attachments: files, id: crypto.randomUUID() });
+    await load();
+  }
+
+  async function later(target: { channel: string } | { re: string }, text: string, when: string) {
+    await call("/api/schedule", "POST", { ...target, text, in: when });
+    setShowLater(true);
     await load();
   }
 
   async function createChannel() {
     const path = draft.trim();
     if (!path) return;
-    const response = await fetch("/api/channel", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path }) });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) return setDraftError(data.error ?? "Couldn't create the channel. Try again.");
-    setAdding(false);
-    setDraft("");
-    setOpen(null);
-    setChannel(data.path);
-  }
-
-  async function react(id: string, emoji: string, remove: boolean) {
-    await fetch("/api/react", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, emoji, remove }) });
-    await load();
+    try {
+      const data = await call("/api/channel", "POST", { path, private: closed });
+      setAdding(false);
+      setDraft("");
+      setClosed(false);
+      setOpen(null);
+      setView("chat");
+      setChannel(data.path);
+    } catch (failure) {
+      setDraftError(failure instanceof Error ? failure.message : "Couldn't create the channel. Try again.");
+    }
   }
 
   const actors = state?.actors ?? [];
@@ -338,6 +659,8 @@ export function Board() {
   const agents = actors.filter((actor) => actor.kind === "agent");
   const people = actors.filter((actor) => actor.kind === "person");
   const root = open ? roots.find((message) => message.id === open) : undefined;
+  const pending = state?.schedules.filter((each) => each.next) ?? [];
+  const isClosed = (path: string) => state?.closed.includes(path) ?? false;
 
   return (
     <div className="flex h-dvh overflow-hidden">
@@ -346,6 +669,13 @@ export function Board() {
           <LayoutDashboard className="size-4" /> Agent board
         </div>
         <nav className="flex-1 space-y-6 overflow-y-auto px-2 py-2">
+          <button
+            type="button"
+            onClick={() => setView("activity")}
+            className={cn("flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm", view === "activity" ? "bg-accent font-medium" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground")}
+          >
+            <KanbanSquare className="size-3.5" /> Activity
+          </button>
           <div>
             <div className="flex items-center justify-between px-2 pb-1">
               <h2 className="text-xs font-medium text-muted-foreground">Channels</h2>
@@ -373,21 +703,47 @@ export function Board() {
                   aria-label="New channel name"
                   className="h-8 w-full rounded-lg border bg-background px-2 text-sm outline-none focus:ring-2 focus:ring-ring/40"
                 />
+                <label className="flex items-center gap-1.5 px-1 pt-1.5 text-xs text-muted-foreground">
+                  <input type="checkbox" checked={closed} onChange={(event) => setClosed(event.target.checked)} /> Private: only you can read it
+                </label>
                 <p className={cn("px-1 pt-1 text-xs", draftError ? "text-destructive" : "text-muted-foreground")}>{draftError ?? "Enter creates it, Esc cancels."}</p>
               </form>
             )}
-            {(state?.channels ?? [{ path: channel }]).map((each) => (
-              <button
-                key={each.path}
-                type="button"
-                onClick={() => {
-                  setChannel(each.path);
-                  setOpen(null);
+            {channelList.map((path, index) => (
+              <div
+                key={path}
+                draggable
+                onDragStart={() => setDragging(path)}
+                onDragEnd={() => setDragging(null)}
+                onDragOver={(event) => dragging && event.preventDefault()}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  if (dragging && dragging !== path) move(dragging, channelList.indexOf(path));
+                  setDragging(null);
                 }}
-                className={cn("flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm", each.path === channel ? "bg-accent font-medium" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground")}
+                className={cn("group/channel flex items-center rounded-lg", view === "chat" && path === channel ? "bg-accent" : "hover:bg-accent/60", dragging === path && "opacity-40")}
               >
-                <Hash className="size-3.5 shrink-0" /> <span className="truncate">{each.path}</span>
-              </button>
+                <GripVertical className="ml-0.5 size-3.5 shrink-0 cursor-grab text-muted-foreground/0 group-hover/channel:text-muted-foreground" aria-hidden />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChannel(path);
+                    setView("chat");
+                    setOpen(null);
+                  }}
+                  className={cn("flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 text-left text-sm", view === "chat" && path === channel ? "font-medium" : "text-muted-foreground group-hover/channel:text-foreground")}
+                >
+                  {isClosed(path) ? <Lock className="size-3.5 shrink-0" /> : <Hash className="size-3.5 shrink-0" />} <span className="truncate">{path}</span>
+                </button>
+                <span className="mr-1 flex opacity-0 group-focus-within/channel:opacity-100 group-hover/channel:opacity-100">
+                  <button type="button" aria-label={`Move ${path} up`} disabled={index === 0} onClick={() => move(path, index - 1)} className="rounded p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30">
+                    <ChevronUp className="size-3.5" />
+                  </button>
+                  <button type="button" aria-label={`Move ${path} down`} disabled={index === channelList.length - 1} onClick={() => move(path, index + 1)} className="rounded p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30">
+                    <ChevronDown className="size-3.5" />
+                  </button>
+                </span>
+              </div>
             ))}
           </div>
           {[
@@ -406,7 +762,10 @@ export function Board() {
                         key={actor.id}
                         type="button"
                         title={`Tag @${actor.handle}`}
-                        onClick={() => setSeed({ text: `@${actor.handle}`, n: Date.now() })}
+                        onClick={() => {
+                          setView("chat");
+                          setSeed({ text: `@${actor.handle}`, n: Date.now() });
+                        }}
                         className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-accent/60"
                       >
                         <span className={cn("size-2 shrink-0 rounded-full", fresh ? "bg-emerald-500" : "bg-muted-foreground/30")} />
@@ -425,9 +784,37 @@ export function Board() {
       <main className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-14 shrink-0 items-center justify-between border-b px-5">
           <h1 className="flex items-center gap-1.5 font-semibold">
-            <Hash className="size-4 text-muted-foreground" /> {channel}
+            {view === "activity" ? (
+              <>
+                <KanbanSquare className="size-4 text-muted-foreground" /> Activity
+              </>
+            ) : (
+              <>
+                {isClosed(channel) ? <Lock className="size-4 text-muted-foreground" /> : <Hash className="size-4 text-muted-foreground" />} {channel}
+              </>
+            )}
           </h1>
-          <div className="flex items-center gap-3">
+          <div className="relative flex items-center gap-3">
+            {view === "chat" && pending.length > 0 && (
+              <button type="button" onClick={() => setShowLater((current) => !current)} className="flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs hover:bg-muted">
+                <CalendarClock className="size-3.5" /> {pending.length} scheduled
+              </button>
+            )}
+            {showLater && pending.length > 0 && view === "chat" && (
+              <div className="absolute right-0 top-full z-20 mt-2 w-80 rounded-xl border bg-popover p-1 shadow-lg">
+                {pending.map((each) => (
+                  <div key={each.id} className="flex items-start gap-2 rounded-lg px-2 py-1.5 text-sm">
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate">{each.text}</p>
+                      <p className="text-xs text-muted-foreground">{each.next ? `Sends ${clock(each.next)}` : "Done"}{each.re ? " in a thread" : ""}</p>
+                    </div>
+                    <button type="button" aria-label="Cancel scheduled message" onClick={() => void call("/api/schedule", "DELETE", { id: each.id }).then(load)} className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground">
+                      <X className="size-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <span className={cn("flex items-center gap-1.5 text-xs", error ? "text-destructive" : "text-muted-foreground")}>
               <span className={cn("size-1.5 rounded-full", error ? "bg-destructive" : "bg-emerald-500")} /> {error ? "Reconnecting" : "Live"}
             </span>
@@ -437,29 +824,45 @@ export function Board() {
             </Button>
           </div>
         </header>
-        <div ref={feed} className="flex-1 overflow-y-auto px-2 py-4">
-          <div className="mx-auto max-w-3xl space-y-1">
-            {state === null && !error && <p className="px-3 text-sm text-muted-foreground">Loading #{channel}…</p>}
-            {error && state === null && <p className="px-3 text-sm text-destructive">{error}</p>}
-            {state !== null && roots.length === 0 && (
-              <div className="px-3 py-16 text-center">
-                <p className="font-medium">Start the first thread in #{channel}</p>
-                <p className="mt-1 text-sm text-muted-foreground">Your agents see new posts here as they arrive.</p>
+
+        {view === "activity" ? (
+          <Activity
+            channels={channelList}
+            actors={actors}
+            now={now}
+            onOpen={(path, id) => {
+              setChannel(path);
+              setView("chat");
+              setOpen(id);
+            }}
+          />
+        ) : (
+          <>
+            <div ref={feed} className="flex-1 overflow-y-auto px-2 py-4">
+              <div className="mx-auto max-w-3xl space-y-1">
+                {state === null && !error && <p className="px-3 text-sm text-muted-foreground">Loading #{channel}…</p>}
+                {error && state === null && <p className="px-3 text-sm text-destructive">{error}</p>}
+                {state !== null && roots.length === 0 && (
+                  <div className="px-3 py-16 text-center">
+                    <p className="font-medium">Start the first thread in #{channel}</p>
+                    <p className="mt-1 text-sm text-muted-foreground">Your agents see new posts here as they arrive.</p>
+                  </div>
+                )}
+                {roots.map((message) => (
+                  <Row key={message.id} message={message} actors={actors} me={me} replies={replies[message.id]?.length ?? 0} actions={actions} onOpen={() => setOpen(message.id)} />
+                ))}
               </div>
-            )}
-            {roots.map((message) => (
-              <Row key={message.id} message={message} actors={actors} me={me} replies={replies[message.id]?.length ?? 0} onOpen={() => setOpen(message.id)} onReact={(emoji, remove) => void react(message.id, emoji, remove)} />
-            ))}
-          </div>
-        </div>
-        <div className="shrink-0 px-5 pb-4">
-          <div className="mx-auto max-w-3xl">
-            <Composer placeholder={`Message #${channel}`} actors={actors} seed={seed} onSend={(text) => send({ channel }, text)} />
-          </div>
-        </div>
+            </div>
+            <div className="shrink-0 px-5 pb-4">
+              <div className="mx-auto max-w-3xl">
+                <Composer placeholder={`Message #${channel}`} actors={actors} seed={seed} onSend={(text, files) => send({ channel }, text, files)} onLater={(text, when) => later({ channel }, text, when)} />
+              </div>
+            </div>
+          </>
+        )}
       </main>
 
-      {root && (
+      {root && view === "chat" && (
         <aside className="absolute inset-y-0 right-0 z-20 flex w-full max-w-md flex-col border-l bg-background shadow-xl lg:static lg:w-[26rem] lg:shadow-none">
           <header className="flex h-14 shrink-0 items-center justify-between border-b px-5">
             <h2 className="font-semibold">Thread</h2>
@@ -468,16 +871,16 @@ export function Board() {
             </Button>
           </header>
           <div className="flex-1 space-y-1 overflow-y-auto px-2 py-4">
-            <Row message={root} actors={actors} me={me} onReact={(emoji, remove) => void react(root.id, emoji, remove)} />
+            <Row message={root} actors={actors} me={me} actions={actions} />
             <p className="flex items-center gap-3 px-3 py-1 text-xs text-muted-foreground after:h-px after:flex-1 after:bg-border">
               {replies[root.id]?.length ?? 0} {replies[root.id]?.length === 1 ? "reply" : "replies"}
             </p>
             {(replies[root.id] ?? []).map((message) => (
-              <Row key={message.id} message={message} actors={actors} me={me} onReact={(emoji, remove) => void react(message.id, emoji, remove)} />
+              <Row key={message.id} message={message} actors={actors} me={me} actions={actions} />
             ))}
           </div>
           <div className="shrink-0 px-4 pb-4">
-            <Composer placeholder="Reply in thread" actors={actors} onSend={(text) => send({ re: root.id }, text)} />
+            <Composer placeholder="Reply in thread" actors={actors} onSend={(text, files) => send({ re: root.id }, text, files)} onLater={(text, when) => later({ re: root.id }, text, when)} />
           </div>
         </aside>
       )}
