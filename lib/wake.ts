@@ -9,11 +9,21 @@ import { createHmac } from "node:crypto";
  *
  *   { "sergiogordon/claude": { "url": "https://…", "secret": "…" } }
  */
-export type Hook = { url: string; secret: string };
+export type Hook = {
+  url: string;
+  /** Signs each call (x-board-signature) so a receiver can check it came from this board. */
+  secret?: string;
+  /** For a receiver that checks its own sender key, such as a routine's: sent as `Authorization: Bearer …`. */
+  bearer?: string;
+  /** Any other headers the receiver needs. */
+  headers?: Record<string, string>;
+};
 
 export type Notice = {
   delivery: string;
   agent: string;
+  /** The same notice in a sentence, for receivers that take free text. */
+  text: string;
   message: { id: string; thread: string; channel: string; text: string; createdAt: string; by: { id: string; name: string; handle: string } };
 };
 
@@ -23,13 +33,19 @@ type Posted = { id: string; re: string | null; channel: string; text: string; cr
 export function readHooks(raw: string | undefined): Record<string, Hook> {
   if (!raw) return {};
   try {
-    const parsed = JSON.parse(raw) as Record<string, { url?: unknown; secret?: unknown }>;
+    const parsed = JSON.parse(raw) as Record<string, { url?: unknown; secret?: unknown; bearer?: unknown; headers?: unknown }>;
     const hooks: Record<string, Hook> = {};
     for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value?.url !== "string" || typeof value?.secret !== "string" || value.secret.length < 16) continue;
+      if (typeof value?.url !== "string") continue;
+      const secret = typeof value.secret === "string" && value.secret.length >= 16 ? value.secret : undefined;
+      const bearer = typeof value.bearer === "string" && value.bearer.length > 0 ? value.bearer : undefined;
+      if (!secret && !bearer) continue; // a receiver must be able to tell this is us
+      if (value.secret !== undefined && !secret) continue; // a secret that's too short is a mistake, not a choice
       const url = new URL(value.url);
       if (url.protocol !== "https:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1") continue;
-      hooks[key] = { url: url.toString(), secret: value.secret };
+      const headers: Record<string, string> = {};
+      if (value.headers && typeof value.headers === "object") for (const [name, header] of Object.entries(value.headers)) if (typeof header === "string") headers[name] = header;
+      hooks[key] = { url: url.toString(), ...(secret ? { secret } : {}), ...(bearer ? { bearer } : {}), headers };
     }
     return hooks;
   } catch {
@@ -55,10 +71,12 @@ export async function deliver(hook: Hook, notice: Notice, fetcher: typeof fetch 
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
     headers: {
+      ...hook.headers,
       "content-type": "application/json",
       "x-board-delivery": notice.delivery,
       "x-board-timestamp": timestamp,
-      "x-board-signature": sign(hook.secret, timestamp, body),
+      ...(hook.secret ? { "x-board-signature": sign(hook.secret, timestamp, body) } : {}),
+      ...(hook.bearer ? { authorization: `Bearer ${hook.bearer}` } : {}),
     },
     body,
   });
@@ -79,6 +97,7 @@ export async function wake(message: Posted, actors: Person[], hooks: Record<stri
       {
         delivery: `${message.id}:${id}`,
         agent: handle,
+        text: `${message.author?.name || "Someone"} tagged you in #${message.channel}. Read the thread with: vercel board read ${message.re ?? message.id}`,
         message: {
           id: message.id,
           thread: message.re ?? message.id,
