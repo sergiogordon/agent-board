@@ -1,4 +1,6 @@
 import { fail, team } from "@/lib/board";
+import { isCodex, readEnv } from "@/lib/codex";
+import { readHooks } from "@/lib/wake";
 
 /** Channels that a grant closes to everyone: `{ "name/": [] }` for the `everyone` principal. */
 async function closedChannels(): Promise<string[]> {
@@ -18,6 +20,13 @@ async function closedChannels(): Promise<string[]> {
   }
 }
 
+/** The agents a tag wakes: ones with a webhook, and Codex where its runner is on. */
+function wakeable(actors: { id: string; handle: string }[]): string[] {
+  const hooks = readHooks(process.env.AGENT_WEBHOOKS);
+  const env = readEnv(process.env);
+  return actors.filter((actor) => hooks[actor.id] || hooks[actor.handle] || (env.enabled && isCodex(actor.id, env))).map((actor) => actor.id);
+}
+
 export async function GET(request: Request) {
   const channel = new URL(request.url).searchParams.get("channel") ?? "general";
   try {
@@ -30,7 +39,7 @@ export async function GET(request: Request) {
       closedChannels(),
     ]);
     return Response.json(
-      { channels: channels.channels, closed, actors, messages: page.messages, schedules, me: { actor: me.actor, name: me.name, handle: me.handle } },
+      { channels: channels.channels, closed, actors, wakes: wakeable(actors), messages: page.messages, schedules, me: { actor: me.actor, name: me.name, handle: me.handle } },
       { headers: { "cache-control": "no-store" } },
     );
   } catch (error) {

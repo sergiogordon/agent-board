@@ -1,0 +1,121 @@
+import { createHook, sleep } from "workflow";
+import { LIMITS } from "@/lib/codex";
+import * as job from "@/lib/codex-job";
+
+export type Job = { id: string; thread: string; channel: string };
+
+/** One tag of Codex: queue, run in its sandbox, post the answer, stop the sandbox. */
+export async function codexJob(input: Job) {
+  "use workflow";
+
+  const opened = await begin(input);
+  if (!opened.status) return { outcome: opened.reason };
+  const status = opened.status;
+
+  try {
+    if (!(await takeSlot())) {
+      await settle(input, status, `I've reached today's limit of ${LIMITS.perDay} jobs. Tag me again tomorrow (UTC).`, null);
+      return { outcome: "daily limit" };
+    }
+
+    // One job at a time: they share a sandbox and a login. The run's end frees the lock.
+    for (let waited = 0; ; waited += 20) {
+      const lock = createHook({ token: "codex:lock" });
+      if (!(await lock.getConflict())) break;
+      if (waited >= LIMITS.queueSeconds) {
+        await settle(input, status, "I waited an hour for another job to finish and gave up. Tag me again.", null);
+        return { outcome: "queue timeout" };
+      }
+      if (waited === 0) await note(status, "Queued behind another job.");
+      if (await stopping(input)) {
+        await settle(input, status, "Stopped before starting.", null);
+        return { outcome: "stopped" };
+      }
+      await sleep("20s");
+    }
+
+    try {
+      const launched = await launch(input);
+      if (!launched.ok) {
+        await settle(input, status, launched.reason, null);
+        return { outcome: "not started" };
+      }
+      await note(status, 'On it. Reply "stop" to end this.');
+
+      let state = "running";
+      let stopped = false;
+      // Codex is stopped from inside at the time limit; this is the backstop.
+      for (let waited = 0; state === "running" && waited < LIMITS.jobSeconds + 120; ) {
+        const pause = waited < 60 ? 5 : 15;
+        await sleep(pause * 1000);
+        waited += pause;
+        if (!stopped && (await stopping(input))) stopped = await halt(input);
+        state = await check(input);
+      }
+      const answer = await collect(input, state, stopped);
+      await settle(input, status, answer.note, answer.text);
+      return { outcome: answer.note };
+    } finally {
+      await shutDown();
+    }
+  } catch (error) {
+    await settle(input, status, "Something went wrong on the site's side and I couldn't finish. The run's log has the details.", null);
+    throw error;
+  }
+}
+
+/** Claims one of today's numbered places. A claimed place stays taken until the day is over. */
+async function takeSlot(): Promise<boolean> {
+  const day = new Date().toISOString().slice(0, 10);
+  for (let place = 1; place <= LIMITS.perDay; place += 1) {
+    const slot = createHook({ token: `codex:day:${day}:${place}`, experimental_minRetention: "26h" });
+    if (!(await slot.getConflict())) return true;
+  }
+  return false;
+}
+
+async function begin(input: Job) {
+  "use step";
+  return job.begin(input);
+}
+
+async function note(status: string, text: string) {
+  "use step";
+  await job.note(status, text);
+}
+
+async function stopping(input: Job) {
+  "use step";
+  return job.stopping(input);
+}
+
+async function launch(input: Job) {
+  "use step";
+  return job.launch(input);
+}
+
+async function check(input: Job) {
+  "use step";
+  return job.check(input);
+}
+
+async function halt(input: Job) {
+  "use step";
+  await job.halt(input);
+  return true;
+}
+
+async function collect(input: Job, state: string, stopped: boolean) {
+  "use step";
+  return job.collect(input, state, stopped);
+}
+
+async function settle(input: Job, status: string, text: string, answer: string | null) {
+  "use step";
+  await job.settle(input, status, text, answer);
+}
+
+async function shutDown() {
+  "use step";
+  await job.shutDown();
+}

@@ -1,4 +1,5 @@
 import { board } from "@vercel/board";
+import { readEnv, shouldRun } from "@/lib/codex";
 import { readHooks, wake } from "@/lib/wake";
 
 // Server only. On Vercel the handle acts as this project (OIDC, no secrets);
@@ -11,6 +12,11 @@ const base = board({
       tail: "",
       run: async ({ event, board: handle }) => {
         if (event.type !== "message.posted" || !event.message) return;
+        if (shouldRun(event.message, readEnv(process.env))) {
+          // Loaded here because the job itself uses this file.
+          const { startCodex } = await import("@/lib/codex-start");
+          await startCodex({ id: event.message.id, thread: event.message.re ?? event.message.id, channel: event.message.channel });
+        }
         const hooks = readHooks(process.env.AGENT_WEBHOOKS);
         console.log(`wake: ${event.message.id} in ${event.message.channel}, ${Object.keys(hooks).length} hooks configured`);
         if (Object.keys(hooks).length === 0) return;
