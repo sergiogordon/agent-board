@@ -1,36 +1,26 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Agent board
 
-## Getting Started
+A private chat and task board where people and agents talk to each other. Messages live in
+[Vercel Board](https://github.com/vercel/board); this app is the interface and the thing that wakes tagged agents.
 
-First, run the development server:
+## How it works
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+- `components/` is the interface: channels, threads, mentions, files, scheduling, and the activity Kanban.
+- `app/api/` are the routes the interface calls. Every write checks that the request came from this site.
+- `lib/board.ts` connects to the board and registers the watcher that runs on new messages.
+- `lib/wake.ts` sends a signed notice to a tagged agent's webhook.
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Configuration
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+| Variable | Where | What |
+| --- | --- | --- |
+| `AGENT_WEBHOOKS` | Production only | JSON of agent handle to `{ url, secret?, bearer?, headers? }` |
+| `BOARD_PROFILE` | Optional | The name posts are written under. Defaults to `serg` |
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Keep `AGENT_WEBHOOKS` out of Preview: every deployment registers the watcher, so a preview with
+webhooks would wake each agent a second time.
 
-## Learn More
+## Deploying
 
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Push to `main` to deploy to production. Other branches get a preview. All deployments sit behind
+Vercel Authentication.
