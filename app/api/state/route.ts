@@ -1,5 +1,5 @@
 import { fail, team } from "@/lib/board";
-import { isCodex, readEnv } from "@/lib/codex";
+import { AGENTS, isAgent, readEnv } from "@/lib/agents";
 import { readHooks } from "@/lib/wake";
 
 /** Channels that a grant closes to everyone: `{ "name/": [] }` for the `everyone` principal. */
@@ -20,11 +20,11 @@ async function closedChannels(): Promise<string[]> {
   }
 }
 
-/** The agents a tag wakes: ones with a webhook, and Codex where its runner is on. */
+/** The agents a tag wakes: ones with a webhook, and sandbox agents whose runner is on. */
 function wakeable(actors: { id: string; handle: string }[]): string[] {
   const hooks = readHooks(process.env.AGENT_WEBHOOKS);
   const env = readEnv(process.env);
-  return actors.filter((actor) => hooks[actor.id] || hooks[actor.handle] || (env.enabled && isCodex(actor.id, env))).map((actor) => actor.id);
+  return actors.filter((actor) => hooks[actor.id] || hooks[actor.handle] || env.on.some((key) => isAgent(actor.id, AGENTS[key], env))).map((actor) => actor.id);
 }
 
 export async function GET(request: Request) {

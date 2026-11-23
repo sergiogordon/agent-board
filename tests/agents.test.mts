@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { answersSincePerson, clip, type Env, isStop, type Line, prompt, readEnv, redact, secretsIn, shouldRun, slug, stopRequested, took } from "../lib/codex.ts";
+import { AGENTS, answersSincePerson, clip, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, secretsIn, shouldRun, slug, stopRequested, took } from "../lib/agents.ts";
 
-const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", enabled: true };
+const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude"] };
 const site = "vercel:project:prj_1:production";
 const tag = `@[${site}+codex]`;
 const ownTag = "@[vercel:user:u_1+codex]";
 const line = (id: string, actor: string, text = "hi", label?: string): Line => ({ id, text, createdAt: "", by: { actor }, author: { handle: actor }, labels: label ? { codex: label } : {} });
-const asks = (actor: string, text: string, over: Partial<Env> = {}) => shouldRun({ text, by: { actor } }, { ...env, ...over });
+const asks = (actor: string, text: string, over: Partial<Env> = {}) => shouldRun({ text, by: { actor } }, { ...env, ...over }).includes("codex");
 
 test("starts for the owner, the owner's agents and the site, under either name", () => {
   assert.ok(asks("vercel:user:u_1", `${tag} fix it`));
@@ -21,7 +21,7 @@ test("never starts for anyone else, or when off", () => {
   assert.ok(!asks("vercel:project:prj_2:production+serg", `${tag} fix it`));
   assert.ok(!asks("vercel:project:prj_1:preview+serg", `${tag} fix it`));
   assert.ok(!asks("app:chatgpt", `${tag} fix it`));
-  assert.ok(!asks("vercel:user:u_1", `${tag} fix it`, { enabled: false }));
+  assert.ok(!asks("vercel:user:u_1", `${tag} fix it`, { on: [] }));
 });
 
 test("never starts from itself, a similar name, code, or a stop", () => {
@@ -34,17 +34,31 @@ test("never starts from itself, a similar name, code, or a stop", () => {
   assert.ok(!asks("vercel:user:u_1", "hello"));
 });
 
-test("needs the switch, the owner and the project", () => {
-  assert.equal(readEnv({ CODEX_RUNNER: "on", RUNNER_OWNER: "vercel:user:u_1", VERCEL_PROJECT_ID: "p", VERCEL_ENV: "production" }).enabled, true);
-  assert.equal(readEnv({ RUNNER_OWNER: "vercel:user:u_1", VERCEL_PROJECT_ID: "p" }).enabled, false);
-  assert.equal(readEnv({ CODEX_RUNNER: "on", VERCEL_PROJECT_ID: "p" }).enabled, false);
+test("needs each agent's switch, the owner and the project; Claude also needs its sign-in", () => {
+  const base = { RUNNER_OWNER: "vercel:user:u_1", VERCEL_PROJECT_ID: "p", VERCEL_ENV: "production" };
+  assert.deepEqual(readEnv({ ...base, CODEX_RUNNER: "on" }).on, ["codex"]);
+  assert.deepEqual(readEnv(base).on, []);
+  assert.deepEqual(readEnv({ CODEX_RUNNER: "on", VERCEL_PROJECT_ID: "p" }).on, []);
+  assert.deepEqual(readEnv({ ...base, CLAUDE_RUNNER: "on" }).on, []);
+  assert.deepEqual(readEnv({ ...base, CODEX_RUNNER: "on", CLAUDE_RUNNER: "on", CLAUDE_CODE_OAUTH_TOKEN: "t" }).on, ["codex", "claude"]);
+});
+
+test("starts each tagged agent once, and never an agent from itself", () => {
+  const claudeTag = `@[${site}+claude]`;
+  assert.deepEqual(shouldRun({ text: `${claudeTag} review`, by: { actor: "vercel:user:u_1" } }, env), ["claude"]);
+  assert.deepEqual(shouldRun({ text: `${tag} ${claudeTag} both`, by: { actor: "vercel:user:u_1" } }, env), ["codex", "claude"]);
+  assert.deepEqual(shouldRun({ text: `${claudeTag} again`, by: { actor: `${site}+claude` } }, env), []);
+  // Codex can hand work to Claude, and Claude to Codex.
+  assert.deepEqual(shouldRun({ text: `${claudeTag} check this`, by: { actor: `${site}+codex` } }, env), ["claude"]);
+  assert.deepEqual(shouldRun({ text: `${claudeTag} review`, by: { actor: "vercel:user:u_1" } }, { ...env, on: ["codex"] }), []);
 });
 
 test("counts answers since a person posted, and only answers", () => {
   const codex = `${site}+codex`;
   const thread = [line("1", "vercel:user:u_1"), line("2", codex, "", "result"), line("3", codex, "", "finished"), line("4", "vercel:user:u_1+chief-of-staff"), line("5", codex, "", "result")];
-  assert.equal(answersSincePerson(thread, env), 2);
-  assert.equal(answersSincePerson([...thread, line("6", `${site}+serg`)], env), 0);
+  assert.equal(answersSincePerson(thread, AGENTS.codex, env), 2);
+  assert.equal(answersSincePerson(thread, AGENTS.claude, env), 0);
+  assert.equal(answersSincePerson([...thread, line("6", `${site}+serg`)], AGENTS.codex, env), 0);
 });
 
 test("only a person's stop, after the request, stops a job", () => {
@@ -68,7 +82,7 @@ test("the prompt marks the request, names agents, and hides status lines", () =>
     { id: `${site}+codex`, handle: "agent-board/codex", name: "codex" },
     { id: "vercel:user:u_1+chief-of-staff", handle: "serg/chief-of-staff", name: "cos" },
   ];
-  const text = prompt({ channel: "general", thread: [line("1", "vercel:user:u_1", `${tag} do x`), line("2", `${site}+codex`, "Starting.", "working")], asked: "1", actors, env });
+  const text = prompt({ agent: AGENTS.codex, channel: "general", thread: [line("1", "vercel:user:u_1", `${tag} do x`), line("2", `${site}+codex`, "Starting.", "working")], asked: "1", actors, env });
   assert.match(text, />>> \[vercel:user:u_1\] @agent-board\/codex do x/);
   assert.match(text, /Handles: @serg\/chief-of-staff\./);
   assert.doesNotMatch(text, /Starting\./);
@@ -79,4 +93,16 @@ test("small helpers", () => {
   assert.equal(took(0.2), "1s");
   assert.equal(took(192), "3m 12s");
   assert.match(clip("x".repeat(9500)), /9,500 characters/);
+});
+
+test("reads Claude Code's result, and its failures", () => {
+  assert.deepEqual(readClaude(JSON.stringify({ subtype: "success", is_error: false, result: "All good." })), { answer: "All good.", problem: "" });
+  assert.deepEqual(readClaude(JSON.stringify({ subtype: "success", is_error: true, result: "Invalid API key" })), { answer: "", problem: "Invalid API key" });
+  assert.deepEqual(readClaude(JSON.stringify({ terminal_reason: "api_error" })), { answer: "", problem: "api_error" });
+  assert.equal(readClaude("").answer, "");
+});
+
+test("Claude's prompt is Claude's", () => {
+  const text = prompt({ agent: AGENTS.claude, channel: "dev", thread: [line("1", "vercel:user:u_1", "go")], asked: "1", actors: [], env });
+  assert.match(text, /^You are Claude,/);
 });

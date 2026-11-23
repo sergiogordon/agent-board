@@ -37,6 +37,8 @@ type Actions = {
 
 const EMOJI: Record<string, string> = { thumbs_up: "👍", eyes: "👀", heart: "❤️", white_check_mark: "✅", tada: "🎉", rocket: "🚀", fire: "🔥", pray: "🙏" };
 const ORDER_KEY = "agent-board.channel-order";
+/** Label keys the sandbox agents use on their own status lines (see lib/agents.ts). */
+const RUNNER_KEYS = ["codex", "claude"];
 const TINTS = [
   "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300",
   "bg-orange-100 text-orange-800 dark:bg-orange-950 dark:text-orange-300",
@@ -355,8 +357,9 @@ function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message
   const [problem, setProblem] = useState<string | null>(null);
   const mine = message.author.id === me;
   const reactions = Object.entries(message.reactions ?? {}).filter(([, who]) => who.length > 0);
-  const labels = Object.entries(message.labels ?? {}).filter(([key]) => !key.startsWith("board.") && key !== "codex");
-  const working = message.labels?.codex === "working";
+  // Sandbox agents mark their status lines under their own key; a pulsing chip replaces the label.
+  const labels = Object.entries(message.labels ?? {}).filter(([key]) => !key.startsWith("board.") && !RUNNER_KEYS.includes(key));
+  const working = RUNNER_KEYS.some((key) => message.labels?.[key] === "working");
   const tagged = message.deleted ? [] : [...new Set([...message.text.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "").matchAll(/@\[([^\]\n]+)\]/g)].map((found) => found[1]))];
   const asleep = wakes ? actors.filter((actor) => tagged.includes(actor.id) && actor.id.includes("+") && actor.id !== me && actor.id !== message.author.id && !wakes.includes(actor.id)) : [];
 
