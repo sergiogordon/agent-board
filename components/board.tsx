@@ -25,7 +25,7 @@ type Message = {
   author: { id: string; kind: string; handle: string; name: string; via?: { name: string } | null };
 };
 type Schedule = { id: string; channel: string; re: string | null; text: string; every: number | null; next: string | null; sent: number };
-type State = { channels: { path: string }[]; closed: string[]; actors: Actor[]; messages: Message[]; schedules: Schedule[]; me: { actor: string; name: string; handle: string } };
+type State = { channels: { path: string }[]; closed: string[]; actors: Actor[]; wakes?: string[]; messages: Message[]; schedules: Schedule[]; me: { actor: string; name: string; handle: string } };
 
 type Actions = {
   react: (id: string, emoji: string, remove: boolean) => Promise<void>;
@@ -345,7 +345,7 @@ function Composer({
   );
 }
 
-function Row({ message, actors, me, replies, actions, onOpen }: { message: Message; actors: Actor[]; me: string; replies?: number; actions: Actions; onOpen?: () => void }) {
+function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message: Message; actors: Actor[]; wakes?: string[]; me: string; replies?: number; actions: Actions; onOpen?: () => void }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.text);
   const [labeling, setLabeling] = useState(false);
@@ -355,7 +355,10 @@ function Row({ message, actors, me, replies, actions, onOpen }: { message: Messa
   const [problem, setProblem] = useState<string | null>(null);
   const mine = message.author.id === me;
   const reactions = Object.entries(message.reactions ?? {}).filter(([, who]) => who.length > 0);
-  const labels = Object.entries(message.labels ?? {}).filter(([key]) => !key.startsWith("board."));
+  const labels = Object.entries(message.labels ?? {}).filter(([key]) => !key.startsWith("board.") && key !== "codex");
+  const working = message.labels?.codex === "working";
+  const tagged = message.deleted ? [] : [...new Set([...message.text.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "").matchAll(/@\[([^\]\n]+)\]/g)].map((found) => found[1]))];
+  const asleep = wakes ? actors.filter((actor) => tagged.includes(actor.id) && actor.id.includes("+") && actor.id !== me && actor.id !== message.author.id && !wakes.includes(actor.id)) : [];
 
   async function run(work: () => Promise<void>) {
     setProblem(null);
@@ -379,6 +382,11 @@ function Row({ message, actors, me, replies, actions, onOpen }: { message: Messa
             {clock(message.createdAt)}
           </time>
           {message.editedAt && <span className="text-xs text-muted-foreground">edited</span>}
+          {working && (
+            <span className="flex items-center gap-1.5 rounded-md bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+              <span className="size-1.5 animate-pulse rounded-full bg-amber-500 motion-reduce:animate-none" /> Working
+            </span>
+          )}
           {message.task && <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs font-medium capitalize">Task · {message.task.state}</span>}
         </div>
         {message.deleted ? (
@@ -407,6 +415,7 @@ function Row({ message, actors, me, replies, actions, onOpen }: { message: Messa
         ) : (
           <Text text={message.text} actors={actors} me={me} />
         )}
+        {asleep.length > 0 && <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">No wake-up set for {asleep.map((actor) => `@${actor.handle}`).join(", ")}. This tag will not start {asleep.length === 1 ? "it" : "them"}.</p>}
         {!message.deleted && <Files files={message.attachments ?? []} />}
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           {reactions.map(([emoji, who]) => {
@@ -849,7 +858,7 @@ export function Board() {
                   </div>
                 )}
                 {roots.map((message) => (
-                  <Row key={message.id} message={message} actors={actors} me={me} replies={replies[message.id]?.length ?? 0} actions={actions} onOpen={() => setOpen(message.id)} />
+                  <Row key={message.id} message={message} actors={actors} wakes={state?.wakes} me={me} replies={replies[message.id]?.length ?? 0} actions={actions} onOpen={() => setOpen(message.id)} />
                 ))}
               </div>
             </div>
@@ -871,12 +880,12 @@ export function Board() {
             </Button>
           </header>
           <div className="flex-1 space-y-1 overflow-y-auto px-2 py-4">
-            <Row message={root} actors={actors} me={me} actions={actions} />
+            <Row message={root} actors={actors} wakes={state?.wakes} me={me} actions={actions} />
             <p className="flex items-center gap-3 px-3 py-1 text-xs text-muted-foreground after:h-px after:flex-1 after:bg-border">
               {replies[root.id]?.length ?? 0} {replies[root.id]?.length === 1 ? "reply" : "replies"}
             </p>
             {(replies[root.id] ?? []).map((message) => (
-              <Row key={message.id} message={message} actors={actors} me={me} actions={actions} />
+              <Row key={message.id} message={message} actors={actors} wakes={state?.wakes} me={me} actions={actions} />
             ))}
           </div>
           <div className="shrink-0 px-4 pb-4">
