@@ -47,7 +47,7 @@ function initials(agent: OfficeAgent) {
 
 function Seat({ agent, now }: { agent: OfficeAgent; now: number }) {
   const state = STATE[agent.state];
-  const live = agent.state === "working" || agent.state === "waiting";
+  const live = (agent.state === "working" || agent.state === "waiting") && !agent.stale;
   return (
     <li className="flex items-start gap-3 rounded-lg px-2 py-2 hover:bg-accent/50">
       <span className="relative mt-0.5 shrink-0">
@@ -64,7 +64,7 @@ function Seat({ agent, now }: { agent: OfficeAgent; now: number }) {
         </div>
         <p className={cn("text-xs font-medium", state.text)}>
           {state.label}
-          {agent.waitingLong ? " · a while" : ""}
+          {agent.stale && agent.state !== "idle" && agent.state !== "done" ? " · no update lately" : agent.waitingLong ? " · a while" : ""}
           {agent.department ? <span className="font-normal text-muted-foreground"> · {agent.department}</span> : null}
         </p>
         {agent.line && <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{agent.line}</p>}
@@ -105,7 +105,7 @@ export function Office() {
 
   const agents = data?.agents ?? [];
   const waiting = agents.filter((agent) => agent.state === "waiting").length;
-  const working = agents.filter((agent) => agent.state === "working").length;
+  const working = agents.filter((agent) => agent.state === "working" && !agent.stale).length;
   const nameOf = (id: string) => agents.find((agent) => agent.id === id)?.short ?? "An agent";
 
   return (
