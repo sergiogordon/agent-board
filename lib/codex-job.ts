@@ -27,7 +27,8 @@ async function open() {
   return Sandbox.getOrCreate({
     name: SANDBOX,
     resources: { vcpus: 2 },
-    timeout: LIMITS.jobSeconds * 1000 + 10 * MINUTE,
+    // Short, so a sandbox with no job soon stops itself. `keepUp` makes room for one.
+    timeout: LIMITS.idleSeconds * 1000,
     persistent: true,
     networkPolicy: { allow: HOSTS },
     // The saved files hold the Codex sign-in, so the newest copy never expires.
@@ -35,6 +36,13 @@ async function open() {
     keepLastSnapshots: { count: 1, expiration: 0 },
     tags: { agent: PROFILE },
   });
+}
+
+/** Keeps this session up long enough for one whole job. */
+async function keepUp(sandbox: Sandbox) {
+  const needed = LIMITS.jobSeconds * 1000 + 5 * MINUTE;
+  const left = sandbox.expiresAt ? sandbox.expiresAt.getTime() - Date.now() : 0;
+  if (left < needed) await sandbox.extendTimeout(needed - Math.max(0, left));
 }
 
 async function shell(sandbox: Sandbox, script: string) {
@@ -74,7 +82,8 @@ export async function launch(input: Job): Promise<{ ok: true } | { ok: false; re
   // A retried step must not start the job twice.
   if ((await shell(sandbox, `test -e ${dir}/boot && echo started`)).out === "started") return { ok: true };
 
-  await sandbox.update({ networkPolicy: { allow: HOSTS } });
+  await sandbox.update({ networkPolicy: { allow: HOSTS }, timeout: LIMITS.idleSeconds * 1000 });
+  await keepUp(sandbox);
   const signedIn = await shell(sandbox, "codex login status");
   if (signedIn.code !== 0) return { ok: false, reason: "I'm not signed in to ChatGPT in my sandbox, so I can't start. Sign in there once, then tag me again." };
 

@@ -7,6 +7,8 @@ import { mentioned } from "./wake.ts";
 export const LIMITS = {
   /** How long one job may run. */
   jobSeconds: 30 * 60,
+  /** How long the sandbox stays up with no job in it, such as after someone connects by hand. */
+  idleSeconds: 5 * 60,
   /** How many jobs may start in one UTC day. */
   perDay: 20,
   /** How many answers Codex may give in one thread before a person has to post there again. */
