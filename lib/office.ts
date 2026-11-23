@@ -1,0 +1,74 @@
+/** The Bot Office: a live picture of the agents at their desks, run as a Cloudflare Worker. */
+export const OFFICE_URL = (process.env.NEXT_PUBLIC_OFFICE_URL ?? "https://bot-office.nodehub-uno.workers.dev").replace(/\/$/, "");
+
+export type OfficeState = "working" | "waiting" | "error" | "done" | "idle";
+
+export type OfficeAgent = {
+  id: string;
+  name: string;
+  short: string;
+  department: string;
+  color: string;
+  lead: boolean;
+  state: OfficeState;
+  line: string;
+  at: number | null;
+  stale: boolean;
+  waitingLong: boolean;
+};
+
+export type Office = {
+  now: number;
+  agents: OfficeAgent[];
+  wins: { agent: string; line: string; at: number }[];
+  usage: { percentLeft: number; resetsAt: string } | null;
+  heartbeatAt: number | null;
+};
+
+const STATES = new Set<OfficeState>(["working", "waiting", "error", "done", "idle"]);
+// Busiest first, so the people you need are at the top.
+const ORDER: Record<OfficeState, number> = { waiting: 0, error: 1, working: 2, done: 3, idle: 4 };
+
+const text = (value: unknown, max = 140) => (typeof value === "string" ? value.slice(0, max) : "");
+const num = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+
+/** Keeps only what the board shows, and nothing the office might add later. */
+export function readOffice(raw: unknown): Office {
+  const data = (raw ?? {}) as Record<string, unknown>;
+  const statuses = (data.statuses ?? {}) as Record<string, Record<string, unknown>>;
+  const roster = Array.isArray(data.roster) ? (data.roster as Record<string, unknown>[]) : [];
+  const agents: OfficeAgent[] = roster
+    .filter((entry) => typeof entry.id === "string")
+    .map((entry) => {
+      const status = statuses[entry.id as string] ?? {};
+      const state = STATES.has(status.state as OfficeState) ? (status.state as OfficeState) : "idle";
+      return {
+        id: entry.id as string,
+        name: text(entry.name, 60),
+        short: text(entry.short, 30) || text(entry.name, 30),
+        department: text(entry.department, 40),
+        color: text(entry.color, 20),
+        lead: entry.lead === true,
+        state,
+        line: text(status.line),
+        at: num(status.at),
+        stale: status.stale === true,
+        waitingLong: status.waiting_long === true,
+      };
+    })
+    .sort((a, b) => ORDER[a.state] - ORDER[b.state] || (b.at ?? 0) - (a.at ?? 0));
+  const winsRaw = ((data.wins ?? {}) as { items?: unknown }).items;
+  const wins = (Array.isArray(winsRaw) ? (winsRaw as Record<string, unknown>[]) : [])
+    .filter((item) => typeof item.agent === "string" && num(item.at) !== null)
+    .slice(0, 12)
+    .map((item) => ({ agent: item.agent as string, line: text(item.line), at: item.at as number }));
+  const usageRaw = (data.usage ?? null) as Record<string, unknown> | null;
+  const percentLeft = num(usageRaw?.percent_left);
+  return {
+    now: num(data.now) ?? Date.now(),
+    agents,
+    wins,
+    usage: percentLeft === null ? null : { percentLeft, resetsAt: text(usageRaw?.resets_at, 40) },
+    heartbeatAt: num(data.heartbeat_at),
+  };
+}

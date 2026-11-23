@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Hash, Plus, RotateCcw, X } from "lucide-react";
+import { Building2, Hash, KanbanSquare, Plus, RotateCcw, X } from "lucide-react";
+import { Office } from "@/components/office";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -47,7 +48,7 @@ function ago(iso: string, now: number) {
   return `${Math.round(minutes / 1440)}d`;
 }
 
-export function Activity({ channels, actors, now, onOpen }: { channels: string[]; actors: Actor[]; now: number; onOpen: (channel: string, id: string) => void }) {
+function Tasks({ channels, actors, now, onOpen }: { channels: string[]; actors: Actor[]; now: number; onOpen: (channel: string, id: string) => void }) {
   const [tasks, setTasks] = useState<TaskCard[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -195,6 +196,49 @@ export function Activity({ channels, actors, now, onOpen }: { channels: string[]
           );
         })}
       </div>
+    </div>
+  );
+}
+
+type Props = { channels: string[]; actors: Actor[]; now: number; onOpen: (channel: string, id: string) => void };
+
+/** Activity: the live office floor, or the task board. Remembers the last one picked in this browser. */
+export function Activity(props: Props) {
+  // Activity only mounts after a click, so the browser's storage is there on first render.
+  const [tab, setTab] = useState<"office" | "tasks">(() => {
+    try {
+      return localStorage.getItem("activity-tab") === "tasks" ? "tasks" : "office";
+    } catch {
+      return "office";
+    }
+  });
+  function pick(next: "office" | "tasks") {
+    setTab(next);
+    try {
+      localStorage.setItem("activity-tab", next);
+    } catch {}
+  }
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex shrink-0 items-center gap-1 border-b px-5 pt-2">
+        {(
+          [
+            ["office", "Office", Building2],
+            ["tasks", "Tasks", KanbanSquare],
+          ] as const
+        ).map(([key, label, Icon]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => pick(key)}
+            aria-pressed={tab === key}
+            className={cn("-mb-px flex items-center gap-1.5 border-b-2 px-3 py-2 text-sm", tab === key ? "border-foreground font-medium" : "border-transparent text-muted-foreground hover:text-foreground")}
+          >
+            <Icon className="size-3.5" /> {label}
+          </button>
+        ))}
+      </div>
+      {tab === "office" ? <Office /> : <Tasks {...props} />}
     </div>
   );
 }
