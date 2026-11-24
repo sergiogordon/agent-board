@@ -1,12 +1,14 @@
 import { Sandbox } from "@vercel/sandbox";
+import { getVercelOidcToken } from "@vercel/oidc";
 import { hub } from "@/lib/board";
-import { type Agent, AGENTS, answersSincePerson, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, secretsIn, slug, stopRequested, took } from "@/lib/agents";
+import { type Agent, AGENTS, GEMINI_MODEL, answersSincePerson, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Job } from "@/workflows/agent";
 
 const HOME = "/vercel";
 const MINUTE = 60_000;
 /** What Claude Code holds inside its sandbox. The firewall swaps in the real sign-in on the way out. */
 const PLACEHOLDER = "sk-ant-oat01-placeholder-the-firewall-adds-the-real-one";
+const GATEWAY = "ai-gateway.vercel.sh";
 
 /** Claude's sign-in as stored, minus any spaces or line breaks a copy from a wrapped terminal adds. */
 function claudeToken() {
@@ -34,13 +36,18 @@ async function lines(agent: Agent, id: string): Promise<Line[]> {
   return [message, ...replies].map((each) => ({ id: each.id, text: each.text, createdAt: each.createdAt, by: { actor: each.by.actor }, author: each.author, labels: each.labels }));
 }
 
-/** The firewall rules. Claude's sign-in lives only here, on Vercel's side, never inside the sandbox. */
-function network(agent: Agent) {
-  if (agent.key !== "claude") return { allow: agent.hosts };
-  const token = claudeToken();
+/** The site's own Vercel identity, which AI Gateway accepts in place of a key. It lasts about an hour, so each job asks afresh. */
+async function gatewayToken() {
+  return getVercelOidcToken().catch(() => process.env.VERCEL_OIDC_TOKEN ?? "");
+}
+
+/** The firewall rules. Sign-ins live only here, on Vercel's side, never inside the sandbox. */
+async function network(agent: Agent) {
+  if (agent.key === "codex") return { allow: agent.hosts };
+  const [host, token] = agent.key === "claude" ? ["api.anthropic.com", claudeToken()] : [GATEWAY, await gatewayToken()];
   const allow: Record<string, { transform: { headers: Record<string, string> }[] }[]> = {};
-  for (const host of agent.hosts) allow[host] = [];
-  allow["api.anthropic.com"] = [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
+  for (const each of agent.hosts) allow[each] = [];
+  allow[host] = [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
   return { allow };
 }
 
@@ -51,7 +58,7 @@ async function open(agent: Agent) {
     // Short, so a sandbox with no job soon stops itself. `keepUp` makes room for one.
     timeout: LIMITS.idleSeconds * 1000,
     persistent: true,
-    networkPolicy: network(agent),
+    networkPolicy: await network(agent),
     // The saved files hold Codex's sign-in and each thread's work, so the newest copy never expires.
     snapshotExpiration: 0,
     keepLastSnapshots: { count: 1, expiration: 0 },
@@ -100,15 +107,27 @@ function command(agent: Agent, dir: string, work: string): string {
   if (agent.key === "codex") {
     return `setpriv --ambient-caps=-all --inh-caps=-all ${limit} codex exec --ephemeral --skip-git-repo-check --json -C ${work} -o ${dir}/answer.md - < ${dir}/prompt.md > ${dir}/events.jsonl 2> ${dir}/errors.log`;
   }
-  // No sign-in inside: the firewall adds it to requests for api.anthropic.com. The sandbox is the
-  // boundary, so Claude may run commands without asking.
-  return `export CLAUDE_CODE_OAUTH_TOKEN=${PLACEHOLDER} CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1
+  // No sign-in inside: the firewall adds it on the way out. The sandbox is the boundary, so the agent
+  // may run commands without asking.
+  const quiet = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1";
+  const signIn =
+    agent.key === "claude"
+      ? `CLAUDE_CODE_OAUTH_TOKEN=${PLACEHOLDER}`
+      : `ANTHROPIC_BASE_URL=https://${GATEWAY}/claude-code ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN=placeholder-the-firewall-adds-the-real-one ANTHROPIC_MODEL=${geminiModel()} ANTHROPIC_DEFAULT_HAIKU_MODEL=${geminiModel()} ANTHROPIC_SMALL_FAST_MODEL=${geminiModel()}`;
+  return `export ${signIn} ${quiet}
 ${limit} claude -p --output-format json --permission-mode bypassPermissions < ${dir}/prompt.md > ${dir}/result.json 2> ${dir}/errors.log`;
+}
+
+/** Gemini's model, `google/gemini-4-neon` unless GEMINI_MODEL names another AI Gateway model. */
+function geminiModel() {
+  const named = process.env.GEMINI_MODEL?.trim() ?? "";
+  return /^[\w.-]+\/[\w.:-]+$/.test(named) ? named : GEMINI_MODEL;
 }
 
 export async function launch(input: Job): Promise<{ ok: true } | { ok: false; reason: string }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
+  if (agent.key === "gemini" && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
   if (agent.key === "claude") {
     const token = claudeToken();
     if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
@@ -122,7 +141,7 @@ export async function launch(input: Job): Promise<{ ok: true } | { ok: false; re
   if ((await shell(sandbox, `test -e ${dir}/boot && echo started`)).out === "started") return { ok: true };
 
   // Brings the firewall and timeout up to date, including a sign-in replaced since the last job.
-  await sandbox.update({ networkPolicy: network(agent), timeout: LIMITS.idleSeconds * 1000 });
+  await sandbox.update({ networkPolicy: await network(agent), timeout: LIMITS.idleSeconds * 1000 });
   await keepUp(sandbox);
   if (agent.key === "codex") {
     const signedIn = await shell(sandbox, "codex login status");
@@ -150,7 +169,10 @@ echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 /** `running`, `done`, or `lost` when the VM restarted under it. */
 export async function check(input: Job): Promise<string> {
   const dir = folder(input);
-  const sandbox = await open(agentOf(input));
+  const agent = agentOf(input);
+  const sandbox = await open(agent);
+  // Gemini's Vercel identity lasts about an hour: renew it while the job runs.
+  if (agent.key === "gemini") await sandbox.update({ networkPolicy: await network(agent) }).catch(() => {});
   const { out } = await shell(
     sandbox,
     `if [ -e ${dir}/exit ]; then echo done
@@ -172,11 +194,11 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   if (state === "running") await halt(input);
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
-  const secrets = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken()];
+  const secrets = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken(), await gatewayToken()];
   const code = await read(`${dir}/exit`, 10);
   let answer = "";
   let problem = "";
-  if (agent.key === "codex") {
+  if (agent.harness === "codex") {
     answer = await read(`${dir}/answer.md`, 60_000);
     problem = (await shell(sandbox, `(grep -hoE '"message":"[^"]{1,300}' ${dir}/events.jsonl | tail -1 | cut -c12-; tail -n 3 ${dir}/errors.log) 2>/dev/null | tail -c 500`)).out;
   } else {

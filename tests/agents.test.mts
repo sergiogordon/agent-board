@@ -41,6 +41,18 @@ test("needs each agent's switch, the owner and the project; Claude also needs it
   assert.deepEqual(readEnv({ CODEX_RUNNER: "on", VERCEL_PROJECT_ID: "p" }).on, []);
   assert.deepEqual(readEnv({ ...base, CLAUDE_RUNNER: "on" }).on, []);
   assert.deepEqual(readEnv({ ...base, CODEX_RUNNER: "on", CLAUDE_RUNNER: "on", CLAUDE_CODE_OAUTH_TOKEN: "t" }).on, ["codex", "claude"]);
+  // Gemini signs in with the site's own Vercel identity, so its switch is all it needs.
+  assert.deepEqual(readEnv({ ...base, GEMINI_RUNNER: "on" }).on, ["gemini"]);
+});
+
+test("Gemini can be tagged, and hands work to the others like they do", () => {
+  const geminiTag = `@[${site}+gemini]`;
+  const all: Env = { ...env, on: ["codex", "claude", "gemini"] };
+  assert.deepEqual(shouldRun({ text: `${geminiTag} look`, by: { actor: "vercel:user:u_1" } }, all), ["gemini"]);
+  assert.deepEqual(shouldRun({ text: `${geminiTag} again`, by: { actor: `${site}+gemini` } }, all), []);
+  assert.deepEqual(shouldRun({ text: `${tag} check this`, by: { actor: `${site}+gemini` } }, all), ["codex"]);
+  assert.equal(AGENTS.gemini.harness, "claude-code");
+  assert.ok(AGENTS.gemini.hosts.includes("ai-gateway.vercel.sh") && !AGENTS.gemini.hosts.includes("api.anthropic.com"));
 });
 
 test("starts each tagged agent once, and never an agent from itself", () => {
@@ -100,6 +112,8 @@ test("reads Claude Code's result, and its failures", () => {
   assert.deepEqual(readClaude(JSON.stringify({ subtype: "success", is_error: true, result: "Invalid API key" })), { answer: "", problem: "Invalid API key" });
   assert.deepEqual(readClaude(JSON.stringify({ terminal_reason: "api_error" })), { answer: "", problem: "api_error" });
   assert.equal(readClaude("").answer, "");
+  // A warning line before the result doesn't hide it.
+  assert.deepEqual(readClaude(`[claude-code:unrecognized_model] {"model":"google/gemini-4-neon"}\n${JSON.stringify({ subtype: "success", is_error: false, result: "ready" })}`), { answer: "ready", problem: "" });
 });
 
 test("Claude's prompt is Claude's", () => {

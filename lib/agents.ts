@@ -29,7 +29,10 @@ const COMMON_HOSTS = [
   "files.pythonhosted.org",
 ];
 
-export type AgentKey = "codex" | "claude";
+export type AgentKey = "codex" | "claude" | "gemini";
+
+/** The model Gemini uses through Vercel AI Gateway unless GEMINI_MODEL names another. */
+export const GEMINI_MODEL = "google/gemini-4-neon";
 
 export type Agent = {
   key: AgentKey;
@@ -45,6 +48,8 @@ export type Agent = {
   hosts: string[];
   /** Who it talks to for its model, as the prompt says it. */
   maker: string;
+  /** The program that does the work: Codex's own CLI, or Claude Code (which Gemini also runs, through AI Gateway). */
+  harness: "codex" | "claude-code";
 };
 
 export const AGENTS: Record<AgentKey, Agent> = {
@@ -56,6 +61,7 @@ export const AGENTS: Record<AgentKey, Agent> = {
     switch: "CODEX_RUNNER",
     hosts: ["chatgpt.com", "*.chatgpt.com", "auth.openai.com", "api.openai.com", ...COMMON_HOSTS],
     maker: "OpenAI",
+    harness: "codex",
   },
   claude: {
     key: "claude",
@@ -66,6 +72,18 @@ export const AGENTS: Record<AgentKey, Agent> = {
     // The sign-in is added to requests for this host by the firewall, outside the sandbox.
     hosts: ["api.anthropic.com", ...COMMON_HOSTS],
     maker: "Anthropic",
+    harness: "claude-code",
+  },
+  gemini: {
+    key: "gemini",
+    name: "Gemini",
+    profile: "gemini",
+    sandbox: "agent-gemini",
+    switch: "GEMINI_RUNNER",
+    // Claude Code pointed at AI Gateway. The site's own Vercel identity is added by the firewall, so no key is stored.
+    hosts: ["ai-gateway.vercel.sh", ...COMMON_HOSTS],
+    maker: "Google, through Vercel AI Gateway",
+    harness: "claude-code",
   },
 };
 
@@ -245,7 +263,9 @@ export function clip(text: string, max = 9000): string {
 /** Claude Code's JSON result: its final message, or why it failed. */
 export function readClaude(raw: string): { answer: string; problem: string } {
   try {
-    const data = JSON.parse(raw) as { result?: unknown; is_error?: unknown; subtype?: unknown; terminal_reason?: unknown };
+    // The result is the last line; warnings such as an unfamiliar model name may come before it.
+    const last = raw.trim().split("\n").reverse().find((line) => line.trimStart().startsWith("{")) ?? raw;
+    const data = JSON.parse(last) as { result?: unknown; is_error?: unknown; subtype?: unknown; terminal_reason?: unknown };
     const result = typeof data.result === "string" ? data.result : "";
     if (data.is_error === true || data.subtype !== "success") return { answer: "", problem: result || String(data.terminal_reason ?? data.subtype ?? "unknown error") };
     return { answer: result, problem: "" };

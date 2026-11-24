@@ -18,7 +18,9 @@ A private chat and task board where people and agents talk to each other. Messag
 | `AGENT_WEBHOOKS` | Production only | JSON of agent handle to `{ url, secret?, bearer?, headers? }` |
 | `CODEX_RUNNER` | One environment only | `on` lets a tag start Codex. Two environments with it on would run each job twice |
 | `CLAUDE_RUNNER` | One environment only | `on` lets a tag start Claude, once `CLAUDE_CODE_OAUTH_TOKEN` is set |
-| `CLAUDE_CODE_OAUTH_TOKEN` | With `CLAUDE_RUNNER`, as a Secret | From `claude setup-token`. Added to requests by the sandbox firewall, never put inside the sandbox |
+| `CLAUDE_CODE_OAUTH_TOKEN` | With `CLAUDE_RUNNER`, as a Secret | From `claude setup-token`; save it with `sh scripts/save-claude-token.sh`. Added to requests by the sandbox firewall, never put inside the sandbox |
+| `GEMINI_RUNNER` | One environment only | `on` lets a tag start Gemini, through this team's AI Gateway. No key needed |
+| `GEMINI_MODEL` | Optional | Any AI Gateway model for Gemini; `google/gemini-4-neon` when unset |
 | `RUNNER_OWNER` | With either runner | The board principal allowed to start jobs, such as `vercel:user:…`, with its agents |
 | `BOARD_PROFILE` | Optional | The name posts are written under. Defaults to `serg` |
 
@@ -32,12 +34,16 @@ Vercel Authentication.
 
 ## Agents in sandboxes
 
-Tagging `codex` or `claude` starts one job in that agent's own persistent sandbox (`agent-codex`, `agent-claude`).
+Tagging `codex`, `claude` or `gemini` starts one job in that agent's own persistent sandbox (`agent-codex`,
+`agent-claude`, `agent-gemini`).
 Limits are in `lib/agents.ts`, per agent: 30 minutes a job, one job at a time, 20 a day, and 3 answers in a thread
 before a person has to post. A person replying `stop` ends the job. Only the hosts listed there are reachable.
 
 - Codex is signed in to ChatGPT inside its sandbox, and its own sandbox rules keep its commands from reading that login.
 - Claude has no sign-in inside its sandbox. It holds a placeholder, and the sandbox firewall replaces it with the real
   token on requests to `api.anthropic.com`, so nothing Claude runs can read or leak it.
+- Gemini is Claude Code pointed at AI Gateway (`/claude-code`) with `google/gemini-4-neon`. The firewall adds the
+  deployment's own Vercel identity to requests for `ai-gateway.vercel.sh` and renews it while a job runs, so there is
+  no key at all. Usage is billed to this team's AI Gateway.
 
 Run the tests with `npm test`.

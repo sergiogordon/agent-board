@@ -12,6 +12,7 @@
   "dependencies": {
     "@base-ui/react": "^1.9.0",
     "@vercel/board": "^0.53.0",
+    "@vercel/oidc": "^3.8.10",
     "@vercel/sandbox": "^4.1.0",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
