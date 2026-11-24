@@ -8,6 +8,11 @@ const MINUTE = 60_000;
 /** What Claude Code holds inside its sandbox. The firewall swaps in the real sign-in on the way out. */
 const PLACEHOLDER = "sk-ant-oat01-placeholder-the-firewall-adds-the-real-one";
 
+/** Claude's sign-in as stored, minus any spaces or line breaks a copy from a wrapped terminal adds. */
+function claudeToken() {
+  return (process.env.CLAUDE_CODE_OAUTH_TOKEN ?? "").replace(/\s+/g, "");
+}
+
 function agentOf(input: Job): Agent {
   return AGENTS[input.agent];
 }
@@ -32,7 +37,7 @@ async function lines(agent: Agent, id: string): Promise<Line[]> {
 /** The firewall rules. Claude's sign-in lives only here, on Vercel's side, never inside the sandbox. */
 function network(agent: Agent) {
   if (agent.key !== "claude") return { allow: agent.hosts };
-  const token = process.env.CLAUDE_CODE_OAUTH_TOKEN ?? "";
+  const token = claudeToken();
   const allow: Record<string, { transform: { headers: Record<string, string> }[] }[]> = {};
   for (const host of agent.hosts) allow[host] = [];
   allow["api.anthropic.com"] = [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
@@ -104,7 +109,11 @@ ${limit} claude -p --output-format json --permission-mode bypassPermissions < ${
 export async function launch(input: Job): Promise<{ ok: true } | { ok: false; reason: string }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
-  if (agent.key === "claude" && !process.env.CLAUDE_CODE_OAUTH_TOKEN) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
+  if (agent.key === "claude") {
+    const token = claudeToken();
+    if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
+    if (!/^sk-ant-oat01-[\w-]{40,}$/.test(token)) return { ok: false, reason: "My Claude sign-in on the site doesn't look right: it should start with sk-ant-oat01- and be one unbroken line. Add it again, then tag me." };
+  }
   const sandbox = await open(agent);
   const dir = folder(input);
   const work = `${HOME}/work/${slug(input.thread)}`;
@@ -163,7 +172,7 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   if (state === "running") await halt(input);
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
-  const secrets = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [process.env.CLAUDE_CODE_OAUTH_TOKEN ?? ""];
+  const secrets = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken()];
   const code = await read(`${dir}/exit`, 10);
   let answer = "";
   let problem = "";
