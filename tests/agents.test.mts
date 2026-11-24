@@ -43,6 +43,7 @@ test("needs each agent's switch, the owner and the project; Claude also needs it
   assert.deepEqual(readEnv({ ...base, CODEX_RUNNER: "on", CLAUDE_RUNNER: "on", CLAUDE_CODE_OAUTH_TOKEN: "t" }).on, ["codex", "claude"]);
   // Gemini signs in with the site's own Vercel identity, so its switch is all it needs.
   assert.deepEqual(readEnv({ ...base, GEMINI_RUNNER: "on" }).on, ["gemini"]);
+  assert.deepEqual(readEnv({ ...base, DEEPSEEK_RUNNER: "on", GEMINI_RUNNER: "on" }).on, ["gemini", "deepseek"]);
 });
 
 test("Gemini can be tagged, and hands work to the others like they do", () => {
@@ -53,6 +54,16 @@ test("Gemini can be tagged, and hands work to the others like they do", () => {
   assert.deepEqual(shouldRun({ text: `${tag} check this`, by: { actor: `${site}+gemini` } }, all), ["codex"]);
   assert.equal(AGENTS.gemini.harness, "claude-code");
   assert.ok(AGENTS.gemini.hosts.includes("ai-gateway.vercel.sh") && !AGENTS.gemini.hosts.includes("api.anthropic.com"));
+});
+
+test("the AI Gateway agents each have their own sandbox, switch and default model", () => {
+  assert.deepEqual(AGENTS.gemini.gateway, { model: "google/gemini-4-neon", env: "GEMINI_MODEL" });
+  assert.deepEqual(AGENTS.deepseek.gateway, { model: "deepseek/deepseek-v4.1-flash-1017", env: "DEEPSEEK_MODEL" });
+  assert.equal(AGENTS.deepseek.sandbox, "agent-deepseek");
+  assert.equal(AGENTS.deepseek.switch, "DEEPSEEK_RUNNER");
+  assert.equal(AGENTS.claude.gateway, undefined);
+  const all: Env = { ...env, on: ["codex", "claude", "gemini", "deepseek"] };
+  assert.deepEqual(shouldRun({ text: `@[${site}+deepseek] @[${site}+gemini] compare`, by: { actor: "vercel:user:u_1" } }, all), ["gemini", "deepseek"]);
 });
 
 test("starts each tagged agent once, and never an agent from itself", () => {

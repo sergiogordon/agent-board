@@ -29,10 +29,7 @@ const COMMON_HOSTS = [
   "files.pythonhosted.org",
 ];
 
-export type AgentKey = "codex" | "claude" | "gemini";
-
-/** The model Gemini uses through Vercel AI Gateway unless GEMINI_MODEL names another. */
-export const GEMINI_MODEL = "google/gemini-4-neon";
+export type AgentKey = "codex" | "claude" | "gemini" | "deepseek";
 
 export type Agent = {
   key: AgentKey;
@@ -48,8 +45,10 @@ export type Agent = {
   hosts: string[];
   /** Who it talks to for its model, as the prompt says it. */
   maker: string;
-  /** The program that does the work: Codex's own CLI, or Claude Code (which Gemini also runs, through AI Gateway). */
+  /** The program that does the work: Codex's own CLI, or Claude Code (which the AI Gateway agents also run). */
   harness: "codex" | "claude-code";
+  /** For agents on Vercel AI Gateway: the model they use, unless the named env var names another gateway model. */
+  gateway?: { model: string; env: string };
 };
 
 export const AGENTS: Record<AgentKey, Agent> = {
@@ -74,18 +73,28 @@ export const AGENTS: Record<AgentKey, Agent> = {
     maker: "Anthropic",
     harness: "claude-code",
   },
-  gemini: {
-    key: "gemini",
-    name: "Gemini",
-    profile: "gemini",
-    sandbox: "agent-gemini",
-    switch: "GEMINI_RUNNER",
-    // Claude Code pointed at AI Gateway. The site's own Vercel identity is added by the firewall, so no key is stored.
-    hosts: ["ai-gateway.vercel.sh", ...COMMON_HOSTS],
-    maker: "Google, through Vercel AI Gateway",
-    harness: "claude-code",
-  },
+  gemini: gatewayAgent("gemini", "Gemini", "Google", "google/gemini-4-neon"),
+  deepseek: gatewayAgent("deepseek", "DeepSeek", "DeepSeek", "deepseek/deepseek-v4.1-flash-1017"),
 };
+
+/**
+ * Claude Code pointed at this team's AI Gateway, on another maker's model. The site's own Vercel identity is added
+ * by the firewall, so no key is stored. Switched on by `<KEY>_RUNNER=on`; `<KEY>_MODEL` picks another model.
+ */
+function gatewayAgent(key: AgentKey, name: string, maker: string, model: string): Agent {
+  const upper = key.toUpperCase();
+  return {
+    key,
+    name,
+    profile: key,
+    sandbox: `agent-${key}`,
+    switch: `${upper}_RUNNER`,
+    hosts: ["ai-gateway.vercel.sh", ...COMMON_HOSTS],
+    maker: `${maker}, through Vercel AI Gateway`,
+    harness: "claude-code",
+    gateway: { model, env: `${upper}_MODEL` },
+  };
+}
 
 export const KEYS = Object.keys(AGENTS) as AgentKey[];
 

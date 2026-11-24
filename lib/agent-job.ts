@@ -1,7 +1,7 @@
 import { Sandbox } from "@vercel/sandbox";
 import { getVercelOidcToken } from "@vercel/oidc";
 import { hub } from "@/lib/board";
-import { type Agent, AGENTS, GEMINI_MODEL, answersSincePerson, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, secretsIn, slug, stopRequested, took } from "@/lib/agents";
+import { type Agent, AGENTS, answersSincePerson, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Job } from "@/workflows/agent";
 
 const HOME = "/vercel";
@@ -113,21 +113,21 @@ function command(agent: Agent, dir: string, work: string): string {
   const signIn =
     agent.key === "claude"
       ? `CLAUDE_CODE_OAUTH_TOKEN=${PLACEHOLDER}`
-      : `ANTHROPIC_BASE_URL=https://${GATEWAY}/claude-code ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN=placeholder-the-firewall-adds-the-real-one ANTHROPIC_MODEL=${geminiModel()} ANTHROPIC_DEFAULT_HAIKU_MODEL=${geminiModel()} ANTHROPIC_SMALL_FAST_MODEL=${geminiModel()}`;
+      : `ANTHROPIC_BASE_URL=https://${GATEWAY}/claude-code ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN=placeholder-the-firewall-adds-the-real-one ANTHROPIC_MODEL=${model(agent)} ANTHROPIC_DEFAULT_HAIKU_MODEL=${model(agent)} ANTHROPIC_SMALL_FAST_MODEL=${model(agent)}`;
   return `export ${signIn} ${quiet}
 ${limit} claude -p --output-format json --permission-mode bypassPermissions < ${dir}/prompt.md > ${dir}/result.json 2> ${dir}/errors.log`;
 }
 
-/** Gemini's model, `google/gemini-4-neon` unless GEMINI_MODEL names another AI Gateway model. */
-function geminiModel() {
-  const named = process.env.GEMINI_MODEL?.trim() ?? "";
-  return /^[\w.-]+\/[\w.:-]+$/.test(named) ? named : GEMINI_MODEL;
+/** A gateway agent's model: its default, unless its `<KEY>_MODEL` env var names another AI Gateway model. */
+function model(agent: Agent) {
+  const named = (agent.gateway ? process.env[agent.gateway.env] : "")?.trim() ?? "";
+  return /^[\w.-]+\/[\w.:-]+$/.test(named) ? named : (agent.gateway?.model ?? "");
 }
 
 export async function launch(input: Job): Promise<{ ok: true } | { ok: false; reason: string }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
-  if (agent.key === "gemini" && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
+  if (agent.gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
   if (agent.key === "claude") {
     const token = claudeToken();
     if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
@@ -171,8 +171,8 @@ export async function check(input: Job): Promise<string> {
   const dir = folder(input);
   const agent = agentOf(input);
   const sandbox = await open(agent);
-  // Gemini's Vercel identity lasts about an hour: renew it while the job runs.
-  if (agent.key === "gemini") await sandbox.update({ networkPolicy: await network(agent) }).catch(() => {});
+  // A gateway agent's Vercel identity lasts about an hour: renew it while the job runs.
+  if (agent.gateway) await sandbox.update({ networkPolicy: await network(agent) }).catch(() => {});
   const { out } = await shell(
     sandbox,
     `if [ -e ${dir}/exit ]; then echo done
