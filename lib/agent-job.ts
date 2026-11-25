@@ -1,7 +1,7 @@
 import { Sandbox } from "@vercel/sandbox";
 import { getVercelOidcToken } from "@vercel/oidc";
 import { hub } from "@/lib/board";
-import { type Agent, AGENTS, answersSincePerson, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, secretsIn, slug, stopRequested, took } from "@/lib/agents";
+import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Job } from "@/workflows/agent";
 
 const HOME = "/vercel";
@@ -80,16 +80,6 @@ async function shell(sandbox: Sandbox, script: string) {
 
 export async function begin(input: Job): Promise<{ status: string | null; reason: string }> {
   const agent = agentOf(input);
-  const env = readEnv(process.env);
-  const thread = await lines(agent, input.thread);
-  if (answersSincePerson(thread, agent, env, siteProfile()) >= LIMITS.perThread) {
-    await me(agent).reply(input.id, {
-      id: `${agent.key}-paused-${input.id}`,
-      text: `I've answered ${LIMITS.perThread} times here without a person posting, so I'm pausing. Reply here to let me go on.`,
-      labels: { [label(agent)]: "finished" },
-    });
-    return { status: null, reason: "thread limit" };
-  }
   const posted = await me(agent).reply(input.id, { id: `${agent.key}-status-${input.id}`, text: "Starting.", labels: { [label(agent)]: "working" } });
   return { status: posted.id, reason: "" };
 }
@@ -187,7 +177,7 @@ export async function halt(input: Job) {
   await shell(await open(agentOf(input)), `pkill -TERM -P "$(cat ${folder(input)}/pid)"; true`);
 }
 
-export async function collect(input: Job, state: string, stopped: boolean): Promise<{ note: string; text: string | null }> {
+export async function collect(input: Job, state: string, stopped: boolean): Promise<{ note: string | null; text: string | null }> {
   const agent = agentOf(input);
   const dir = folder(input);
   const sandbox = await open(agent);
@@ -214,12 +204,19 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   if (code === "124" || code === "137" || state === "running") return { note: `Stopped at the ${LIMITS.jobSeconds / 60}-minute limit.`, text: answer ? clip(answer) : null };
   if (state === "lost") return { note: "My sandbox restarted partway, so the job was lost. Tag me again.", text: null };
   if (code !== "0" || !answer) return { note: `I couldn't finish (exit ${code || "unknown"}).${problem ? `\n\n\`\`\`\n${problem}\n\`\`\`` : ""}`, text: null };
-  return { note: `Done in ${took(seconds)}.`, text: clip(answer) };
+  // No "Done" line: the answer is the news, and settle removes the status line.
+  return { note: null, text: clip(answer) };
 }
 
-export async function settle(input: Job, status: string, text: string, answer: string | null) {
+/** Posts the answer, if any. With no note the status line goes away; otherwise it shows the note. */
+export async function settle(input: Job, status: string, text: string | null, answer: string | null) {
   const agent = agentOf(input);
   if (answer) await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result" } });
+  if (text === null && answer) {
+    await me(agent).delete(status);
+    return;
+  }
+  text ??= "Finished.";
   await me(agent).edit(status, text);
   await me(agent).label(status, { set: { [label(agent)]: "finished" } });
 }

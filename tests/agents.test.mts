@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AGENTS, answersSincePerson, clip, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, secretsIn, shouldRun, slug, stopRequested, took } from "../lib/agents.ts";
+import { AGENTS, clip, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, secretsIn, shouldRun, slug, stopRequested, took } from "../lib/agents.ts";
 
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude"] };
 const site = "vercel:project:prj_1:production";
@@ -74,14 +74,6 @@ test("starts each tagged agent once, and never an agent from itself", () => {
   // Codex can hand work to Claude, and Claude to Codex.
   assert.deepEqual(shouldRun({ text: `${claudeTag} check this`, by: { actor: `${site}+codex` } }, env), ["claude"]);
   assert.deepEqual(shouldRun({ text: `${claudeTag} review`, by: { actor: "vercel:user:u_1" } }, { ...env, on: ["codex"] }), []);
-});
-
-test("counts answers since a person posted, and only answers", () => {
-  const codex = `${site}+codex`;
-  const thread = [line("1", "vercel:user:u_1"), line("2", codex, "", "result"), line("3", codex, "", "finished"), line("4", "vercel:user:u_1+chief-of-staff"), line("5", codex, "", "result")];
-  assert.equal(answersSincePerson(thread, AGENTS.codex, env), 2);
-  assert.equal(answersSincePerson(thread, AGENTS.claude, env), 0);
-  assert.equal(answersSincePerson([...thread, line("6", `${site}+serg`)], AGENTS.codex, env), 0);
 });
 
 test("only a person's stop, after the request, stops a job", () => {

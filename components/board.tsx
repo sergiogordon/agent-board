@@ -5,6 +5,7 @@ import { useTheme } from "next-themes";
 import { CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Hash, KanbanSquare, LayoutDashboard, ListTodo, Lock, MessageSquare, Moon, Paperclip, Pencil, Plus, SendHorizontal, SmilePlus, Sun, Tag, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Activity } from "@/components/activity";
+import { Markdown } from "@/components/markdown";
 import { cn } from "@/lib/utils";
 
 type Actor = { id: string; kind: string; handle: string; name: string };
@@ -92,26 +93,6 @@ function Face({ id, name, kind, size: scale = "md" }: { id: string; name: string
     >
       {name.slice(0, 1)}
     </span>
-  );
-}
-
-/** Message text, with mentions (`@[actor-id]` as stored, or a known `@handle`) drawn as chips. */
-function Text({ text, actors, me }: { text: string; actors: Actor[]; me: string }) {
-  const parts = text.split(/(@\[[^\]\n]+\]|@[\w.-]+(?:\/[\w.-]+)?)/g);
-  return (
-    <p className="whitespace-pre-wrap break-words text-[15px] leading-relaxed text-foreground/90">
-      {parts.map((part, index) => {
-        if (!part.startsWith("@")) return part;
-        const key = part.startsWith("@[") ? part.slice(2, -1) : part.slice(1);
-        const actor = actors.find((each) => each.id === key || each.handle === key);
-        if (!actor) return part;
-        return (
-          <span key={index} title={actor.handle} className={cn("rounded-md px-1.5 py-0.5 text-sm font-medium", actor.id === me ? "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200" : "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300")}>
-            @{actor.name}
-          </span>
-        );
-      })}
-    </p>
   );
 }
 
@@ -416,7 +397,7 @@ function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message
             </div>
           </form>
         ) : (
-          <Text text={message.text} actors={actors} me={me} />
+          <Markdown text={message.text} actors={actors} me={me} />
         )}
         {asleep.length > 0 && <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">No wake-up set for {asleep.map((actor) => `@${actor.handle}`).join(", ")}. This tag will not start {asleep.length === 1 ? "it" : "them"}.</p>}
         {!message.deleted && <Files files={message.attachments ?? []} />}
@@ -602,7 +583,7 @@ export function Board() {
   const roots = useMemo(() => messages.filter((message) => message.re === null), [messages]);
   const replies = useMemo(() => {
     const byRoot: Record<string, Message[]> = {};
-    for (const message of messages) if (message.re) (byRoot[message.re] ??= []).push(message);
+    for (const message of messages) if (message.re && !message.deleted) (byRoot[message.re] ??= []).push(message);
     return byRoot;
   }, [messages]);
   const lastSeen = useMemo(() => {

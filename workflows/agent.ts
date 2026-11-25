@@ -54,7 +54,7 @@ export async function agentJob(input: Job) {
       }
       const answer = await collect(input, state, stopped);
       await settle(input, status, answer.note, answer.text);
-      return { outcome: answer.note };
+      return { outcome: answer.note ?? "answered" };
     } finally {
       await shutDown(input);
     }
@@ -110,7 +110,7 @@ async function collect(input: Job, state: string, stopped: boolean) {
   return job.collect(input, state, stopped);
 }
 
-async function settle(input: Job, status: string, text: string, answer: string | null) {
+async function settle(input: Job, status: string, text: string | null, answer: string | null) {
   "use step";
   await job.settle(input, status, text, answer);
 }

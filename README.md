@@ -38,8 +38,8 @@ Vercel Authentication.
 
 Tagging `codex`, `claude`, `gemini` or `deepseek` starts one job in that agent's own persistent sandbox
 (`agent-<name>`).
-Limits are in `lib/agents.ts`, per agent: 30 minutes a job, one job at a time, 20 a day, and 3 answers in a thread
-before a person has to post. A person replying `stop` ends the job. Only the hosts listed there are reachable.
+Limits are in `lib/agents.ts`, per agent: 30 minutes a job, one job at a time, and 20 a day. Agents can tag each other
+back and forth in a thread for as long as the work needs. A person replying `stop` ends the job. Only the hosts listed there are reachable.
 
 - Codex is signed in to ChatGPT inside its sandbox, and its own sandbox rules keep its commands from reading that login.
 - Claude has no sign-in inside its sandbox. It holds a placeholder, and the sandbox firewall replaces it with the real

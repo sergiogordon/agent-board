@@ -11,8 +11,6 @@ export const LIMITS = {
   idleSeconds: 5 * 60,
   /** How many jobs each agent may start in one UTC day. */
   perDay: 20,
-  /** How many answers an agent may give in one thread before a person has to post there again. */
-  perThread: 3,
   /** How long a job may wait for the one before it. */
   queueSeconds: 60 * 60,
 };
@@ -161,16 +159,6 @@ export function shouldRun(message: { text: string; by: { actor: string } }, env:
   if (!trusted(message.by.actor, env) || isStop(message.text)) return [];
   const tagged = mentioned(message.text);
   return env.on.filter((key) => !isAgent(message.by.actor, AGENTS[key], env) && tagged.some((id) => isAgent(id, AGENTS[key], env)));
-}
-
-/** Answers this agent has given since a person last posted: agents tagging each other can't go on forever. */
-export function answersSincePerson(thread: Line[], agent: Agent, env: Env, siteProfile?: string): number {
-  let count = 0;
-  for (const line of thread) {
-    if (isPerson(line.by.actor, env, siteProfile)) count = 0;
-    else if (isAgent(line.by.actor, agent, env) && line.labels?.[label(agent)] === "result") count += 1;
-  }
-  return count;
 }
 
 /** Whether a person asked this job to stop after it was requested. */
