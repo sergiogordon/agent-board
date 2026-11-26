@@ -132,6 +132,29 @@ export function isAgent(actor: string, agent: Agent, env: Env): boolean {
   return profile === agent.profile && (principal === site(env) || principal === env.owner);
 }
 
+/** Old or test profiles the @ picker leaves out. Their past messages still show their names. */
+export const RETIRED_PROFILES = ["codex-mini", "tester"];
+
+/**
+ * The actors the @ picker offers: one entry per agent that a tag can reach. It leaves out this site's copies
+ * on other deployments (preview, development), the owner's duplicates of the site's sandbox agents (both
+ * names start the same job, so the site's is shown), and retired profiles.
+ */
+export function pickable<T extends { id: string }>(actors: T[], env: Env): T[] {
+  const ids = new Set(actors.map((actor) => actor.id));
+  const ours = `vercel:project:${env.project}:`;
+  return actors.filter(({ id }) => {
+    const { principal, profile } = split(id);
+    if (profile && RETIRED_PROFILES.includes(profile)) return false;
+    if (env.project && principal.startsWith(ours)) {
+      const where = principal.slice(ours.length);
+      return where === "production" || where === env.environment;
+    }
+    const twin = env.owner && principal === env.owner && profile && (KEYS as string[]).includes(profile) && ids.has(`${ours}production+${profile}`);
+    return !twin;
+  });
+}
+
 /** Any agent this runner can start, switched on or not. */
 export function isAnyAgent(actor: string, env: Env): boolean {
   return KEYS.some((key) => isAgent(actor, AGENTS[key], env));

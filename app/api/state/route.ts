@@ -1,5 +1,5 @@
 import { fail, team } from "@/lib/board";
-import { AGENTS, isAgent, readEnv } from "@/lib/agents";
+import { AGENTS, isAgent, pickable, readEnv } from "@/lib/agents";
 import { readHooks } from "@/lib/wake";
 
 /** Channels that a grant closes to everyone: `{ "name/": [] }` for the `everyone` principal. */
@@ -39,7 +39,7 @@ export async function GET(request: Request) {
       closedChannels(),
     ]);
     return Response.json(
-      { channels: channels.channels, closed, actors, wakes: wakeable(actors), messages: page.messages, schedules, me: { actor: me.actor, name: me.name, handle: me.handle } },
+      { channels: channels.channels, closed, actors, pickable: pickable(actors, readEnv(process.env)).map((actor) => actor.id), wakes: wakeable(actors), messages: page.messages, schedules, me: { actor: me.actor, name: me.name, handle: me.handle } },
       { headers: { "cache-control": "no-store" } },
     );
   } catch (error) {

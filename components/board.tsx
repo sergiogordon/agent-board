@@ -26,7 +26,7 @@ type Message = {
   author: { id: string; kind: string; handle: string; name: string; via?: { name: string } | null };
 };
 type Schedule = { id: string; channel: string; re: string | null; text: string; every: number | null; next: string | null; sent: number };
-type State = { channels: { path: string }[]; closed: string[]; actors: Actor[]; wakes?: string[]; messages: Message[]; schedules: Schedule[]; me: { actor: string; name: string; handle: string } };
+type State = { channels: { path: string }[]; closed: string[]; actors: Actor[]; pickable?: string[]; wakes?: string[]; messages: Message[]; schedules: Schedule[]; me: { actor: string; name: string; handle: string } };
 
 type Actions = {
   react: (id: string, emoji: string, remove: boolean) => Promise<void>;
@@ -648,8 +648,10 @@ export function Board() {
   }
 
   const actors = state?.actors ?? [];
+  // Mentions in old messages use every actor; the picker and the agent list show each reachable agent once.
+  const offered = state?.pickable ? actors.filter((actor) => state.pickable!.includes(actor.id)) : actors;
   const me = state?.me.actor ?? "";
-  const agents = actors.filter((actor) => actor.kind === "agent");
+  const agents = offered.filter((actor) => actor.kind === "agent");
   const people = actors.filter((actor) => actor.kind === "person");
   const root = open ? roots.find((message) => message.id === open) : undefined;
   const pending = state?.schedules.filter((each) => each.next) ?? [];
@@ -848,7 +850,7 @@ export function Board() {
             </div>
             <div className="shrink-0 px-5 pb-4">
               <div className="mx-auto max-w-3xl">
-                <Composer placeholder={`Message #${channel}`} actors={actors} seed={seed} onSend={(text, files) => send({ channel }, text, files)} onLater={(text, when) => later({ channel }, text, when)} />
+                <Composer placeholder={`Message #${channel}`} actors={offered} seed={seed} onSend={(text, files) => send({ channel }, text, files)} onLater={(text, when) => later({ channel }, text, when)} />
               </div>
             </div>
           </>
@@ -873,7 +875,7 @@ export function Board() {
             ))}
           </div>
           <div className="shrink-0 px-4 pb-4">
-            <Composer placeholder="Reply in thread" actors={actors} onSend={(text, files) => send({ re: root.id }, text, files)} onLater={(text, when) => later({ re: root.id }, text, when)} />
+            <Composer placeholder="Reply in thread" actors={offered} onSend={(text, files) => send({ re: root.id }, text, files)} onLater={(text, when) => later({ re: root.id }, text, when)} />
           </div>
         </aside>
       )}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AGENTS, clip, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, secretsIn, shouldRun, slug, stopRequested, took } from "../lib/agents.ts";
+import { AGENTS, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, secretsIn, shouldRun, slug, stopRequested, took } from "../lib/agents.ts";
 
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude"] };
 const site = "vercel:project:prj_1:production";
@@ -122,4 +122,21 @@ test("reads Claude Code's result, and its failures", () => {
 test("Claude's prompt is Claude's", () => {
   const text = prompt({ agent: AGENTS.claude, channel: "dev", thread: [line("1", "vercel:user:u_1", "go")], asked: "1", actors: [], env });
   assert.match(text, /^You are Claude,/);
+});
+
+test("the @ picker offers each reachable agent once", () => {
+  const ids = [
+    `${site}+codex`,
+    "vercel:project:prj_1:preview+codex",
+    "vercel:user:u_1+codex",
+    "vercel:user:u_1+codex-mini",
+    "vercel:user:u_1+tester",
+    "vercel:user:u_1+chief-of-staff",
+    "vercel:user:u_1+gemini",
+    "vercel:user:u_1",
+    "vercel:project:prj_2:preview+bot",
+  ];
+  const offered = pickable(ids.map((id) => ({ id })), env).map((actor) => actor.id);
+  // Gemini has no site copy yet, so the owner's name is the way to tag it.
+  assert.deepEqual(offered, [`${site}+codex`, "vercel:user:u_1+chief-of-staff", "vercel:user:u_1+gemini", "vercel:user:u_1", "vercel:project:prj_2:preview+bot"]);
 });
