@@ -135,6 +135,15 @@ export function isAgent(actor: string, agent: Agent, env: Env): boolean {
   return profile === agent.profile && (principal === site(env) || principal === env.owner);
 }
 
+/** The owner's agents that watch the board for their own tags, such as Antigravity on the owner's Mac. */
+const SELF_WAKING = "antigravity";
+
+/** Whether nothing here has to wake this actor because it watches for itself. `names` is `SELF_WAKING`, when set. */
+export function watchesItself(actor: string, env: Env, names = SELF_WAKING): boolean {
+  const { principal, profile } = split(actor);
+  return principal === env.owner && profile !== null && names.split(",").map((each) => each.trim()).includes(profile);
+}
+
 /** Old or test profiles the @ picker leaves out. Their past messages still show their names. */
 export const RETIRED_PROFILES = ["codex-mini", "tester"];
 

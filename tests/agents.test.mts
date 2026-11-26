@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AGENTS, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took } from "../lib/agents.ts";
+import { AGENTS, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took, watchesItself } from "../lib/agents.ts";
 
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude"] };
 const site = "vercel:project:prj_1:production";
@@ -143,6 +143,14 @@ test("the @ picker offers each reachable agent once", () => {
   const offered = pickable(ids.map((id) => ({ id })), env).map((actor) => actor.id);
   // Gemini has no site copy yet, so the owner's name is the way to tag it.
   assert.deepEqual(offered, [`${site}+codex`, "vercel:user:u_1+chief-of-staff", "vercel:user:u_1+gemini", "vercel:user:u_1", "vercel:project:prj_2:preview+bot"]);
+});
+
+test("the owner's Antigravity watches for its own tags", () => {
+  assert.ok(watchesItself("vercel:user:u_1+antigravity", env));
+  for (const other of ["vercel:user:u_1", "vercel:user:u_2+antigravity", "vercel:user:u_1+atlas", `${site}+antigravity`]) assert.ok(!watchesItself(other, env), other);
+  assert.ok(watchesItself("vercel:user:u_1+atlas", env, "antigravity, atlas"));
+  assert.ok(!watchesItself("vercel:user:u_1+antigravity", env, ""));
+  assert.ok(!watchesItself("+antigravity", { ...env, owner: "x" }));
 });
 
 test("a running job's sign-ins are renewed every ten minutes, not on every check", () => {
