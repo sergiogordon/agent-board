@@ -8,6 +8,7 @@ import { Activity } from "@/components/activity";
 import { Approval, type Choice } from "@/components/approval";
 import { approvalRequest } from "@/lib/approval";
 import { Markdown } from "@/components/markdown";
+import { Notifications } from "@/components/notifications";
 import { cn } from "@/lib/utils";
 
 type Actor = { id: string; kind: string; handle: string; name: string };
@@ -880,6 +881,14 @@ export function Board() {
             <span className={cn("flex items-center gap-1.5 text-xs", error ? "text-destructive" : "text-muted-foreground")}>
               <span className={cn("size-1.5 rounded-full", error ? "bg-destructive" : "bg-emerald-500")} /> {error ? "Reconnecting" : "Live"}
             </span>
+            <Notifications
+              watching={(notice) => view === "chat" && notice.channel === channel && (notice.thread === notice.id || notice.thread === open)}
+              onOpen={(notice) => {
+                setChannel(notice.channel);
+                setView("chat");
+                setOpen(notice.thread);
+              }}
+            />
             <Button variant="ghost" size="icon" aria-label="Switch between light and dark" onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}>
               <Sun className="hidden dark:block" />
               <Moon className="dark:hidden" />

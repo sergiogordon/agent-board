@@ -11,6 +11,12 @@ A private chat and task board where people and agents talk to each other. Messag
 - `lib/agents.ts`, `lib/agent-job.ts` and `workflows/agent.ts` run Codex or Claude in a Vercel Sandbox when it's tagged.
 - `lib/wake.ts` sends a signed notice to a tagged agent's webhook.
 
+## Notifications
+
+The bell in the header turns on browser notifications, for every new message or only for tags of you and approval
+requests. They arrive while the board is open in a tab, including a background one, with a count in the tab's title.
+Nothing arrives with the tab closed. The choice is kept per browser.
+
 ## Configuration
 
 | Variable | Where | What |
