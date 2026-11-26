@@ -1,13 +1,14 @@
 /**
- * Agents' access to the owner's services. The sandbox firewall adds each sign-in on the way out, so no token is
- * ever inside a sandbox. Jobs can only read; a job the owner approved can also write, to what was approved and
- * nothing else. Dependency-free, so tests can run it in plain Node.
+ * Agents' access to the owner's services, held to by the sandbox firewall. Jobs can only read; a job the owner
+ * approved can also write, to what was approved and nothing else. GitHub is signed in inside each sandbox by the
+ * owner, so the firewall only decides what may be sent. The Vercel token stays outside and the firewall adds it.
+ * Dependency-free, so tests can run it in plain Node.
  */
 import type { NetworkPolicyMatch, NetworkPolicyRule } from "@vercel/sandbox";
 import type { Grant } from "./approval.ts";
 
-/** The sign-ins one job gets. A missing one means no access to that service. */
-export type Access = { github?: string; vercel?: string };
+/** What one job has: whether its sandbox is signed in to GitHub, and the Vercel token the firewall may add. */
+export type Access = { github?: boolean; vercel?: string };
 
 /** An approved job's grant, with whether pushing code is allowed (see `accessRules`). */
 export type Allowed = Grant & { push: boolean };
@@ -24,7 +25,8 @@ const refuse: NetworkPolicyRule = { response: { statusCode: 403, body: BLOCKED, 
 const READS = ["GET", "HEAD"];
 const WRITES = ["POST", "PUT", "PATCH", "DELETE"];
 
-const signedIn = (authorization: string) => [{ headers: { authorization } }];
+/** The firewall only counts a rule that changes something, so letting a request through adds a harmless header. */
+const through = [{ headers: { "x-agent-board": "allowed" } }];
 
 /** Hosts an agent downloads from. With private code in the sandbox, nothing may be sent or published to them. */
 const DOWNLOAD_ONLY = [
@@ -84,35 +86,30 @@ function vercelPaths(project: string): string[] {
 }
 
 /**
- * Firewall rules per host. Rules run in order and the first that matches decides. Empty when there's no access.
+ * Firewall rules per host, for every job. Rules run in order and the first that matches decides.
  * `grant` opens writes for an approved job. `grant.push` also lets git push to its repository; a push can land on
  * any branch, so the caller allows it only for production, or when GitHub itself protects the main branch.
  */
 export function accessRules(access: Access, grant?: Allowed): Record<string, NetworkPolicyRule[]> {
   const rules: Record<string, NetworkPolicyRule[]> = {};
-  if (!access.github && !access.vercel) return rules;
   for (const host of DOWNLOAD_ONLY) rules[host] = [{ match: { method: WRITES }, ...refuse }];
-  if (access.github) {
-    const git = signedIn(`Basic ${btoa(`x-access-token:${access.github}`)}`);
-    const api = signedIn(`Bearer ${access.github}`);
-    const writes = grant ? githubWrites(grant).map((match) => ({ match, transform: api })) : [];
-    rules["api.github.com"] = [disguised, ...writes, { match: { method: READS }, transform: api }, refuse];
-    const push: NetworkPolicyRule[] =
-      grant?.push && grant.repo ? [{ match: { method: ["GET", "POST"], path: { regex: `(?i)^/${escape(grant.repo)}(\\.git)?/(info/refs|git-receive-pack)$` } }, transform: git }] : [];
-    rules["github.com"] = [
-      disguised,
-      ...push,
-      // Pushing starts by asking for `git-receive-pack`; both steps are refused.
-      { match: { path: { regex: "git-receive-pack" } }, ...refuse },
-      { match: { queryString: [{ key: { exact: "service" }, value: { exact: "git-receive-pack" } }] }, ...refuse },
-      { match: { method: READS }, transform: git },
-      // Cloning and fetching are the one POST that only reads.
-      { match: { method: ["POST"], path: { regex: "/git-upload-pack$" } }, transform: git },
-      refuse,
-    ];
-  }
+
+  const allow = (match: NetworkPolicyMatch): NetworkPolicyRule => ({ match, transform: through });
+  rules["api.github.com"] = [disguised, ...(grant ? githubWrites(grant).map(allow) : []), allow({ method: READS }), refuse];
+  rules["github.com"] = [
+    disguised,
+    ...(grant?.push && grant.repo ? [allow({ method: ["GET", "POST"], path: { regex: `(?i)^/${escape(grant.repo)}(\\.git)?/(info/refs|git-receive-pack)$` } })] : []),
+    // Pushing starts by asking for `git-receive-pack`; both steps are refused.
+    { match: { path: { regex: "git-receive-pack" } }, ...refuse },
+    { match: { queryString: [{ key: { exact: "service" }, value: { exact: "git-receive-pack" } }] }, ...refuse },
+    allow({ method: READS }),
+    // Cloning and fetching are the one POST that only reads.
+    allow({ method: ["POST"], path: { regex: "/git-upload-pack$" } }),
+    refuse,
+  ];
+
   if (access.vercel) {
-    const vercel = signedIn(`Bearer ${access.vercel}`);
+    const vercel = [{ headers: { authorization: `Bearer ${access.vercel}` } }];
     const writes = grant?.level === "production" && grant.project ? vercelPaths(grant.project).map((regex) => ({ match: { method: ["POST", "PATCH", "DELETE"], path: { regex } }, transform: vercel })) : [];
     rules["api.vercel.com"] = [disguised, ...writes, ...VERCEL_READS.map((regex) => ({ match: { method: ["GET"], path: { regex } }, transform: vercel })), refuse];
   }
@@ -144,15 +141,15 @@ export function accessNote(access: Access, grant?: Allowed): string {
     return "- You have no GitHub, cloud or other logins, and you can't reach any site outside a short list. You can clone public repositories and install packages, but you can't push, deploy or send anything. If a task needs that, say what is missing.";
   }
   const lines = [
-    `- You can read some of the owner's services${grant ? "" : ", and can't change them"}. The sign-in is added outside the sandbox: send no token, and don't look for one. You can't reach any site outside a short list.`,
+    `- You can read some of the owner's services${grant ? "" : ", and can't change them"}. You can't reach any site outside a short list.`,
   ];
   if (access.github) {
-    lines.push("  - GitHub: list the shared repositories with `curl 'https://api.github.com/installation/repositories?per_page=100'`, clone them over https, and GET anything on api.github.com. The GraphQL API is blocked, so the `gh` command may not work.");
+    lines.push("  - GitHub: you're signed in here. Clone over https, and read with `gh api <path>`, such as `gh api 'user/repos?per_page=100' --paginate`. The GraphQL API is blocked, so most other `gh` commands fail. Never print, copy or move your sign-in.");
   } else {
     lines.push("  - GitHub: no sign-in. Only public repositories can be cloned.");
   }
   if (access.vercel) {
-    lines.push("  - Vercel: use curl against https://api.vercel.com (the `vercel` command won't work). Readable: GET /v6/deployments (filter with ?projectId= or ?app=&limit=), GET /v13/deployments/{id}, GET /v3/deployments/{id}/events (build logs), GET /v1/projects/{projectId}/deployments/{deploymentId}/runtime-logs (a live stream: use curl --max-time 30). Environment variables can't be read.");
+    lines.push("  - Vercel: the sign-in is added outside the sandbox, so send no token. Use curl against https://api.vercel.com (the `vercel` command won't work). Readable: GET /v6/deployments (filter with ?projectId= or ?app=&limit=), GET /v13/deployments/{id}, GET /v3/deployments/{id}/events (build logs), GET /v1/projects/{projectId}/deployments/{deploymentId}/runtime-logs (a live stream: use curl --max-time 30). Environment variables can't be read.");
   } else {
     lines.push("  - Vercel: no access.");
   }

@@ -39,7 +39,6 @@ export async function POST(request: Request) {
     const checked = checkGrant({ level: body.level, plan: wanted.plan, repo: body.repo, project: body.project, confirm: body.confirm }, { repo: `${owner}/${slug}`, project: env.project });
     if ("problem" in checked) return fail(new Error(checked.problem), 400);
     const { grant } = checked;
-    if (grant.repo && !process.env.AGENT_GITHUB_CONNECTOR) return fail(new Error("GitHub isn't connected yet."), 400);
     if (grant.project) {
       const id = await projectId(grant.project);
       if (!id) return fail(new Error("The agents' Vercel token can't find that project."), 400);

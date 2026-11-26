@@ -17,7 +17,7 @@ function decide(rules: Rule[] | undefined, method: string, path: string, service
   return !rule ? "open" : rule.response ? "blocked" : "signed";
 }
 
-const access = { github: "g", vercel: "v" };
+const access = { github: true, vercel: "v" };
 const grant = (over: Partial<Allowed> = {}): Allowed => ({ level: "changes", plan: "fix it", repo: "me/app", push: false, ...over });
 const decideFor = (given: Allowed | undefined) => {
   const rules = accessRules(access, given);

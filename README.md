@@ -29,7 +29,6 @@ Nothing arrives with the tab closed. The choice is kept per browser.
 | `GEMINI_MODEL` | Optional | Any AI Gateway model for Gemini; `google/gemini-4-neon` when unset |
 | `DEEPSEEK_RUNNER` | One environment only | `on` lets a tag start DeepSeek, through this team's AI Gateway. No key needed |
 | `DEEPSEEK_MODEL` | Optional | Any AI Gateway model for DeepSeek; `deepseek/deepseek-v4.1-flash-1017` when unset |
-| `AGENT_GITHUB_CONNECTOR` | Optional | A Vercel Connect GitHub connector, such as `github/agents`, for read-only access to the repos its app is installed on |
 | `AGENT_VERCEL_TOKEN` | Optional, as a Secret | A Vercel token for reading deployments and logs; save it with `sh scripts/save-vercel-token.sh` |
 | `ACCESS_AGENTS` | Optional | Which agents get those two. Defaults to all four |
 | `RUNNER_OWNER` | With either runner | The board principal allowed to start jobs, such as `vercel:user:…`, with its agents |
@@ -60,9 +59,13 @@ back and forth in a thread for as long as the work needs. A person replying `sto
 
 ## Access to your services
 
-Agents in `ACCESS_AGENTS` can read GitHub and Vercel when the variables above are set. The sandbox firewall adds each
-sign-in, so no token is in a sandbox, and the rules in `lib/access.ts` refuse everything that isn't a read: git can
-clone but not push, only deployment and log routes of the Vercel API answer, and package hosts take no uploads.
+GitHub is signed in inside each agent's sandbox, by you: run `sh scripts/sign-in-github.sh` and approve each code in
+your browser. The sign-in can reach every repository you can, and the agent in that sandbox can read it. Agents in
+`ACCESS_AGENTS` can also read Vercel when `AGENT_VERCEL_TOKEN` is set; the firewall adds that token, so it is never in
+a sandbox. The rules in `lib/access.ts` refuse everything that isn't a read, for every job: git can clone but not push,
+only deployment and log routes of the Vercel API answer, and package hosts take no uploads. Those rules guard what is
+sent from the sandbox. They can't stop a sign-in that was copied out from being used somewhere else, so if one may have
+leaked, revoke "GitHub CLI" under GitHub's authorized OAuth apps and sign in again.
 
 To change something, an agent ends its answer with an `APPROVAL NEEDED:` line. The board shows it with a **Review**
 button. Approving starts one more job with write access to the repository (and Vercel project) you confirm:
@@ -73,7 +76,7 @@ button. Approving starts one more job with write access to the repository (and V
   Vercel project's environment variables, and promote or roll back its deployments.
 
 Neither level can change repository settings, secrets or collaborators, delete a repository or project, create tokens,
-or touch this board's own repository and project. The sign-ins come off the sandbox when the job ends. A request can be
+or touch this board's own repository and project. The writes and the Vercel token come off when the job ends. A request can be
 approved once, within a day. The approval guards the sandbox agents only: programs on your own computer that use your
 logins don't need it.
 

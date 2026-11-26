@@ -1,4 +1,3 @@
-import { getToken } from "@vercel/connect";
 import { type NetworkPolicyRule, Sandbox } from "@vercel/sandbox";
 import { getVercelOidcToken } from "@vercel/oidc";
 import { type Access, accessRules, type Allowed, mayAccess } from "@/lib/access";
@@ -44,19 +43,19 @@ async function gatewayToken() {
   return getVercelOidcToken().catch(() => process.env.VERCEL_OIDC_TOKEN ?? "");
 }
 
-/** The read-only sign-ins this agent may use. One that can't be had is left out, and its prompt says so. */
-async function accessFor(agent: Agent): Promise<Access> {
-  if (!mayAccess(agent.key, process.env)) return {};
-  const connector = process.env.AGENT_GITHUB_CONNECTOR?.trim();
-  // Asks for a token that outlasts a whole job, so one never expires partway. Connect makes it last as long as
-  // asked, which also means it is never served from the library's cache: every call here is a billed request.
-  const github = connector
-    ? await getToken(connector, { subject: { type: "app" }, validityBufferMs: (LIMITS.jobSeconds + 5 * 60) * 1000 }).catch((error: unknown) => {
-        console.warn(`No GitHub token for ${agent.key}: ${error instanceof Error ? error.name : "unknown error"}`);
-        return undefined;
-      })
-    : undefined;
-  return { github, vercel: process.env.AGENT_VERCEL_TOKEN?.replace(/\s+/g, "") || undefined };
+/** The agent's own GitHub sign-in, which the owner made inside its sandbox. Empty when there is none. Never log it. */
+async function githubToken(sandbox: Sandbox): Promise<string> {
+  const done = await shell(sandbox, "gh auth token --hostname github.com 2>/dev/null");
+  return done.code === 0 ? done.out : "";
+}
+
+/** The owner's Vercel token, for agents allowed it. It stays outside the sandbox. */
+function vercelToken(agent: Agent) {
+  return mayAccess(agent.key, process.env) ? process.env.AGENT_VERCEL_TOKEN?.replace(/\s+/g, "") || undefined : undefined;
+}
+
+async function accessFor(agent: Agent, sandbox: Sandbox): Promise<Access> {
+  return { github: Boolean(await githubToken(sandbox)), vercel: vercelToken(agent) };
 }
 
 /** Whether GitHub itself refuses direct pushes to the repository's main branch. Unsure counts as no. */
@@ -75,19 +74,21 @@ async function mainIsProtected(token: string, repo: string): Promise<boolean> {
 }
 
 /** An approved job's grant, deciding whether it may push: always for production, otherwise only if main is safe. */
-async function allowed(access: Access, grant: Grant | undefined): Promise<Allowed | undefined> {
+async function allowed(sandbox: Sandbox, grant: Grant | undefined): Promise<Allowed | undefined> {
   if (!grant) return undefined;
-  const push = Boolean(grant.repo && access.github) && (grant.level === "production" || (await mainIsProtected(access.github!, grant.repo!)));
+  const token = grant.repo ? await githubToken(sandbox) : "";
+  const push = Boolean(token) && (grant.level === "production" || (await mainIsProtected(token, grant.repo!)));
   return { ...grant, push };
 }
 
-/** The firewall rules. Sign-ins live only here, on Vercel's side, never inside the sandbox. */
+/**
+ * The firewall rules, which always hold GitHub to reading unless a job was approved. The model and Vercel
+ * sign-ins live only here, on Vercel's side, never inside the sandbox.
+ */
 async function network(agent: Agent, access: Access = {}, grant?: Allowed) {
-  const rules = accessRules(access, grant);
-  if (agent.key === "codex" && Object.keys(rules).length === 0) return { allow: agent.hosts };
   const allow: Record<string, NetworkPolicyRule[]> = {};
   for (const each of agent.hosts) allow[each] = [];
-  Object.assign(allow, rules);
+  Object.assign(allow, accessRules(access, grant));
   if (agent.key !== "codex") {
     const [host, token] = agent.key === "claude" ? ["api.anthropic.com", claudeToken()] : [GATEWAY, await gatewayToken()];
     allow[host] = [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
@@ -175,8 +176,8 @@ export async function launch(input: Job): Promise<{ ok: true } | { ok: false; re
   if ((await shell(sandbox, `test -e ${dir}/boot && echo started`)).out === "started") return { ok: true };
 
   // Brings the firewall and timeout up to date, including a sign-in replaced since the last job.
-  const access = await accessFor(agent);
-  const grant = await allowed(access, input.grant);
+  const access = await accessFor(agent, sandbox);
+  const grant = await allowed(sandbox, input.grant);
   await sandbox.update({ networkPolicy: await network(agent, access, grant), timeout: LIMITS.idleSeconds * 1000 });
   await keepUp(sandbox);
   if (agent.key === "codex") {
@@ -207,12 +208,11 @@ export async function check(input: Job): Promise<string> {
   const dir = folder(input);
   const agent = agentOf(input);
   const sandbox = await open(agent);
-  // A gateway agent's Vercel identity lasts about an hour, so a long job renews it. Only every few minutes: each
-  // renewal also asks for a GitHub token, and each of those is billed.
+  // A gateway agent's Vercel identity lasts about an hour, so a long job renews it every few minutes.
   if (agent.gateway && (await shell(sandbox, renewalDue(dir))).out === "due") {
-    const access = await accessFor(agent);
+    const access = await accessFor(agent, sandbox);
     await sandbox
-      .update({ networkPolicy: await network(agent, access, await allowed(access, input.grant)) })
+      .update({ networkPolicy: await network(agent, access, await allowed(sandbox, input.grant)) })
       .then(() => shell(sandbox, `date +%s > ${dir}/renewed`))
       .catch(() => {});
   }
@@ -238,9 +238,7 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
   const signIns = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken(), await gatewayToken()];
-  // The GitHub token isn't asked for again here (that's billed): it never entered the sandbox, and `redact`
-  // removes anything shaped like one.
-  const secrets = [...signIns, process.env.AGENT_VERCEL_TOKEN?.replace(/\s+/g, "") ?? ""];
+  const secrets = [...signIns, await githubToken(sandbox), vercelToken(agent) ?? ""];
   const code = await read(`${dir}/exit`, 10);
   let answer = "";
   let problem = "";
@@ -280,7 +278,7 @@ export async function settle(input: Job, status: string, text: string | null, an
 export async function shutDown(input: Job) {
   const sandbox = await Sandbox.get({ name: agentOf(input).sandbox }).catch(() => null);
   if (!sandbox || sandbox.status !== "running") return;
-  // Takes the owner's sign-ins back off the sandbox while it rests.
+  // Takes the Vercel token and any approved writes back off while the sandbox rests.
   await sandbox.update({ networkPolicy: await network(agentOf(input)) }).catch(() => {});
   await sandbox.stop();
 }

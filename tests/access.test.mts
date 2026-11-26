@@ -17,7 +17,7 @@ function decide(rules: Rule[] | undefined, method: string, url: string): "signed
   return !rule ? "open" : rule.response ? "blocked" : "signed";
 }
 
-const rules = accessRules({ github: "gh-token", vercel: "vc-token" });
+const rules = accessRules({ github: true, vercel: "vc-token" });
 const github = (method: string, url: string) => decide(rules["github.com"], method, url);
 const vercel = (method: string, url: string) => decide(rules["api.vercel.com"], method, url);
 
@@ -47,11 +47,17 @@ test("with access, package and download hosts take nothing in", () => {
   assert.equal(decide(rules["registry.npmjs.org"], "PUT", "/my-package"), "blocked");
 });
 
-test("without a sign-in nothing is added, and only chosen agents get one", () => {
-  assert.deepEqual(accessRules({}), {});
-  assert.equal(accessRules({ vercel: "t" })["github.com"], undefined);
+test("every job is held to reading GitHub, signed in or not, and only chosen agents get Vercel", () => {
+  const none = accessRules({});
+  assert.equal(none["api.vercel.com"], undefined);
+  assert.equal(decide(none["github.com"], "POST", "/o/r.git/git-receive-pack"), "blocked");
+  assert.equal(decide(none["api.github.com"], "POST", "/graphql"), "blocked");
+  // Signing in is something only the owner's script can do, between jobs.
+  assert.equal(decide(none["github.com"], "POST", "/login/device/code"), "blocked");
+  // Reads pass without the firewall holding or adding any GitHub sign-in.
+  assert.doesNotMatch(JSON.stringify([none["github.com"], none["api.github.com"]]), /authorization/i);
   assert.ok(["codex", "claude", "gemini", "deepseek"].every((agent) => mayAccess(agent, {})) && !mayAccess("grok", {}));
   assert.ok(mayAccess("gemini", { ACCESS_AGENTS: "codex, gemini" }) && !mayAccess("claude", { ACCESS_AGENTS: "codex, gemini" }));
   assert.match(accessNote({}), /no GitHub, cloud or other logins/);
-  assert.match(accessNote({ github: "t" }), /and can.t change them[\s\S]*Vercel: no access/);
+  assert.match(accessNote({ github: true }), /can.t change them[\s\S]*signed in here[\s\S]*Vercel: no access/);
 });
