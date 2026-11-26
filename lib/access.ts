@@ -147,7 +147,7 @@ export function accessNote(access: Access, grant?: Allowed): string {
     `- You can read some of the owner's services${grant ? "" : ", and can't change them"}. The sign-in is added outside the sandbox: send no token, and don't look for one. You can't reach any site outside a short list.`,
   ];
   if (access.github) {
-    lines.push("  - GitHub: list the shared repositories with `curl https://api.github.com/installation/repositories`, clone them over https, and GET anything on api.github.com. The GraphQL API is blocked, so the `gh` command may not work.");
+    lines.push("  - GitHub: list the shared repositories with `curl 'https://api.github.com/installation/repositories?per_page=100'`, clone them over https, and GET anything on api.github.com. The GraphQL API is blocked, so the `gh` command may not work.");
   } else {
     lines.push("  - GitHub: no sign-in. Only public repositories can be cloned.");
   }
