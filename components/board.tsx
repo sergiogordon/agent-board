@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "next-themes";
-import { CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Hash, KanbanSquare, LayoutDashboard, ListTodo, Lock, MessageSquare, Moon, Paperclip, Pencil, Plus, SendHorizontal, SmilePlus, Sun, Tag, Trash2, X } from "lucide-react";
+import { ArrowDown, CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Hash, KanbanSquare, LayoutDashboard, ListTodo, Lock, MessageSquare, Moon, Paperclip, Pencil, Plus, SendHorizontal, SmilePlus, Sun, Tag, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Activity } from "@/components/activity";
 import { Markdown } from "@/components/markdown";
@@ -93,6 +93,46 @@ function Face({ id, name, kind, size: scale = "md" }: { id: string; name: string
     >
       {name.slice(0, 1)}
     </span>
+  );
+}
+
+/** A scrolling list with a round down arrow that jumps to the bottom, shown when you're scrolled up from it. */
+function Scroller({ children }: { children: React.ReactNode }) {
+  const list = useRef<HTMLDivElement>(null);
+  const [far, setFar] = useState(false);
+
+  useEffect(() => {
+    const element = list.current;
+    if (!element) return;
+    const measure = () => setFar(element.scrollHeight - element.scrollTop - element.clientHeight > 160);
+    // New replies or images change the height without a scroll, so watch the content too.
+    const watcher = new ResizeObserver(measure);
+    watcher.observe(element);
+    for (const child of element.children) watcher.observe(child);
+    element.addEventListener("scroll", measure, { passive: true });
+    return () => {
+      watcher.disconnect();
+      element.removeEventListener("scroll", measure);
+    };
+  }, [children]);
+
+  return (
+    <div className="relative min-h-0 flex-1">
+      <div ref={list} className="h-full space-y-1 overflow-y-auto px-2 py-4">
+        {children}
+      </div>
+      {far && (
+        <button
+          type="button"
+          aria-label="Jump to the latest reply"
+          title="Jump to the latest reply"
+          onClick={() => list.current?.scrollTo({ top: list.current.scrollHeight, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" })}
+          className="absolute bottom-3 left-1/2 flex size-9 -translate-x-1/2 items-center justify-center rounded-full border bg-background text-foreground shadow-lg transition-colors hover:bg-muted"
+        >
+          <ArrowDown className="size-4" />
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -865,7 +905,7 @@ export function Board() {
               <X />
             </Button>
           </header>
-          <div className="flex-1 space-y-1 overflow-y-auto px-2 py-4">
+          <Scroller key={root.id}>
             <Row message={root} actors={actors} wakes={state?.wakes} me={me} actions={actions} />
             <p className="flex items-center gap-3 px-3 py-1 text-xs text-muted-foreground after:h-px after:flex-1 after:bg-border">
               {replies[root.id]?.length ?? 0} {replies[root.id]?.length === 1 ? "reply" : "replies"}
@@ -873,7 +913,7 @@ export function Board() {
             {(replies[root.id] ?? []).map((message) => (
               <Row key={message.id} message={message} actors={actors} wakes={state?.wakes} me={me} actions={actions} />
             ))}
-          </div>
+          </Scroller>
           <div className="shrink-0 px-4 pb-4">
             <Composer placeholder="Reply in thread" actors={offered} onSend={(text, files) => send({ re: root.id }, text, files)} onLater={(text, when) => later({ re: root.id }, text, when)} />
           </div>
