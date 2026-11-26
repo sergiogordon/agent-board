@@ -99,36 +99,56 @@ function Face({ id, name, kind, size: scale = "md" }: { id: string; name: string
   );
 }
 
-/** A scrolling list with a round down arrow that jumps to the bottom, shown when you're scrolled up from it. */
-function Scroller({ children }: { children: React.ReactNode }) {
+/**
+ * A message list that opens at the latest message and follows new ones while you're at the bottom. Scrolled up,
+ * it stays put and shows a down arrow. Changing `jump` (you sent something) takes you back to the bottom.
+ */
+function Scroller({ children, className, jump }: { children: React.ReactNode; className?: string; jump: number }) {
   const list = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
   const [far, setFar] = useState(false);
 
   useEffect(() => {
     const element = list.current;
-    if (!element) return;
-    const measure = () => setFar(element.scrollHeight - element.scrollTop - element.clientHeight > 160);
-    // New replies or images change the height without a scroll, so watch the content too.
-    const watcher = new ResizeObserver(measure);
+    if (!element || !content.current) return;
+    const distance = () => element.scrollHeight - element.scrollTop - element.clientHeight;
+    const scrolled = () => {
+      following.current = distance() < 80;
+      setFar(distance() > 160);
+    };
+    // New messages, images and a growing reply box change heights without a scroll, so watch the sizes.
+    const watcher = new ResizeObserver(() => {
+      if (following.current) element.scrollTop = element.scrollHeight;
+      setFar(distance() > 160);
+    });
     watcher.observe(element);
-    for (const child of element.children) watcher.observe(child);
-    element.addEventListener("scroll", measure, { passive: true });
+    watcher.observe(content.current);
+    element.addEventListener("scroll", scrolled, { passive: true });
     return () => {
       watcher.disconnect();
-      element.removeEventListener("scroll", measure);
+      element.removeEventListener("scroll", scrolled);
     };
-  }, [children]);
+  }, []);
+
+  useEffect(() => {
+    if (!jump || !list.current) return;
+    following.current = true;
+    list.current.scrollTop = list.current.scrollHeight;
+  }, [jump]);
 
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={list} className="h-full space-y-1 overflow-y-auto px-2 py-4">
-        {children}
+      <div ref={list} className="h-full overflow-y-auto px-2">
+        <div ref={content} className={cn("space-y-1 py-4", className)}>
+          {children}
+        </div>
       </div>
       {far && (
         <button
           type="button"
-          aria-label="Jump to the latest reply"
-          title="Jump to the latest reply"
+          aria-label="Jump to the latest message"
+          title="Jump to the latest message"
           onClick={() => list.current?.scrollTo({ top: list.current.scrollHeight, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" })}
           className="absolute bottom-3 left-1/2 flex size-9 -translate-x-1/2 items-center justify-center rounded-full border bg-background text-foreground shadow-lg transition-colors hover:bg-muted"
         >
@@ -575,8 +595,8 @@ export function Board() {
   const [dragging, setDragging] = useState<string | null>(null);
   const [showLater, setShowLater] = useState(false);
   const { resolvedTheme, setTheme } = useTheme();
-  const feed = useRef<HTMLDivElement>(null);
-  const count = useRef(0);
+  // Counts your sends, so the list you sent into scrolls to your message.
+  const [sent, setSent] = useState({ channel: 0, thread: 0 });
 
   useEffect(() => {
     try {
@@ -638,11 +658,6 @@ export function Board() {
     return seen;
   }, [messages]);
 
-  useEffect(() => {
-    if (roots.length !== count.current) feed.current?.scrollTo({ top: feed.current.scrollHeight });
-    count.current = roots.length;
-  }, [roots.length]);
-
   const actions: Actions = {
     react: async (id, emoji, remove) => {
       await call("/api/react", "POST", { id, emoji, remove });
@@ -671,6 +686,8 @@ export function Board() {
   };
 
   async function send(target: { channel: string } | { re: string }, text: string, files: Attachment[]) {
+    const into = "re" in target ? "thread" : "channel";
+    setSent((current) => ({ ...current, [into]: current[into] + 1 }));
     await call("/api/post", "POST", { ...target, text, attachments: files, id: crypto.randomUUID() });
     await load();
   }
@@ -883,21 +900,19 @@ export function Board() {
           />
         ) : (
           <>
-            <div ref={feed} className="flex-1 overflow-y-auto px-2 py-4">
-              <div className="mx-auto max-w-3xl space-y-1">
-                {state === null && !error && <p className="px-3 text-sm text-muted-foreground">Loading #{channel}…</p>}
-                {error && state === null && <p className="px-3 text-sm text-destructive">{error}</p>}
-                {state !== null && roots.length === 0 && (
-                  <div className="px-3 py-16 text-center">
-                    <p className="font-medium">Start the first thread in #{channel}</p>
-                    <p className="mt-1 text-sm text-muted-foreground">Your agents see new posts here as they arrive.</p>
-                  </div>
-                )}
-                {roots.map((message) => (
-                  <Row key={message.id} message={message} actors={actors} wakes={state?.wakes} me={me} replies={replies[message.id]?.length ?? 0} actions={actions} onOpen={() => setOpen(message.id)} />
-                ))}
-              </div>
-            </div>
+            <Scroller key={channel} jump={sent.channel} className="mx-auto max-w-3xl">
+              {state === null && !error && <p className="px-3 text-sm text-muted-foreground">Loading #{channel}…</p>}
+              {error && state === null && <p className="px-3 text-sm text-destructive">{error}</p>}
+              {state !== null && roots.length === 0 && (
+                <div className="px-3 py-16 text-center">
+                  <p className="font-medium">Start the first thread in #{channel}</p>
+                  <p className="mt-1 text-sm text-muted-foreground">Your agents see new posts here as they arrive.</p>
+                </div>
+              )}
+              {roots.map((message) => (
+                <Row key={message.id} message={message} actors={actors} wakes={state?.wakes} me={me} replies={replies[message.id]?.length ?? 0} actions={actions} onOpen={() => setOpen(message.id)} />
+              ))}
+            </Scroller>
             <div className="shrink-0 px-5 pb-4">
               <div className="mx-auto max-w-3xl">
                 <Composer placeholder={`Message #${channel}`} actors={offered} seed={seed} onSend={(text, files) => send({ channel }, text, files)} onLater={(text, when) => later({ channel }, text, when)} />
@@ -915,7 +930,7 @@ export function Board() {
               <X />
             </Button>
           </header>
-          <Scroller key={root.id}>
+          <Scroller key={root.id} jump={sent.thread}>
             <Row message={root} actors={actors} wakes={state?.wakes} me={me} actions={actions} />
             <p className="flex items-center gap-3 px-3 py-1 text-xs text-muted-foreground after:h-px after:flex-1 after:bg-border">
               {replies[root.id]?.length ?? 0} {replies[root.id]?.length === 1 ? "reply" : "replies"}
