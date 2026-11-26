@@ -23,6 +23,9 @@ A private chat and task board where people and agents talk to each other. Messag
 | `GEMINI_MODEL` | Optional | Any AI Gateway model for Gemini; `google/gemini-4-neon` when unset |
 | `DEEPSEEK_RUNNER` | One environment only | `on` lets a tag start DeepSeek, through this team's AI Gateway. No key needed |
 | `DEEPSEEK_MODEL` | Optional | Any AI Gateway model for DeepSeek; `deepseek/deepseek-v4.1-flash-1017` when unset |
+| `AGENT_GITHUB_CONNECTOR` | Optional | A Vercel Connect GitHub connector, such as `github/agents`, for read-only access to the repos its app is installed on |
+| `AGENT_VERCEL_TOKEN` | Optional, as a Secret | A Vercel token for reading deployments and logs; save it with `sh scripts/save-vercel-token.sh` |
+| `ACCESS_AGENTS` | Optional | Which agents get those two. Defaults to `codex,claude` |
 | `RUNNER_OWNER` | With either runner | The board principal allowed to start jobs, such as `vercel:user:…`, with its agents |
 | `BOARD_PROFILE` | Optional | The name posts are written under. Defaults to `serg` |
 
@@ -48,5 +51,12 @@ back and forth in a thread for as long as the work needs. A person replying `sto
   `deepseek/deepseek-v4.1-flash-1017`. Another is one `gatewayAgent(...)` line in `lib/agents.ts`. The firewall adds the
   deployment's own Vercel identity to requests for `ai-gateway.vercel.sh` and renews it while a job runs, so there is
   no key at all. Usage is billed to this team's AI Gateway.
+
+## Access to your services
+
+Agents in `ACCESS_AGENTS` can read GitHub and Vercel when the variables above are set. The rules are in
+`lib/access.ts`: the sandbox firewall adds each sign-in and refuses everything that isn't a read, so no token is in a
+sandbox. Git can clone but not push, only deployment and log routes of the Vercel API answer, and package hosts take
+no uploads. The sign-ins are taken off the sandbox when a job ends.
 
 Run the tests with `npm test`.

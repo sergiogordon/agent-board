@@ -1,5 +1,7 @@
-import { Sandbox } from "@vercel/sandbox";
+import { getToken } from "@vercel/connect";
+import { type NetworkPolicyRule, Sandbox } from "@vercel/sandbox";
 import { getVercelOidcToken } from "@vercel/oidc";
+import { type Access, accessRules, mayAccess } from "@/lib/access";
 import { hub } from "@/lib/board";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Job } from "@/workflows/agent";
@@ -41,13 +43,31 @@ async function gatewayToken() {
   return getVercelOidcToken().catch(() => process.env.VERCEL_OIDC_TOKEN ?? "");
 }
 
+/** The read-only sign-ins this agent may use. One that can't be had is left out, and its prompt says so. */
+async function accessFor(agent: Agent): Promise<Access> {
+  if (!mayAccess(agent.key, process.env)) return {};
+  const connector = process.env.AGENT_GITHUB_CONNECTOR?.trim();
+  // Asks for a token that outlasts a whole job, so one never expires partway.
+  const github = connector
+    ? await getToken(connector, { subject: { type: "app" }, validityBufferMs: (LIMITS.jobSeconds + 5 * 60) * 1000 }).catch((error: unknown) => {
+        console.warn(`No GitHub token for ${agent.key}: ${error instanceof Error ? error.name : "unknown error"}`);
+        return undefined;
+      })
+    : undefined;
+  return { github, vercel: process.env.AGENT_VERCEL_TOKEN?.replace(/\s+/g, "") || undefined };
+}
+
 /** The firewall rules. Sign-ins live only here, on Vercel's side, never inside the sandbox. */
-async function network(agent: Agent) {
-  if (agent.key === "codex") return { allow: agent.hosts };
-  const [host, token] = agent.key === "claude" ? ["api.anthropic.com", claudeToken()] : [GATEWAY, await gatewayToken()];
-  const allow: Record<string, { transform: { headers: Record<string, string> }[] }[]> = {};
+async function network(agent: Agent, access: Access = {}) {
+  const rules = accessRules(access);
+  if (agent.key === "codex" && Object.keys(rules).length === 0) return { allow: agent.hosts };
+  const allow: Record<string, NetworkPolicyRule[]> = {};
   for (const each of agent.hosts) allow[each] = [];
-  allow[host] = [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
+  Object.assign(allow, rules);
+  if (agent.key !== "codex") {
+    const [host, token] = agent.key === "claude" ? ["api.anthropic.com", claudeToken()] : [GATEWAY, await gatewayToken()];
+    allow[host] = [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
+  }
   return { allow };
 }
 
@@ -131,14 +151,15 @@ export async function launch(input: Job): Promise<{ ok: true } | { ok: false; re
   if ((await shell(sandbox, `test -e ${dir}/boot && echo started`)).out === "started") return { ok: true };
 
   // Brings the firewall and timeout up to date, including a sign-in replaced since the last job.
-  await sandbox.update({ networkPolicy: await network(agent), timeout: LIMITS.idleSeconds * 1000 });
+  const access = await accessFor(agent);
+  await sandbox.update({ networkPolicy: await network(agent, access), timeout: LIMITS.idleSeconds * 1000 });
   await keepUp(sandbox);
   if (agent.key === "codex") {
     const signedIn = await shell(sandbox, "codex login status");
     if (signedIn.code !== 0) return { ok: false, reason: "I'm not signed in to ChatGPT in my sandbox, so I can't start. Sign in there once, then tag me again." };
   }
 
-  const text = prompt({ agent, channel: input.channel, thread: await lines(agent, input.thread), asked: input.id, actors: await me(agent).actors(), env });
+  const text = prompt({ agent, channel: input.channel, thread: await lines(agent, input.thread), asked: input.id, actors: await me(agent).actors(), env, access });
   const run = `#!/bin/bash
 cat /proc/sys/kernel/random/boot_id > ${dir}/boot
 echo $$ > ${dir}/pid
@@ -162,7 +183,7 @@ export async function check(input: Job): Promise<string> {
   const agent = agentOf(input);
   const sandbox = await open(agent);
   // A gateway agent's Vercel identity lasts about an hour: renew it while the job runs.
-  if (agent.gateway) await sandbox.update({ networkPolicy: await network(agent) }).catch(() => {});
+  if (agent.gateway) await sandbox.update({ networkPolicy: await network(agent, await accessFor(agent)) }).catch(() => {});
   const { out } = await shell(
     sandbox,
     `if [ -e ${dir}/exit ]; then echo done
@@ -184,7 +205,8 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   if (state === "running") await halt(input);
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
-  const secrets = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken(), await gatewayToken()];
+  const signIns = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken(), await gatewayToken()];
+  const secrets = [...signIns, ...Object.values(await accessFor(agent)).filter((each): each is string => Boolean(each))];
   const code = await read(`${dir}/exit`, 10);
   let answer = "";
   let problem = "";
@@ -223,5 +245,8 @@ export async function settle(input: Job, status: string, text: string | null, an
 
 export async function shutDown(input: Job) {
   const sandbox = await Sandbox.get({ name: agentOf(input).sandbox }).catch(() => null);
-  if (sandbox && sandbox.status === "running") await sandbox.stop();
+  if (!sandbox || sandbox.status !== "running") return;
+  // Takes the owner's sign-ins back off the sandbox while it rests.
+  await sandbox.update({ networkPolicy: await network(agentOf(input)) }).catch(() => {});
+  await sandbox.stop();
 }
