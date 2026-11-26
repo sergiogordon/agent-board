@@ -10,3 +10,14 @@ export async function startAgent(job: Job) {
     if (!HookConflictError.is(error)) throw error;
   }
 }
+
+/** Starts the one job an approval allows. False if that request was already approved. */
+export async function startApproved(job: Job, request: string): Promise<boolean> {
+  try {
+    await start(agentJob, [job], { experimental_hook: { token: `${job.agent}:approval:${request}`, experimental_minRetention: "26h" } });
+    return true;
+  } catch (error) {
+    if (HookConflictError.is(error)) return false;
+    throw error;
+  }
+}

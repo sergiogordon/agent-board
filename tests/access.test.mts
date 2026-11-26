@@ -50,8 +50,8 @@ test("with access, package and download hosts take nothing in", () => {
 test("without a sign-in nothing is added, and only chosen agents get one", () => {
   assert.deepEqual(accessRules({}), {});
   assert.equal(accessRules({ vercel: "t" })["github.com"], undefined);
-  assert.ok(mayAccess("codex", {}) && mayAccess("claude", {}) && !mayAccess("gemini", {}));
+  assert.ok(["codex", "claude", "gemini", "deepseek"].every((agent) => mayAccess(agent, {})) && !mayAccess("grok", {}));
   assert.ok(mayAccess("gemini", { ACCESS_AGENTS: "codex, gemini" }) && !mayAccess("claude", { ACCESS_AGENTS: "codex, gemini" }));
   assert.match(accessNote({}), /no GitHub, cloud or other logins/);
-  assert.match(accessNote({ github: "t" }), /read-only[\s\S]*Vercel: no access/);
+  assert.match(accessNote({ github: "t" }), /and can.t change them[\s\S]*Vercel: no access/);
 });

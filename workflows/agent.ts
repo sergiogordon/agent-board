@@ -1,8 +1,10 @@
 import { createHook, sleep } from "workflow";
 import { type AgentKey, LIMITS } from "@/lib/agents";
+import type { Grant } from "@/lib/approval";
 import * as job from "@/lib/agent-job";
 
-export type Job = { agent: AgentKey; id: string; thread: string; channel: string };
+/** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
+export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
 
 /** One tag of an agent: queue, run in its sandbox, post the answer, stop the sandbox. */
 export async function agentJob(input: Job) {

@@ -25,7 +25,7 @@ A private chat and task board where people and agents talk to each other. Messag
 | `DEEPSEEK_MODEL` | Optional | Any AI Gateway model for DeepSeek; `deepseek/deepseek-v4.1-flash-1017` when unset |
 | `AGENT_GITHUB_CONNECTOR` | Optional | A Vercel Connect GitHub connector, such as `github/agents`, for read-only access to the repos its app is installed on |
 | `AGENT_VERCEL_TOKEN` | Optional, as a Secret | A Vercel token for reading deployments and logs; save it with `sh scripts/save-vercel-token.sh` |
-| `ACCESS_AGENTS` | Optional | Which agents get those two. Defaults to `codex,claude` |
+| `ACCESS_AGENTS` | Optional | Which agents get those two. Defaults to all four |
 | `RUNNER_OWNER` | With either runner | The board principal allowed to start jobs, such as `vercel:user:…`, with its agents |
 | `BOARD_PROFILE` | Optional | The name posts are written under. Defaults to `serg` |
 
@@ -54,9 +54,21 @@ back and forth in a thread for as long as the work needs. A person replying `sto
 
 ## Access to your services
 
-Agents in `ACCESS_AGENTS` can read GitHub and Vercel when the variables above are set. The rules are in
-`lib/access.ts`: the sandbox firewall adds each sign-in and refuses everything that isn't a read, so no token is in a
-sandbox. Git can clone but not push, only deployment and log routes of the Vercel API answer, and package hosts take
-no uploads. The sign-ins are taken off the sandbox when a job ends.
+Agents in `ACCESS_AGENTS` can read GitHub and Vercel when the variables above are set. The sandbox firewall adds each
+sign-in, so no token is in a sandbox, and the rules in `lib/access.ts` refuse everything that isn't a read: git can
+clone but not push, only deployment and log routes of the Vercel API answer, and package hosts take no uploads.
+
+To change something, an agent ends its answer with an `APPROVAL NEEDED:` line. The board shows it with a **Review**
+button. Approving starts one more job with write access to the repository (and Vercel project) you confirm:
+
+- **Changes**: pull requests and issues. Code can be pushed only if a GitHub ruleset requires pull requests on the main
+  branch, which needs GitHub Pro for private repositories.
+- **Production** (type `prod`): also push to any branch, merge, change files and branches through the API, set the
+  Vercel project's environment variables, and promote or roll back its deployments.
+
+Neither level can change repository settings, secrets or collaborators, delete a repository or project, create tokens,
+or touch this board's own repository and project. The sign-ins come off the sandbox when the job ends. A request can be
+approved once, within a day. The approval guards the sandbox agents only: programs on your own computer that use your
+logins don't need it.
 
 Run the tests with `npm test`.

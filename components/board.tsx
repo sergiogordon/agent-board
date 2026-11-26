@@ -5,6 +5,8 @@ import { useTheme } from "next-themes";
 import { ArrowDown, CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Hash, KanbanSquare, LayoutDashboard, ListTodo, Lock, MessageSquare, Moon, Paperclip, Pencil, Plus, SendHorizontal, SmilePlus, Sun, Tag, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Activity } from "@/components/activity";
+import { Approval, type Choice } from "@/components/approval";
+import { approvalRequest } from "@/lib/approval";
 import { Markdown } from "@/components/markdown";
 import { cn } from "@/lib/utils";
 
@@ -34,6 +36,7 @@ type Actions = {
   remove: (id: string) => Promise<void>;
   label: (id: string, set: Record<string, string>, unset: string[]) => Promise<void>;
   makeTask: (id: string) => Promise<void>;
+  approve: (id: string, thread: string, choice: Choice) => Promise<void>;
 };
 
 const EMOJI: Record<string, string> = { thumbs_up: "👍", eyes: "👀", heart: "❤️", white_check_mark: "✅", tada: "🎉", rocket: "🚀", fire: "🔥", pray: "🙏" };
@@ -381,6 +384,8 @@ function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message
   // Sandbox agents mark their status lines under their own key; a pulsing chip replaces the label.
   const labels = Object.entries(message.labels ?? {}).filter(([key]) => !key.startsWith("board.") && !RUNNER_KEYS.includes(key));
   const working = RUNNER_KEYS.some((key) => message.labels?.[key] === "working");
+  const answer = !message.deleted && RUNNER_KEYS.some((key) => message.labels?.[key] === "result");
+  const request = answer && message.labels?.approval !== "given" ? approvalRequest(message.text) : null;
   const tagged = message.deleted ? [] : [...new Set([...message.text.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "").matchAll(/@\[([^\]\n]+)\]/g)].map((found) => found[1]))];
   const asleep = wakes ? actors.filter((actor) => tagged.includes(actor.id) && actor.id.includes("+") && actor.id !== me && actor.id !== message.author.id && !wakes.includes(actor.id)) : [];
 
@@ -440,6 +445,7 @@ function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message
           <Markdown text={message.text} actors={actors} me={me} />
         )}
         {asleep.length > 0 && <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">No wake-up set for {asleep.map((actor) => `@${actor.handle}`).join(", ")}. This tag will not start {asleep.length === 1 ? "it" : "them"}.</p>}
+        {request && <Approval key={request.plan} request={request} onApprove={(choice) => actions.approve(message.id, message.re ?? message.id, choice)} />}
         {!message.deleted && <Files files={message.attachments ?? []} />}
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           {reactions.map(([emoji, who]) => {
@@ -656,6 +662,10 @@ export function Board() {
     },
     makeTask: async (id) => {
       await call("/api/tasks", "POST", { op: "from", id });
+      await load();
+    },
+    approve: async (id, thread, choice) => {
+      await call("/api/approve", "POST", { id, thread, ...choice });
       await load();
     },
   };

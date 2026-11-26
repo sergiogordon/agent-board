@@ -1,9 +1,10 @@
 import { getToken } from "@vercel/connect";
 import { type NetworkPolicyRule, Sandbox } from "@vercel/sandbox";
 import { getVercelOidcToken } from "@vercel/oidc";
-import { type Access, accessRules, mayAccess } from "@/lib/access";
+import { type Access, accessRules, type Allowed, mayAccess } from "@/lib/access";
 import { hub } from "@/lib/board";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, secretsIn, slug, stopRequested, took } from "@/lib/agents";
+import type { Grant } from "@/lib/approval";
 import type { Job } from "@/workflows/agent";
 
 const HOME = "/vercel";
@@ -57,9 +58,31 @@ async function accessFor(agent: Agent): Promise<Access> {
   return { github, vercel: process.env.AGENT_VERCEL_TOKEN?.replace(/\s+/g, "") || undefined };
 }
 
+/** Whether GitHub itself refuses direct pushes to the repository's main branch. Unsure counts as no. */
+async function mainIsProtected(token: string, repo: string): Promise<boolean> {
+  const get = async (path: string) => {
+    const response = await fetch(`https://api.github.com/repos/${repo}${path}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } });
+    return response.ok ? response.json() : null;
+  };
+  try {
+    const branch = (await get(""))?.default_branch;
+    const rules = branch ? await get(`/rules/branches/${encodeURIComponent(branch)}`) : null;
+    return Array.isArray(rules) && rules.some((rule) => rule.type === "pull_request");
+  } catch {
+    return false;
+  }
+}
+
+/** An approved job's grant, deciding whether it may push: always for production, otherwise only if main is safe. */
+async function allowed(access: Access, grant: Grant | undefined): Promise<Allowed | undefined> {
+  if (!grant) return undefined;
+  const push = Boolean(grant.repo && access.github) && (grant.level === "production" || (await mainIsProtected(access.github!, grant.repo!)));
+  return { ...grant, push };
+}
+
 /** The firewall rules. Sign-ins live only here, on Vercel's side, never inside the sandbox. */
-async function network(agent: Agent, access: Access = {}) {
-  const rules = accessRules(access);
+async function network(agent: Agent, access: Access = {}, grant?: Allowed) {
+  const rules = accessRules(access, grant);
   if (agent.key === "codex" && Object.keys(rules).length === 0) return { allow: agent.hosts };
   const allow: Record<string, NetworkPolicyRule[]> = {};
   for (const each of agent.hosts) allow[each] = [];
@@ -152,14 +175,15 @@ export async function launch(input: Job): Promise<{ ok: true } | { ok: false; re
 
   // Brings the firewall and timeout up to date, including a sign-in replaced since the last job.
   const access = await accessFor(agent);
-  await sandbox.update({ networkPolicy: await network(agent, access), timeout: LIMITS.idleSeconds * 1000 });
+  const grant = await allowed(access, input.grant);
+  await sandbox.update({ networkPolicy: await network(agent, access, grant), timeout: LIMITS.idleSeconds * 1000 });
   await keepUp(sandbox);
   if (agent.key === "codex") {
     const signedIn = await shell(sandbox, "codex login status");
     if (signedIn.code !== 0) return { ok: false, reason: "I'm not signed in to ChatGPT in my sandbox, so I can't start. Sign in there once, then tag me again." };
   }
 
-  const text = prompt({ agent, channel: input.channel, thread: await lines(agent, input.thread), asked: input.id, actors: await me(agent).actors(), env, access });
+  const text = prompt({ agent, channel: input.channel, thread: await lines(agent, input.thread), asked: input.id, actors: await me(agent).actors(), env, access, grant });
   const run = `#!/bin/bash
 cat /proc/sys/kernel/random/boot_id > ${dir}/boot
 echo $$ > ${dir}/pid
@@ -183,7 +207,10 @@ export async function check(input: Job): Promise<string> {
   const agent = agentOf(input);
   const sandbox = await open(agent);
   // A gateway agent's Vercel identity lasts about an hour: renew it while the job runs.
-  if (agent.gateway) await sandbox.update({ networkPolicy: await network(agent, await accessFor(agent)) }).catch(() => {});
+  if (agent.gateway) {
+    const access = await accessFor(agent);
+    await sandbox.update({ networkPolicy: await network(agent, access, await allowed(access, input.grant)) }).catch(() => {});
+  }
   const { out } = await shell(
     sandbox,
     `if [ -e ${dir}/exit ]; then echo done
