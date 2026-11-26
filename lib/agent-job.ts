@@ -3,7 +3,7 @@ import { type NetworkPolicyRule, Sandbox } from "@vercel/sandbox";
 import { getVercelOidcToken } from "@vercel/oidc";
 import { type Access, accessRules, type Allowed, mayAccess } from "@/lib/access";
 import { hub } from "@/lib/board";
-import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, secretsIn, slug, stopRequested, took } from "@/lib/agents";
+import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import type { Job } from "@/workflows/agent";
 
@@ -48,7 +48,8 @@ async function gatewayToken() {
 async function accessFor(agent: Agent): Promise<Access> {
   if (!mayAccess(agent.key, process.env)) return {};
   const connector = process.env.AGENT_GITHUB_CONNECTOR?.trim();
-  // Asks for a token that outlasts a whole job, so one never expires partway.
+  // Asks for a token that outlasts a whole job, so one never expires partway. Connect makes it last as long as
+  // asked, which also means it is never served from the library's cache: every call here is a billed request.
   const github = connector
     ? await getToken(connector, { subject: { type: "app" }, validityBufferMs: (LIMITS.jobSeconds + 5 * 60) * 1000 }).catch((error: unknown) => {
         console.warn(`No GitHub token for ${agent.key}: ${error instanceof Error ? error.name : "unknown error"}`);
@@ -206,10 +207,14 @@ export async function check(input: Job): Promise<string> {
   const dir = folder(input);
   const agent = agentOf(input);
   const sandbox = await open(agent);
-  // A gateway agent's Vercel identity lasts about an hour: renew it while the job runs.
-  if (agent.gateway) {
+  // A gateway agent's Vercel identity lasts about an hour, so a long job renews it. Only every few minutes: each
+  // renewal also asks for a GitHub token, and each of those is billed.
+  if (agent.gateway && (await shell(sandbox, renewalDue(dir))).out === "due") {
     const access = await accessFor(agent);
-    await sandbox.update({ networkPolicy: await network(agent, access, await allowed(access, input.grant)) }).catch(() => {});
+    await sandbox
+      .update({ networkPolicy: await network(agent, access, await allowed(access, input.grant)) })
+      .then(() => shell(sandbox, `date +%s > ${dir}/renewed`))
+      .catch(() => {});
   }
   const { out } = await shell(
     sandbox,
@@ -233,7 +238,9 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
   const signIns = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken(), await gatewayToken()];
-  const secrets = [...signIns, ...Object.values(await accessFor(agent)).filter((each): each is string => Boolean(each))];
+  // The GitHub token isn't asked for again here (that's billed): it never entered the sandbox, and `redact`
+  // removes anything shaped like one.
+  const secrets = [...signIns, process.env.AGENT_VERCEL_TOKEN?.replace(/\s+/g, "") ?? ""];
   const code = await read(`${dir}/exit`, 10);
   let answer = "";
   let problem = "";

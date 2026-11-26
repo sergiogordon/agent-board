@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { AGENTS, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, secretsIn, shouldRun, slug, stopRequested, took } from "../lib/agents.ts";
+import { AGENTS, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took } from "../lib/agents.ts";
 
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude"] };
 const site = "vercel:project:prj_1:production";
@@ -139,4 +143,23 @@ test("the @ picker offers each reachable agent once", () => {
   const offered = pickable(ids.map((id) => ({ id })), env).map((actor) => actor.id);
   // Gemini has no site copy yet, so the owner's name is the way to tag it.
   assert.deepEqual(offered, [`${site}+codex`, "vercel:user:u_1+chief-of-staff", "vercel:user:u_1+gemini", "vercel:user:u_1", "vercel:project:prj_2:preview+bot"]);
+});
+
+test("a running job's sign-ins are renewed every ten minutes, not on every check", () => {
+  const dir = mkdtempSync(join(tmpdir(), "job-"));
+  const due = () => execFileSync("bash", ["-c", renewalDue(dir)]).toString().trim() === "due";
+  const at = (file: string, secondsAgo: number) => writeFileSync(join(dir, file), `${Math.floor(Date.now() / 1000) - secondsAgo}\n`);
+  try {
+    assert.ok(!due(), "a job with no start time");
+    at("began", 30);
+    assert.ok(!due());
+    at("began", 660);
+    assert.ok(due());
+    at("renewed", 30);
+    assert.ok(!due());
+    at("renewed", 601);
+    assert.ok(due());
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -14,6 +14,8 @@ export const LIMITS = {
   perDay: 100,
   /** How long a job may wait for the one before it. */
   queueSeconds: 60 * 60,
+  /** How often a gateway agent's sign-ins are renewed while its job runs. */
+  renewSeconds: 10 * 60,
 };
 
 const COMMON_HOSTS = [
@@ -189,6 +191,11 @@ export function shouldRun(message: { text: string; by: { actor: string } }, env:
 export function stopRequested(thread: Line[], after: string, env: Env, siteProfile?: string): boolean {
   const at = thread.findIndex((line) => line.id === after);
   return thread.slice(at + 1).some((line) => isPerson(line.by.actor, env, siteProfile) && isStop(line.text));
+}
+
+/** A shell line that prints `due` when a running job's sign-ins were last set `renewSeconds` ago or more. */
+export function renewalDue(dir: string): string {
+  return `since=$(cat ${dir}/renewed 2>/dev/null || cat ${dir}/began 2>/dev/null); [ -n "$since" ] && [ $(( $(date +%s) - since )) -ge ${LIMITS.renewSeconds} ] && echo due; true`;
 }
 
 /** Codex's own settings. Its commands can't read its login, write outside their folder, or use sudo. */
