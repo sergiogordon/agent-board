@@ -27,6 +27,17 @@ test("signs the exact body with the timestamp, so a receiver can check it", asyn
   assert.equal(headers.authorization, undefined);
 });
 
+test("writes the versioned form, with the same timestamp and HMAC, when a hook asks for it", async () => {
+  const { calls, fetcher } = recorder();
+  await send({ url: "https://grok.example/hook", secret, headers: {}, signature: "versioned" }, "d", { event: "job.finished" }, "grok", fetcher);
+  const [{ init }] = calls;
+  const headers = init.headers as Record<string, string>;
+  const timestamp = headers["x-board-timestamp"];
+  assert.match(timestamp, /^\d+$/);
+  const hex = createHmac("sha256", secret).update(`${timestamp}.${init.body}`).digest("hex");
+  assert.equal(headers["x-board-signature"], `t=${timestamp},v1=${hex}`);
+});
+
 test("counts only a good answer as delivered", async () => {
   const { fetcher } = recorder(500);
   await assert.rejects(send({ url: "https://grok.example/hook", secret, headers: {} }, "d", {}, "grok", fetcher), /grok answered 500/);

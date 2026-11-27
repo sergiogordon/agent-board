@@ -148,7 +148,7 @@ export function reportHook(url: string | undefined, secret: string | undefined):
   try {
     const parsed = new URL(address);
     if (parsed.protocol !== "https:" || parsed.username || parsed.password) return null;
-    return { url: parsed.toString(), secret: key, headers: {} };
+    return { url: parsed.toString(), secret: key, headers: {}, signature: "versioned" };
   } catch {
     return null;
   }

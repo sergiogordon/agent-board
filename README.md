@@ -104,8 +104,8 @@ started there. It sends one `POST` with a JSON body:
 says why. `approval` is set when the answer asks the owner to approve a change; only the owner can approve, here.
 
 Each call carries `x-board-delivery` (the same on every retry of one report, so drop repeats), `x-board-timestamp`
-(Unix seconds) and `x-board-signature`: `sha256=` and the hex HMAC-SHA256 of `<timestamp>.<raw body>` with
-`INTAKE_WEBHOOK_SECRET`. Check the signature against the raw body before parsing it, and reject old timestamps. A
+(Unix seconds) and `x-board-signature`: `t=<timestamp>,v1=<hex>`, where the hex is the HMAC-SHA256 of
+`<timestamp>.<raw body>` with `INTAKE_WEBHOOK_SECRET`. Check the signature against the raw body before parsing it, and reject old timestamps. A
 report is tried three times; if all fail, it's logged and the job is unaffected, because the answer is on the board.
 
 ## Shared memory in Notion
