@@ -4,6 +4,8 @@ import { type Access, accessRules, type Allowed, mayAccess } from "@/lib/access"
 import { hub } from "@/lib/board";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
+import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQuery, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
+import { notion } from "@/lib/notion";
 import type { Job } from "@/workflows/agent";
 
 const HOME = "/vercel";
@@ -159,7 +161,46 @@ function model(agent: Agent) {
   return /^[\w.-]+\/[\w.:-]+$/.test(named) ? named : (agent.gateway?.model ?? "");
 }
 
-export async function launch(input: Job): Promise<{ ok: true } | { ok: false; reason: string }> {
+/** The job's project, from a `Project:` line in the message that asked or the thread's first message. */
+async function projectFor(input: Job): Promise<string | null> {
+  const thread = await lines(agentOf(input), input.thread);
+  return projectOf([thread.find((line) => line.id === input.id)?.text, thread[0]?.text]);
+}
+
+/**
+ * Reads the job's notes from the Agent memory database, here on Vercel's side. Null when memory is off; empty notes
+ * when the job names no project or none are kept. Throws if Notion can't be read.
+ */
+export async function recall(input: Job): Promise<{ notes: string } | null> {
+  const config = memoryConfig(process.env);
+  if (!config) return null;
+  const project = await projectFor(input);
+  if (!project) return { notes: "" };
+  const found = await notion(config, `/data_sources/${config.source}/query`, recallQuery(project));
+  return { notes: memoryBlock(project, pickNotes(readNotes(found.results))) };
+}
+
+/**
+ * Writes one summary page for a finished job, and one unconfirmed fact page per `MEMORY:` line. A retry skips the
+ * pages already written. The answer arrives already cleared of sign-ins by `collect`.
+ */
+export async function remember(input: Job, answer: string): Promise<void> {
+  const config = memoryConfig(process.env);
+  if (!config) return;
+  const jobId = `${input.agent}:${input.id}`;
+  const project = await projectFor(input);
+  const done = writtenIds((await notion(config, `/data_sources/${config.source}/query`, writtenQuery(jobId))).results);
+  const pages = [
+    { id: jobId, kind: "job summary" as const, title: summaryTitle(answer), text: answer },
+    ...memoryLines(answer).map((fact, at) => ({ id: `${jobId}:fact:${at + 1}`, kind: "fact" as const, title: fact, text: "" })),
+  ];
+  for (const page of pages) {
+    if (done.has(page.id)) continue;
+    await notion(config, "/pages", pageBody({ source: config.source, title: page.title, kind: page.kind, jobId: page.id, agent: input.agent, project, text: page.text }));
+  }
+}
+
+export async function launch(input: Job, memory: { notes: string } | null = null): Promise<{ ok: true } | { ok: false; reason: string }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
   if (agent.gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
@@ -185,7 +226,7 @@ export async function launch(input: Job): Promise<{ ok: true } | { ok: false; re
     if (signedIn.code !== 0) return { ok: false, reason: "I'm not signed in to ChatGPT in my sandbox, so I can't start. Sign in there once, then tag me again." };
   }
 
-  const text = prompt({ agent, channel: input.channel, thread: await lines(agent, input.thread), asked: input.id, actors: await me(agent).actors(), env, access, grant });
+  const text = prompt({ agent, channel: input.channel, thread: await lines(agent, input.thread), asked: input.id, actors: await me(agent).actors(), env, access, grant, memory: memory ?? undefined });
   const run = `#!/bin/bash
 cat /proc/sys/kernel/random/boot_id > ${dir}/boot
 echo $$ > ${dir}/pid
