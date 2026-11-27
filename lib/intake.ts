@@ -8,6 +8,8 @@
  */
 import { timingSafeEqual } from "node:crypto";
 import { type AgentKey, KEYS } from "./agents.ts";
+import { type ApprovalRequest, approvalRequest } from "./approval.ts";
+import type { Hook } from "./wake.ts";
 
 /** A token shorter than this is a mistake, not a choice: the route stays off. */
 export const MIN_TOKEN = 32;
@@ -127,4 +129,71 @@ export function intakeText(job: IntakeJob, agentActor: string): string {
 /** The idempotency key the board post carries, so a retried call returns the first post. */
 export function intakeId(job: IntakeJob): string {
   return `intake-${job.id}`;
+}
+
+/** The label an intake post carries, under which the caller's profile is kept. */
+export const INTAKE_LABEL = "intake";
+
+/** The shortest signing secret the report hook accepts. */
+export const MIN_SECRET = 32;
+
+/**
+ * Where finished jobs are reported, from `INTAKE_WEBHOOK_URL` and `INTAKE_WEBHOOK_SECRET`. Null, so nothing is sent,
+ * unless both are set, the address is https, and the secret is long enough to sign with.
+ */
+export function reportHook(url: string | undefined, secret: string | undefined): Hook | null {
+  const address = (url ?? "").trim();
+  const key = (secret ?? "").trim();
+  if (!address || key.length < MIN_SECRET) return null;
+  try {
+    const parsed = new URL(address);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return null;
+    return { url: parsed.toString(), secret: key, headers: {} };
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a job belongs to an outside caller: its thread was started by intake, or intake posted the message that asked. */
+export function fromIntake(root: { labels?: Record<string, string> } | undefined, asked: { labels?: Record<string, string> } | undefined): string | null {
+  return root?.labels?.[INTAKE_LABEL] ?? asked?.labels?.[INTAKE_LABEL] ?? null;
+}
+
+export type IntakeReport = {
+  event: "job.finished";
+  /** "answered" when the agent posted an answer; otherwise "not answered", and `note` says why. */
+  outcome: "answered" | "not answered";
+  agent: AgentKey;
+  thread: string;
+  channel: string;
+  /** The message that started this job. */
+  asked: string;
+  /** The agent's answer as posted on the board, or null. */
+  answer: string | null;
+  /** The job's status line when it ended without an answer, such as a limit or a failure. */
+  note: string | null;
+  /** Set when the answer asks the owner to approve a change, which only the owner can do, on the board. */
+  approval: ApprovalRequest | null;
+  finishedAt: string;
+};
+
+/** What the report hook is sent when a job ends. */
+export function intakeReport(job: { agent: AgentKey; thread: string; channel: string; asked: string }, note: string | null, answer: string | null, now = new Date()): IntakeReport {
+  return {
+    event: "job.finished",
+    outcome: answer ? "answered" : "not answered",
+    agent: job.agent,
+    thread: job.thread,
+    channel: job.channel,
+    asked: job.asked,
+    answer,
+    note: answer ? null : note ?? "Finished without an answer.",
+    approval: answer ? approvalRequest(answer) : null,
+    finishedAt: now.toISOString(),
+  };
+}
+
+/** The delivery id: the same for every retry of one job's report, so the receiver can drop repeats. */
+export function reportDelivery(job: { agent: AgentKey; asked: string }): string {
+  return `${job.asked}:${job.agent}:finished`;
 }

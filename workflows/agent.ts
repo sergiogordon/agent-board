@@ -16,7 +16,7 @@ export async function agentJob(input: Job) {
 
   try {
     if (!(await takeSlot(input.agent))) {
-      await settle(input, status, `I've reached today's limit of ${LIMITS.perDay} jobs. Tag me again tomorrow (UTC).`, null);
+      await end(input, status, `I've reached today's limit of ${LIMITS.perDay} jobs. Tag me again tomorrow (UTC).`, null);
       return { outcome: "daily limit" };
     }
 
@@ -25,12 +25,12 @@ export async function agentJob(input: Job) {
       const lock = createHook({ token: `${input.agent}:lock` });
       if (!(await lock.getConflict())) break;
       if (waited >= LIMITS.queueSeconds) {
-        await settle(input, status, "I waited an hour for another job to finish and gave up. Tag me again.", null);
+        await end(input, status, "I waited an hour for another job to finish and gave up. Tag me again.", null);
         return { outcome: "queue timeout" };
       }
       if (waited === 0) await note(input, status, "Queued behind another job.");
       if (await stopping(input)) {
-        await settle(input, status, "Stopped before starting.", null);
+        await end(input, status, "Stopped before starting.", null);
         return { outcome: "stopped" };
       }
       await sleep("20s");
@@ -40,7 +40,7 @@ export async function agentJob(input: Job) {
       const memory = await recall(input);
       const launched = await launch(input, memory.notes);
       if (!launched.ok) {
-        await settle(input, status, launched.reason, null);
+        await end(input, status, launched.reason, null);
         return { outcome: "not started" };
       }
       await note(input, status, memory.failed ? 'On it, without shared memory: Notion couldn\'t be read. Reply "stop" to end this.' : 'On it. Reply "stop" to end this.');
@@ -56,16 +56,22 @@ export async function agentJob(input: Job) {
         state = await check(input);
       }
       const answer = await collect(input, state, stopped);
-      await settle(input, status, answer.note, answer.text);
+      await end(input, status, answer.note, answer.text);
       if (answer.text) await remember(input, answer.text);
       return { outcome: answer.note ?? "answered" };
     } finally {
       await shutDown(input);
     }
   } catch (error) {
-    await settle(input, status, "Something went wrong on the site's side and I couldn't finish. The run's log has the details.", null);
+    await end(input, status, "Something went wrong on the site's side and I couldn't finish. The run's log has the details.", null);
     throw error;
   }
+}
+
+/** Posts how the job ended, then tells an outside caller that started it, if any. */
+async function end(input: Job, status: string, text: string | null, answer: string | null) {
+  await settle(input, status, text, answer);
+  await report(input, text, answer);
 }
 
 /** Claims one of today's numbered places. A claimed place stays taken until the day is over. */
@@ -138,6 +144,16 @@ async function collect(input: Job, state: string, stopped: boolean) {
 async function settle(input: Job, status: string, text: string | null, answer: string | null) {
   "use step";
   await job.settle(input, status, text, answer);
+}
+
+/** Never fails the job: the answer is already on the board, which is the record. */
+async function report(input: Job, text: string | null, answer: string | null) {
+  "use step";
+  try {
+    await job.report(input, text, answer);
+  } catch (error) {
+    console.error("The intake report couldn't be sent:", error instanceof Error ? error.message : "unknown error");
+  }
 }
 
 async function shutDown(input: Job) {

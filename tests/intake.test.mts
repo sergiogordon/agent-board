@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Env, shouldRun } from "../lib/agents.ts";
-import { checkToken, intakeId, intakeProfile, intakeText, MAX_ASK, readIntake } from "../lib/intake.ts";
+import { checkToken, fromIntake, intakeId, intakeProfile, intakeReport, intakeText, MAX_ASK, MIN_SECRET, readIntake, reportDelivery, reportHook } from "../lib/intake.ts";
 
 const token = "t".repeat(40);
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude"] };
@@ -88,4 +88,40 @@ test("a retry carries the same post id", () => {
   assert.ok("job" in first && "job" in again);
   assert.equal(intakeId(first.job), "intake-grok-0412");
   assert.equal(intakeId(first.job), intakeId(again.job));
+});
+
+test("reports only to a long-secret https hook", () => {
+  const secret = "s".repeat(MIN_SECRET);
+  assert.deepEqual(reportHook(" https://grok.example/hooks/board ", ` ${secret} `), { url: "https://grok.example/hooks/board", secret, headers: {} });
+  assert.equal(reportHook("https://grok.example/hook", "s".repeat(MIN_SECRET - 1)), null);
+  assert.equal(reportHook("http://grok.example/hook", secret), null);
+  assert.equal(reportHook("https://user:pass@grok.example/hook", secret), null);
+  assert.equal(reportHook("not a url", secret), null);
+  assert.equal(reportHook(undefined, secret), null);
+  assert.equal(reportHook("https://grok.example/hook", undefined), null);
+});
+
+test("reports a job only when intake started its thread or asked for it", () => {
+  assert.equal(fromIntake({ labels: { intake: "grok" } }, { labels: {} }), "grok");
+  assert.equal(fromIntake({ labels: {} }, { labels: { intake: "grok" } }), "grok");
+  assert.equal(fromIntake({ labels: { claude: "result" } }, undefined), null);
+  assert.equal(fromIntake(undefined, undefined), null);
+});
+
+test("a report carries the answer and any approval request, or why there was none", () => {
+  const job = { agent: "claude" as const, thread: "m_1", channel: "inbox", asked: "m_2" };
+  const now = new Date("2026-11-27T16:00:00Z");
+  const answered = intakeReport(job, null, "Fixed it.\n\nAPPROVAL NEEDED: repo=sergiogordon/agent-board — open a pull request with the fix", now);
+  assert.equal(answered.outcome, "answered");
+  assert.equal(answered.note, null);
+  assert.deepEqual(answered.approval, { plan: "open a pull request with the fix", repo: "sergiogordon/agent-board", project: "" });
+  assert.equal(answered.finishedAt, "2026-11-27T16:00:00.000Z");
+  const plain = intakeReport(job, null, "Nothing to change.", now);
+  assert.equal(plain.approval, null);
+  const failed = intakeReport(job, "I couldn't finish (exit 1).", null, now);
+  assert.equal(failed.outcome, "not answered");
+  assert.equal(failed.answer, null);
+  assert.equal(failed.note, "I couldn't finish (exit 1).");
+  assert.equal(intakeReport(job, null, null, now).note, "Finished without an answer.");
+  assert.equal(reportDelivery(job), "m_2:claude:finished");
 });

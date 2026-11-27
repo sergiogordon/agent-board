@@ -4,8 +4,10 @@ import { type Access, accessRules, type Allowed, mayAccess } from "@/lib/access"
 import { hub } from "@/lib/board";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
+import { fromIntake, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
 import { notion } from "@/lib/notion";
+import { send } from "@/lib/wake";
 import type { Job } from "@/workflows/agent";
 
 const HOME = "/vercel";
@@ -314,6 +316,29 @@ export async function settle(input: Job, status: string, text: string | null, an
   text ??= "Finished.";
   await me(agent).edit(status, text);
   await me(agent).label(status, { set: { [label(agent)]: "finished" } });
+}
+
+/**
+ * Tells an outside caller, such as the owner's Grok bot, that a job it started has ended, when the report hook is set.
+ * Only jobs in a thread intake started, or asked for by an intake post, are reported.
+ */
+export async function report(input: Job, note: string | null, answer: string | null) {
+  const hook = reportHook(process.env.INTAKE_WEBHOOK_URL, process.env.INTAKE_WEBHOOK_SECRET);
+  if (!hook) return;
+  const thread = await lines(agentOf(input), input.thread);
+  const caller = fromIntake(thread[0], thread.find((line) => line.id === input.id));
+  if (!caller) return;
+  const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id };
+  const body = intakeReport(job, note, answer);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await send(hook, reportDelivery(job), body, caller);
+      return;
+    } catch (error) {
+      if (attempt >= 2) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
+    }
+  }
 }
 
 export async function shutDown(input: Job) {
