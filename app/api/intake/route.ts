@@ -1,6 +1,6 @@
 import { AGENTS, readEnv } from "@/lib/agents";
 import { fail, hub } from "@/lib/board";
-import { checkToken, intakeId, intakeProfile, intakeText, MAX_BODY, readIntake } from "@/lib/intake";
+import { checkToken, INTAKE_LABEL, intakeId, intakeProfile, intakeText, MAX_BODY, readIntake } from "@/lib/intake";
 
 /**
  * Starts an agent job from outside the board, such as from the owner's Grok bot. The caller sends
@@ -30,7 +30,7 @@ export async function POST(request: Request) {
 
   try {
     const agentActor = `vercel:project:${env.project}:${env.environment}+${AGENTS[job.agent].profile}`;
-    const input = { id: intakeId(job), text: intakeText(job, agentActor), labels: { intake: profile } };
+    const input = { id: intakeId(job), text: intakeText(job, agentActor), labels: { [INTAKE_LABEL]: profile } };
     const writer = hub.as(profile);
     const posted = job.thread ? await writer.reply(job.thread, input) : await writer.post(job.channel, input);
     return Response.json({ ok: true, id: posted.id, thread: posted.re ?? posted.id, channel: posted.channel, agent: job.agent }, { status: 202 });

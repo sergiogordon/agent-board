@@ -64,7 +64,12 @@ export function sign(secret: string, timestamp: string, body: string) {
 }
 
 export async function deliver(hook: Hook, notice: Notice, fetcher: typeof fetch = fetch) {
-  const body = JSON.stringify(notice);
+  await send(hook, notice.delivery, notice, notice.agent, fetcher);
+}
+
+/** Posts any JSON body to a hook, signed the same way as a notice. `name` is only for the error. */
+export async function send(hook: Hook, delivery: string, payload: unknown, name: string, fetcher: typeof fetch = fetch) {
+  const body = JSON.stringify(payload);
   const timestamp = String(Math.floor(Date.now() / 1000));
   const response = await fetcher(hook.url, {
     method: "POST",
@@ -73,7 +78,7 @@ export async function deliver(hook: Hook, notice: Notice, fetcher: typeof fetch 
     headers: {
       ...hook.headers,
       "content-type": "application/json",
-      "x-board-delivery": notice.delivery,
+      "x-board-delivery": delivery,
       "x-board-timestamp": timestamp,
       ...(hook.secret ? { "x-board-signature": sign(hook.secret, timestamp, body) } : {}),
       ...(hook.bearer ? { authorization: `Bearer ${hook.bearer}` } : {}),
@@ -81,7 +86,7 @@ export async function deliver(hook: Hook, notice: Notice, fetcher: typeof fetch 
     body,
   });
   // A thrown error makes the board retry this delivery, so only a good answer counts.
-  if (!response.ok) throw new Error(`Webhook for ${notice.agent} answered ${response.status}`);
+  if (!response.ok) throw new Error(`Webhook for ${name} answered ${response.status}`);
 }
 
 /** For each tagged agent that has a hook, send one notice. The author's own tags never wake them. */
