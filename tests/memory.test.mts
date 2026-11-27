@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AGENTS, type Env, prompt } from "../lib/agents.ts";
-import { MAX_FACTS, memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQuery, retryable, retryDelay, summaryTitle, writtenIds } from "../lib/memory.ts";
+import { MAX_FACTS, memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, retryable, retryDelay, summaryTitle, writtenIds } from "../lib/memory.ts";
 
 const source = "425beb7c-2870-818f-9e72-000b28f40ada";
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["claude"] };
@@ -22,10 +22,16 @@ test("finds the project in the asking message first, then the thread's first", (
   assert.equal(projectOf(["Project: has spaces in it"]), null);
 });
 
-test("reads only the project's active notes, newest first", () => {
-  const query = recallQuery("nodehub");
-  assert.deepEqual(query.filter.and, [{ property: "Project", select: { equals: "nodehub" } }, { property: "Status", select: { equals: "active" } }]);
-  assert.equal(query.sorts[0].direction, "descending");
+test("reads the project's active notes and summaries apart, so summaries can't crowd out decisions", () => {
+  const [notes, summaries] = recallQueries("nodehub");
+  for (const query of [notes, summaries]) {
+    assert.deepEqual(query.filter.and.slice(0, 2), [{ property: "Project", select: { equals: "nodehub" } }, { property: "Status", select: { equals: "active" } }]);
+    assert.equal(query.sorts[0].direction, "descending");
+  }
+  assert.deepEqual(notes.filter.and[2], { or: ["decision", "fact", "preference"].map((kind) => ({ property: "Kind", select: { equals: kind } })) });
+  assert.equal(notes.page_size, 10);
+  assert.deepEqual(summaries.filter.and[2], { or: [{ property: "Kind", select: { equals: "job summary" } }] });
+  assert.equal(summaries.page_size, 3);
 });
 
 test("keeps ten notes and three summaries, never inbox rows", () => {
@@ -60,10 +66,11 @@ test("tells the agent about memory only when the site keeps it", () => {
   assert.match(prompt({ ...base, memory: { notes: memoryBlock("p", readNotes([page("A fact", "fact")])) } }), /Notes from the shared Agent memory for project p[\s\S]*Thread, oldest first/);
 });
 
-test("turns an answer into a summary title and at most five facts", () => {
+test("turns an answer into a summary title and at most five whole facts", () => {
   assert.equal(summaryTitle("## **Fixed** the `retry`\n\nMore"), "Fixed the retry");
   assert.equal(summaryTitle("\n\n"), "Job finished");
   assert.equal(summaryTitle("x".repeat(300)).length, 120);
+  assert.deepEqual(memoryLines(`MEMORY: ${"w".repeat(201)}\nMEMORY: ${"k".repeat(200)}`), ["k".repeat(200)]);
   const answer = ["Done.", "MEMORY: Dead letters keep 7 days", "  MEMORY:  Same twice ", "MEMORY: Same twice", ...Array.from({ length: 8 }, (_, at) => `MEMORY: fact ${at}`), "not MEMORY: this"].join("\n");
   const facts = memoryLines(answer);
   assert.equal(facts.length, MAX_FACTS);

@@ -4,7 +4,7 @@ import { type Access, accessRules, type Allowed, mayAccess } from "@/lib/access"
 import { hub } from "@/lib/board";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
-import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQuery, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
+import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
 import { notion } from "@/lib/notion";
 import type { Job } from "@/workflows/agent";
 
@@ -176,8 +176,8 @@ export async function recall(input: Job): Promise<{ notes: string } | null> {
   if (!config) return null;
   const project = await projectFor(input);
   if (!project) return { notes: "" };
-  const found = await notion(config, `/data_sources/${config.source}/query`, recallQuery(project));
-  return { notes: memoryBlock(project, pickNotes(readNotes(found.results))) };
+  const found = await Promise.all(recallQueries(project).map((query) => notion(config, `/data_sources/${config.source}/query`, query)));
+  return { notes: memoryBlock(project, pickNotes(found.flatMap((each) => readNotes(each.results)))) };
 }
 
 /**

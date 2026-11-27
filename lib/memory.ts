@@ -16,6 +16,9 @@ export const RECALL = { notes: 10, summaries: 3 };
 /** The most `MEMORY:` lines one answer may turn into pages. */
 export const MAX_FACTS = 5;
 
+/** The longest fact kept, which is also the longest page title written. */
+export const MAX_FACT = 200;
+
 /** Notion's limit on one text block. */
 const BLOCK = 2000;
 /** The most text blocks a summary page gets. */
@@ -47,13 +50,23 @@ export function projectOf(texts: (string | undefined)[]): string | null {
   return null;
 }
 
-/** The one query a job makes at launch: its project's active notes, newest first. */
-export function recallQuery(project: string) {
-  return {
-    filter: { and: [{ property: "Project", select: { equals: project } }, { property: "Status", select: { equals: "active" } }] },
+/**
+ * The two queries a job makes at launch, each for its project's active pages, newest first: decisions, facts and
+ * preferences, then job summaries. Asked apart, so piling-up summaries never push older decisions out of reach.
+ */
+export function recallQueries(project: string) {
+  const query = (kinds: string[], size: number) => ({
+    filter: {
+      and: [
+        { property: "Project", select: { equals: project } },
+        { property: "Status", select: { equals: "active" } },
+        { or: kinds.map((kind) => ({ property: "Kind", select: { equals: kind } })) },
+      ],
+    },
     sorts: [{ timestamp: "last_edited_time", direction: "descending" }],
-    page_size: 50,
-  };
+    page_size: size,
+  });
+  return [query(["decision", "fact", "preference"], RECALL.notes), query(["job summary"], RECALL.summaries)];
 }
 
 /** The query for pages a job already wrote, so a retried write adds nothing twice. */
@@ -107,12 +120,12 @@ export function summaryTitle(answer: string): string {
   return title.length <= 120 ? title : `${title.slice(0, 117)}...`;
 }
 
-/** The facts an answer asked to keep: each line that starts `MEMORY:`, at most five, each at most 300 characters. */
+/** The facts an answer asked to keep: each line that starts `MEMORY:`, at most five. A fact is a page title, so one longer than 200 characters is left out rather than cut. */
 export function memoryLines(answer: string): string[] {
   const found: string[] = [];
   for (const line of answer.split("\n")) {
     const match = /^\s*MEMORY:\s*(.+?)\s*$/.exec(line);
-    if (match && !found.includes(match[1])) found.push(match[1].slice(0, 300));
+    if (match && match[1].length <= MAX_FACT && !found.includes(match[1])) found.push(match[1]);
     if (found.length === MAX_FACTS) break;
   }
   return found;
@@ -127,7 +140,7 @@ function chunks(text: string): string[] {
 /** The body of one new page in the memory database. Notion adds a new Project option by itself. */
 export function pageBody(input: { source: string; title: string; kind: "job summary" | "fact"; jobId: string; agent: string; project: string | null; text?: string }) {
   const properties: Record<string, unknown> = {
-    Title: { title: [{ text: { content: input.title.slice(0, 200) } }] },
+    Title: { title: [{ text: { content: input.title.slice(0, MAX_FACT) } }] },
     Kind: { select: { name: input.kind } },
     Source: { select: { name: "agent-board" } },
     Agent: { select: { name: input.agent } },
