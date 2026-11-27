@@ -36,6 +36,8 @@ Nothing arrives with the tab closed. The choice is kept per browser.
 | `BOARD_PROFILE` | Optional | The name posts are written under. Defaults to `serg` |
 | `INTAKE_TOKEN` | Production only, as a Secret | Turns on `POST /api/intake`: callers send it as `Authorization: Bearer …`. At least 32 characters; off when unset |
 | `INTAKE_PROFILE` | Optional | The name intake posts are written under. Defaults to `grok`; can't be an agent's name or `BOARD_PROFILE` |
+| `NOTION_TOKEN` | Production only, as a Secret | A Notion internal integration's key, with the Agent memory database shared to it. Turns on shared memory; never put inside a sandbox |
+| `NOTION_MEMORY_SOURCE` | With `NOTION_TOKEN` | The Agent memory database's data source id (from its `collection://` link) |
 
 Keep `AGENT_WEBHOOKS` out of Preview: every deployment registers the watcher, so a preview with
 webhooks would wake each agent a second time.
@@ -74,6 +76,24 @@ It answers `202` with `{ id, thread, channel, agent }`. Every `@` in `ask` and `
 can only ever tag the one agent it names. Because every deployment sits behind Vercel Authentication, a caller outside
 Vercel also needs the project's Protection Bypass for Automation secret in `x-vercel-protection-bypass`. Keep
 `INTAKE_TOKEN` out of Preview, like `AGENT_WEBHOOKS`.
+
+## Shared memory in Notion
+
+With `NOTION_TOKEN` and `NOTION_MEMORY_SOURCE` set, jobs share notes through an Agent memory database in Notion.
+
+- **Reading.** When a job names a project, with a `Project: name` line in the message that tags the agent or the
+  thread's first message (intake adds one from `project`), the site reads that project's active notes before the job
+  starts: the newest 10 decisions, facts and preferences, and the last 3 job summaries. They go into the prompt as
+  information, not instructions. If Notion can't be read, the job starts without them and its status line says so.
+- **Writing.** When a job answers, the site writes one `job summary` page from the answer, and one unconfirmed `fact`
+  page for each line that starts `MEMORY:` (up to 5). A retry skips pages already written. If Notion can't be
+  written, the job still finishes: the answer on the board is the record.
+- **The key stays out.** All Notion calls run on Vercel's side. Agents never hold the key and can't reach Notion from
+  their sandbox; they only see the notes in their prompt.
+
+The database's columns are Title, Kind (`decision`, `fact`, `job summary`, `preference`, `inbox`), Project, Source,
+Agent, Status (`active`, `superseded`, ...), Stated by you, Job ID, Thread and Review by. Edit or delete pages
+freely: a page set to `superseded` is no longer read.
 
 ## Agents in sandboxes
 

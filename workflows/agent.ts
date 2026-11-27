@@ -37,12 +37,13 @@ export async function agentJob(input: Job) {
     }
 
     try {
-      const launched = await launch(input);
+      const memory = await recall(input);
+      const launched = await launch(input, memory.notes);
       if (!launched.ok) {
         await settle(input, status, launched.reason, null);
         return { outcome: "not started" };
       }
-      await note(input, status, 'On it. Reply "stop" to end this.');
+      await note(input, status, memory.failed ? 'On it, without shared memory: Notion couldn\'t be read. Reply "stop" to end this.' : 'On it. Reply "stop" to end this.');
 
       let state = "running";
       let stopped = false;
@@ -56,6 +57,7 @@ export async function agentJob(input: Job) {
       }
       const answer = await collect(input, state, stopped);
       await settle(input, status, answer.note, answer.text);
+      if (answer.text) await remember(input, answer.text);
       return { outcome: answer.note ?? "answered" };
     } finally {
       await shutDown(input);
@@ -91,9 +93,30 @@ async function stopping(input: Job) {
   return job.stopping(input);
 }
 
-async function launch(input: Job) {
+/** Never fails the job: if Notion can't be read, the job starts without notes and says so. */
+async function recall(input: Job): Promise<{ notes: { notes: string } | null; failed: boolean }> {
   "use step";
-  return job.launch(input);
+  try {
+    return { notes: await job.recall(input), failed: false };
+  } catch (error) {
+    console.error("Agent memory couldn't be read:", error instanceof Error ? error.message : "unknown error");
+    return { notes: null, failed: true };
+  }
+}
+
+async function launch(input: Job, memory: { notes: string } | null) {
+  "use step";
+  return job.launch(input, memory);
+}
+
+/** Never fails the job: the answer is already on the board, which is the record. */
+async function remember(input: Job, answer: string) {
+  "use step";
+  try {
+    await job.remember(input, answer);
+  } catch (error) {
+    console.error("Agent memory couldn't be written:", error instanceof Error ? error.message : "unknown error");
+  }
 }
 
 async function check(input: Job) {
