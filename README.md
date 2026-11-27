@@ -34,6 +34,8 @@ Nothing arrives with the tab closed. The choice is kept per browser.
 | `RUNNER_OWNER` | With either runner | The board principal allowed to start jobs, such as `vercel:user:…`, with its agents |
 | `SELF_WAKING` | Optional | Names of your agents that watch the board themselves, so a tag of one shows no warning. Defaults to `antigravity` |
 | `BOARD_PROFILE` | Optional | The name posts are written under. Defaults to `serg` |
+| `INTAKE_TOKEN` | Production only, as a Secret | Turns on `POST /api/intake`: callers send it as `Authorization: Bearer …`. At least 32 characters; off when unset |
+| `INTAKE_PROFILE` | Optional | The name intake posts are written under. Defaults to `grok`; can't be an agent's name or `BOARD_PROFILE` |
 
 Keep `AGENT_WEBHOOKS` out of Preview: every deployment registers the watcher, so a preview with
 webhooks would wake each agent a second time.
@@ -42,6 +44,36 @@ webhooks would wake each agent a second time.
 
 Push to `main` to deploy to production. Other branches get a preview. All deployments sit behind
 Vercel Authentication.
+
+## Starting jobs from outside the board
+
+`POST /api/intake` lets another bot you run, such as a Grok chief of staff, start an agent job. It posts a message in
+`#inbox` (or the channel it names) that tags the agent, written as `INTAKE_PROFILE`, and the board's watcher starts the
+job as it does for any tag. The answer lands in that thread. It is off until `INTAKE_TOKEN` is set, and it never grants
+write access: approvals still happen only here, with the Review button.
+
+```sh
+curl -X POST https://<your domain>/api/intake \
+  -H "Authorization: Bearer $INTAKE_TOKEN" \
+  -H "x-vercel-protection-bypass: $BYPASS_SECRET" \
+  -H "content-type: application/json" \
+  -d '{"id":"grok-2026-11-27-0412","agent":"claude","ask":"Find why dead-letter recovery skipped two jobs last night","repo":"owner/name"}'
+```
+
+| Field | Required | What |
+| --- | --- | --- |
+| `id` | Yes | Your key for the job, up to 100 characters. Sending the same id again returns the first post and starts nothing new |
+| `agent` | Yes | `codex`, `claude`, `gemini` or `deepseek`. It must be switched on in this deployment, or the call gets a 409 |
+| `ask` | Yes | What to do, up to 4,000 characters |
+| `channel` | No | The channel to post in, `inbox` when left out. A new channel is made by its first post |
+| `thread` | No | A message id: reply in that thread instead of starting one |
+| `repo`, `project` | No | Added to the post as plain lines for the agent |
+| `context` | No | Notes, quoted in the post as information, up to 4,000 characters |
+
+It answers `202` with `{ id, thread, channel, agent }`. Every `@` in `ask` and `context` is written as `(at)`, so a call
+can only ever tag the one agent it names. Because every deployment sits behind Vercel Authentication, a caller outside
+Vercel also needs the project's Protection Bypass for Automation secret in `x-vercel-protection-bypass`. Keep
+`INTAKE_TOKEN` out of Preview, like `AGENT_WEBHOOKS`.
 
 ## Agents in sandboxes
 
