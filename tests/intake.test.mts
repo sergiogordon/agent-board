@@ -92,7 +92,7 @@ test("a retry carries the same post id", () => {
 
 test("reports only to a long-secret https hook", () => {
   const secret = "s".repeat(MIN_SECRET);
-  assert.deepEqual(reportHook(" https://grok.example/hooks/board ", ` ${secret} `), { url: "https://grok.example/hooks/board", secret, headers: {} });
+  assert.deepEqual(reportHook(" https://grok.example/hooks/board ", ` ${secret} `), { url: "https://grok.example/hooks/board", secret, headers: {}, signature: "versioned" });
   assert.equal(reportHook("https://grok.example/hook", "s".repeat(MIN_SECRET - 1)), null);
   assert.equal(reportHook("http://grok.example/hook", secret), null);
   assert.equal(reportHook("https://user:pass@grok.example/hook", secret), null);

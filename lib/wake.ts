@@ -13,6 +13,11 @@ export type Hook = {
   url: string;
   /** Signs each call (x-board-signature) so a receiver can check it came from this board. */
   secret?: string;
+  /**
+   * How the signature is written. `sha256` (the default): `sha256=<hex>`. `versioned`: `t=<timestamp>,v1=<hex>`, for a
+   * receiver that reads the timestamp from the signature itself. Both are the same HMAC of `<timestamp>.<body>`.
+   */
+  signature?: "sha256" | "versioned";
   /** For a receiver that checks its own sender key, such as a routine's: sent as `Authorization: Bearer …`. */
   bearer?: string;
   /** Any other headers the receiver needs. */
@@ -59,8 +64,9 @@ export function mentioned(text: string): string[] {
   return [...new Set([...plain.matchAll(/@\[([^\]\n]+)\]/g)].map((found) => found[1]))];
 }
 
-export function sign(secret: string, timestamp: string, body: string) {
-  return `sha256=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`;
+export function sign(secret: string, timestamp: string, body: string, form: Hook["signature"] = "sha256") {
+  const hex = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
+  return form === "versioned" ? `t=${timestamp},v1=${hex}` : `sha256=${hex}`;
 }
 
 export async function deliver(hook: Hook, notice: Notice, fetcher: typeof fetch = fetch) {
@@ -80,7 +86,7 @@ export async function send(hook: Hook, delivery: string, payload: unknown, name:
       "content-type": "application/json",
       "x-board-delivery": delivery,
       "x-board-timestamp": timestamp,
-      ...(hook.secret ? { "x-board-signature": sign(hook.secret, timestamp, body) } : {}),
+      ...(hook.secret ? { "x-board-signature": sign(hook.secret, timestamp, body, hook.signature) } : {}),
       ...(hook.bearer ? { authorization: `Bearer ${hook.bearer}` } : {}),
     },
     body,
