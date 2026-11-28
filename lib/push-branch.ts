@@ -5,7 +5,8 @@
  * `branchRules` in access.ts). The firewall is what keeps main safe; this file is only the convenient way through.
  *
  * Kept as text with no template placeholders, so it can be written into the sandbox as is. Usage, inside a clone:
- *   push-branch <branch>
+ *   push-branch <branch>                  creates the branch, or moves it forward
+ *   push-branch <branch> --replace <sha>  replaces it, after a rebase, only while its tip is still <sha>
  * It reads the sign-in from `gh auth token`. `GH_TOKEN` and `PUSH_BRANCH_API` replace them, for tests.
  */
 export const PUSH_BRANCH_SCRIPT = String.raw`#!/usr/bin/env node
@@ -14,6 +15,7 @@ const { execFileSync } = require("node:child_process");
 
 const API = (process.env.PUSH_BRANCH_API || "https://api.github.com").replace(/\/$/, "");
 const BRANCH = /^[A-Za-z0-9_-][A-Za-z0-9._-]*(\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/;
+const USAGE = "usage: push-branch <branch> [--replace <sha of the branch's tip you fetched>]";
 
 function stop(message) {
   process.stderr.write("push-branch: " + message + "\n");
@@ -34,7 +36,12 @@ function ok(args) {
 
 async function main() {
   const branch = process.argv[2];
-  if (!branch || process.argv.length > 3) stop("usage: push-branch <branch>");
+  const flag = process.argv[3];
+  if (!branch || (flag !== undefined && flag !== "--replace") || process.argv.length !== (flag ? 5 : 3)) stop(USAGE);
+  // The tip you fetched and rebased away from. Replacing only while the branch is still there means nothing
+  // anyone added since is thrown away without you having seen it.
+  const lease = flag ? process.argv[4].toLowerCase() : null;
+  if (lease !== null && !/^[0-9a-f]{7,40}$/.test(lease)) stop("--replace needs the commit the branch points at now, such as ae4ed6b");
   if (!BRANCH.test(branch) || branch.endsWith(".lock") || branch.includes("..")) stop("use a plain branch name, such as fix/audit-log");
 
   const remote = git(["config", "--get", "remote.origin.url"]);
@@ -67,23 +74,30 @@ async function main() {
   if (branch === mainBranch) stop("can't send to " + mainBranch + ": pick another branch and open a pull request");
 
   const existing = await api("GET", "/git/ref/heads/" + branch);
-  const start = existing ? existing.object.sha : (await api("GET", "/git/ref/heads/" + mainBranch)).object.sha;
+  if (lease !== null) {
+    if (!existing) stop(branch + " doesn't exist, so there's nothing to replace; run without --replace");
+    if (!existing.object.sha.startsWith(lease)) stop(branch + " is at " + existing.object.sha.slice(0, 7) + ", not " + lease.slice(0, 7) + ": someone changed it, so fetch it and look before replacing");
+  }
+  // When replacing, the old tip needn't be here or in your history: your commits are sent on top of main.
+  const replacing = lease !== null && !(ok(["cat-file", "-e", existing.object.sha + "^{commit}"]) && ok(["merge-base", "--is-ancestor", existing.object.sha, "HEAD"]));
+  const start = existing && !replacing ? existing.object.sha : (await api("GET", "/git/ref/heads/" + mainBranch)).object.sha;
   if (!ok(["cat-file", "-e", start + "^{commit}"])) {
     try {
-      git(["fetch", "--quiet", "origin", existing ? branch : mainBranch]);
+      git(["fetch", "--quiet", "origin", existing && !replacing ? branch : mainBranch]);
     } catch {}
     if (!ok(["cat-file", "-e", start + "^{commit}"])) stop("can't find " + start.slice(0, 7) + " here; fetch origin first");
   }
 
   let base = start;
   if (!ok(["merge-base", "--is-ancestor", start, "HEAD"])) {
-    if (existing) stop(branch + " has commits you don't have; fetch it and rebase onto origin/" + branch + " first");
+    if (existing && !replacing) stop(branch + " has commits you don't have; fetch it and rebase onto origin/" + branch + " first, or, to replace it after a rebase, run push-branch " + branch + " --replace " + start.slice(0, 7));
     base = git(["merge-base", start, "HEAD"]);
     if (!base) stop("your commits don't share history with " + mainBranch);
   }
   if (git(["rev-list", "--min-parents=2", base + "..HEAD"])) stop("merge commits can't be sent this way; rebase first");
   const commits = git(["rev-list", "--reverse", base + "..HEAD"]).split("\n").filter(Boolean);
-  if (existing && commits.length === 0) {
+  if (replacing && commits.length === 0) stop("you have no commits beyond " + mainBranch + ", so replacing would empty " + branch);
+  if (existing && !replacing && commits.length === 0) {
     process.stdout.write(branch + " is already up to date.\n");
     return;
   }
@@ -129,12 +143,18 @@ async function main() {
   }
 
   const head = commits.length ? sent.get(commits[commits.length - 1]) : base;
-  if (existing) await api("PATCH", "/git/refs/heads/" + branch, { sha: head, force: false });
+  if (replacing) {
+    // GitHub's API can't make the swap conditional, so look once more just before it: this narrows the gap to a moment.
+    const now = await api("GET", "/git/ref/heads/" + branch);
+    if (!now || now.object.sha !== existing.object.sha) stop(branch + " changed while sending; nothing was replaced. Fetch it and look before trying again");
+    await api("PATCH", "/git/refs/heads/" + branch, { sha: head, force: true });
+  } else if (existing) await api("PATCH", "/git/refs/heads/" + branch, { sha: head, force: false });
   else await api("POST", "/git/refs", { ref: "refs/heads/" + branch, sha: head });
   try {
     git(["fetch", "--quiet", "origin", branch]);
   } catch {}
-  process.stdout.write("Sent " + commits.length + " commit" + (commits.length === 1 ? "" : "s") + " to " + branch + " (" + head.slice(0, 7) + ").\n");
+  const done = replacing ? "Replaced " + branch + " (was " + existing.object.sha.slice(0, 7) + ") with " : "Sent ";
+  process.stdout.write(done + commits.length + " commit" + (commits.length === 1 ? "" : "s") + (replacing ? "" : " to " + branch) + " (" + head.slice(0, 7) + ").\n");
 }
 
 main().catch((error) => stop(error && error.message ? error.message : String(error)));

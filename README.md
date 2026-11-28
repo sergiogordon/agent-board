@@ -237,7 +237,9 @@ button. Approving starts one more job with write access to the repository (and V
   the main branch, the agent can `git push`. If not (a private repository on a free plan can't have one), `git push`
   stays closed, because it can land on main; the agent runs `/vercel/bin/push-branch <branch>` instead, which sends its
   commits through GitHub's API, and the firewall lets that API create commits and branches and move any branch except
-  main. It can't delete anything. It can create a tag, which nothing here uses.
+  main. After a rebase, `push-branch <branch> --replace <sha>` replaces a branch, but only while its tip is still the
+  `<sha>` the agent fetched (GitHub's API can't make that swap atomic, so the tool checks again just before it). It can't
+  delete anything. It can create a tag, which nothing here uses.
 - **Production** (type `prod`): also push to any branch, merge, change files and branches through the API, set the
   Vercel project's environment variables, and promote or roll back its deployments.
 
