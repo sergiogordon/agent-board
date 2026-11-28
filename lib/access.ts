@@ -10,8 +10,12 @@ import type { Grant } from "./approval.ts";
 /** What one job has: whether its sandbox is signed in to GitHub, and the Vercel token the firewall may add. */
 export type Access = { github?: boolean; vercel?: string };
 
-/** An approved job's grant, with whether pushing code is allowed (see `accessRules`). */
-export type Allowed = Grant & { push: boolean };
+/**
+ * An approved job's grant, with how it may send code (see `accessRules`). `push` allows `git push`. `branches` is set
+ * when `git push` can't be allowed because GitHub doesn't guard the main branch (a private repository on a free plan
+ * can't): it names that branch, and the job may build commits and move any other branch through the API instead.
+ */
+export type Allowed = Grant & { push: boolean; branches?: { main: string } };
 
 /** Agents given the owner's services when `ACCESS_AGENTS` doesn't say otherwise. */
 const DEFAULT_AGENTS = "codex,claude,gemini,deepseek";
@@ -21,6 +25,9 @@ export function mayAccess(agent: string, env: Record<string, string | undefined>
 }
 
 export const BLOCKED = "Blocked: this sandbox may only read here.";
+
+/** Where an approved job finds the tool that sends commits through the API when it can't `git push`. */
+export const PUSH_BRANCH = "/vercel/bin/push-branch";
 const refuse: NetworkPolicyRule = { response: { statusCode: 403, body: BLOCKED, contentType: "text/plain" } };
 const READS = ["GET", "HEAD"];
 const WRITES = ["POST", "PUT", "PATCH", "DELETE"];
@@ -52,6 +59,27 @@ const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Refused before any write is considered: paths that could be read as somewhere else once decoded. */
 const disguised: NetworkPolicyRule = { match: { method: WRITES, path: { regex: "(%2[eEfF]|/\\.\\.?(/|$))" } }, ...refuse };
+
+/** One branch name as the firewall lets it through: plain segments, nothing that could be decoded into another name. */
+const BRANCH = "[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*";
+
+/**
+ * Sending code on a branch other than main, through GitHub's API, for a job that can't `git push`. New commits and
+ * their files can be created; a new ref can be created, which GitHub refuses for one that already exists, so main can't
+ * be replaced that way; and an existing branch can be moved, except main. Nothing can be deleted.
+ */
+function branchRules(repo: string, main: string): NetworkPolicyRule[] {
+  const base = `(?i)^/repos/${escape(repo)}/git`;
+  const allow = (method: string[], path: string): NetworkPolicyRule => ({ match: { method, path: { regex: `${base}${path}$` } }, transform: through });
+  return [
+    { match: { method: WRITES, path: { regex: `${base}/refs/heads/${escape(main)}(/.*)?$` } }, ...refuse },
+    { match: { method: WRITES, path: { regex: `${base}/refs.*%` } }, ...refuse },
+    { match: { method: ["DELETE"], path: { regex: `${base}/` } }, ...refuse },
+    allow(["POST"], "/(blobs|trees|commits)"),
+    allow(["POST"], "/refs"),
+    allow(["PATCH"], `/refs/heads/${BRANCH}`),
+  ];
+}
 
 /** Writes on one repository: talking about code, and for production, changing what's on its branches. */
 function githubWrites(grant: Allowed): NetworkPolicyMatch[] {
@@ -95,7 +123,8 @@ export function accessRules(access: Access, grant?: Allowed): Record<string, Net
   for (const host of DOWNLOAD_ONLY) rules[host] = [{ match: { method: WRITES }, ...refuse }];
 
   const allow = (match: NetworkPolicyMatch): NetworkPolicyRule => ({ match, transform: through });
-  rules["api.github.com"] = [disguised, ...(grant ? githubWrites(grant).map(allow) : []), allow({ method: READS }), refuse];
+  const branches = grant?.repo && grant.branches && grant.level === "changes" ? branchRules(grant.repo, grant.branches.main) : [];
+  rules["api.github.com"] = [disguised, ...branches, ...(grant ? githubWrites(grant).map(allow) : []), allow({ method: READS }), refuse];
   rules["github.com"] = [
     disguised,
     ...(grant?.push && grant.repo ? [allow({ method: ["GET", "POST"], path: { regex: `(?i)^/${escape(grant.repo)}(\\.git)?/(info/refs|git-receive-pack)$` } })] : []),
@@ -124,7 +153,9 @@ function grantNote(grant: Allowed): string[] {
     lines.push(
       grant.push
         ? `  - You may \`git push\` to https://github.com/${grant.repo}.git. Set a commit name and email in that repository first.${grant.level === "changes" ? " Push a new branch and open a pull request: GitHub refuses pushes to the main branch." : " This can change production: push to the main branch only if the approved plan says to."}`
-        : "  - Pushing code is blocked: GitHub doesn't protect this repository's main branch, so a push needs production approval.",
+        : grant.branches
+          ? `  - \`git push\` is blocked here, because GitHub doesn't guard this repository's main branch. Instead, commit in your clone (set a commit name and email first), then run \`${PUSH_BRANCH} <branch>\` from inside it: it sends your new commits to that branch through GitHub's API, creating the branch or moving it forward. Any branch but ${grant.branches.main} works; then open a pull request. Merge commits and submodules aren't supported, so rebase first.`
+          : "  - Pushing code is blocked: GitHub doesn't protect this repository's main branch, so a push needs production approval.",
     );
     if (grant.level === "production") lines.push("  - You may also merge pull requests and change branches and files through the API.");
   }
