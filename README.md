@@ -207,8 +207,11 @@ leaked, revoke "GitHub CLI" under GitHub's authorized OAuth apps and sign in aga
 To change something, an agent ends its answer with an `APPROVAL NEEDED:` line. The board shows it with a **Review**
 button. Approving starts one more job with write access to the repository (and Vercel project) you confirm:
 
-- **Changes**: pull requests and issues. Code can be pushed only if a GitHub ruleset requires pull requests on the main
-  branch, which needs GitHub Pro for private repositories.
+- **Changes**: pull requests and issues, and code on any branch but main. If a GitHub ruleset requires pull requests on
+  the main branch, the agent can `git push`. If not (a private repository on a free plan can't have one), `git push`
+  stays closed, because it can land on main; the agent runs `/vercel/bin/push-branch <branch>` instead, which sends its
+  commits through GitHub's API, and the firewall lets that API create commits and branches and move any branch except
+  main. It can't delete anything. It can create a tag, which nothing here uses.
 - **Production** (type `prod`): also push to any branch, merge, change files and branches through the API, set the
   Vercel project's environment variables, and promote or roll back its deployments.
 

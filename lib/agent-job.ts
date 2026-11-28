@@ -1,6 +1,7 @@
 import { type NetworkPolicyRule, Sandbox } from "@vercel/sandbox";
 import { getVercelOidcToken } from "@vercel/oidc";
-import { type Access, accessRules, type Allowed, mayAccess } from "@/lib/access";
+import { type Access, accessRules, type Allowed, mayAccess, PUSH_BRANCH } from "@/lib/access";
+import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
@@ -62,27 +63,36 @@ async function accessFor(agent: Agent, sandbox: Sandbox): Promise<Access> {
   return { github: Boolean(await githubToken(sandbox)), vercel: vercelToken(agent) };
 }
 
-/** Whether GitHub itself refuses direct pushes to the repository's main branch. Unsure counts as no. */
-async function mainIsProtected(token: string, repo: string): Promise<boolean> {
+/**
+ * The repository's main branch, and whether GitHub itself refuses direct pushes to it. Unsure counts as unguarded; a
+ * main branch it couldn't read is left out. A private repository on a free plan can't be guarded at all.
+ */
+async function mainBranch(token: string, repo: string): Promise<{ main?: string; guarded: boolean }> {
   const get = async (path: string) => {
     const response = await fetch(`https://api.github.com/repos/${repo}${path}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } });
     return response.ok ? response.json() : null;
   };
   try {
-    const branch = (await get(""))?.default_branch;
-    const rules = branch ? await get(`/rules/branches/${encodeURIComponent(branch)}`) : null;
-    return Array.isArray(rules) && rules.some((rule) => rule.type === "pull_request");
+    const main = (await get(""))?.default_branch;
+    if (typeof main !== "string" || !main) return { guarded: false };
+    const rules = await get(`/rules/branches/${encodeURIComponent(main)}`);
+    return { main, guarded: Array.isArray(rules) && rules.some((rule) => rule.type === "pull_request") };
   } catch {
-    return false;
+    return { guarded: false };
   }
 }
 
-/** An approved job's grant, deciding whether it may push: always for production, otherwise only if main is safe. */
+/**
+ * An approved job's grant, deciding how it may send code. Production may always `git push`. Otherwise `git push` is
+ * allowed only if GitHub guards main; if it doesn't, the job sends commits to other branches through the API.
+ */
 async function allowed(sandbox: Sandbox, grant: Grant | undefined): Promise<Allowed | undefined> {
   if (!grant) return undefined;
   const token = grant.repo ? await githubToken(sandbox) : "";
-  const push = Boolean(token) && (grant.level === "production" || (await mainIsProtected(token, grant.repo!)));
-  return { ...grant, push };
+  if (!token) return { ...grant, push: false };
+  if (grant.level === "production") return { ...grant, push: true };
+  const { main, guarded } = await mainBranch(token, grant.repo!);
+  return { ...grant, push: guarded, ...(!guarded && main ? { branches: { main } } : {}) };
 }
 
 /**
@@ -236,9 +246,10 @@ cd ${work} || exit 1
 ${command(agent, dir, work)}
 echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 `;
-  await shell(sandbox, `mkdir -p ${dir} ${work} ${HOME}/.codex && chmod 700 ${HOME}/jobs ${HOME}/.codex && date +%s > ${dir}/began`);
+  await shell(sandbox, `mkdir -p ${dir} ${work} ${HOME}/.codex ${HOME}/bin && chmod 700 ${HOME}/jobs ${HOME}/.codex && date +%s > ${dir}/began`);
   await sandbox.writeFiles([
     ...(agent.key === "codex" ? [{ path: `${HOME}/.codex/config.toml`, content: Buffer.from(CODEX_CONFIG) }] : []),
+    ...(grant?.branches ? [{ path: PUSH_BRANCH, content: Buffer.from(PUSH_BRANCH_SCRIPT), mode: 0o755 }] : []),
     { path: `${dir}/prompt.md`, content: Buffer.from(text) },
     { path: `${dir}/run.sh`, content: Buffer.from(run), mode: 0o700 },
   ]);
