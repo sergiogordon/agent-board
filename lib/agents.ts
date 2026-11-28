@@ -3,6 +3,7 @@
  * so tests can run it in plain Node; workflows/agent.ts does the work.
  */
 import { type Access, accessNote, type Allowed } from "./access.ts";
+import { approvalLine } from "./approval.ts";
 import { MAX_FACT, MAX_FACTS } from "./memory.ts";
 import { mentioned } from "./wake.ts";
 
@@ -299,7 +300,13 @@ export function took(seconds: number): string {
 }
 
 export function clip(text: string, max = 9000): string {
-  return text.length <= max ? text : `${text.slice(0, max)}\n\n(Cut short: the answer was ${text.length.toLocaleString("en-US")} characters.)`;
+  if (text.length <= max) return text;
+  const kept = text.slice(0, max);
+  const cut = `\n\n(Cut short: the answer was ${text.length.toLocaleString("en-US")} characters.)`;
+  // An approval request is the last line of an answer: cutting it off would make the owner's decision impossible.
+  const ask = approvalLine(text);
+  const lost = ask && !kept.includes(ask.whole) ? `\n\n${ask.whole.slice(0, 1200)}` : "";
+  return `${kept}${cut}${lost}`;
 }
 
 /** Claude Code's JSON result: its final message, or why it failed. */

@@ -1,0 +1,97 @@
+/**
+ * Deciding an agent's approval request from outside the board, such as from the owner's Chief Of Staff chat once
+ * they've said yes there. Dependency-free: the route supplies the board and the job start as `Store`, so the rules
+ * run in plain Node under test.
+ *
+ * Only what the agent asked for can be approved: the repository and project come from its own `APPROVAL NEEDED`
+ * line, never from the caller. A request that names a Vercel project is production-level and needs `confirm: "prod"`.
+ */
+import { type ApprovalRequest, approvalRequest, approvalState, checkGrant, defaultLevel, expiresAt, type Grant, targetOf } from "./approval.ts";
+import { untag } from "./intake.ts";
+
+export type Decision = "approve" | "reject";
+
+/** The message the agent asked on. */
+export type Asked = { id: string; text: string; createdAt: string; labels?: Record<string, string> };
+
+/** What a decision does to the board and the job. `note` posts in the thread without tagging anyone. */
+export type Store = {
+  note(id: string, text: string): Promise<string>;
+  label(state: "given" | "rejected"): Promise<void>;
+  /** Starts the one job the grant allows: the same continuation the Review button starts. False if already started. */
+  start(grant: Grant, noteId: string): Promise<boolean>;
+  /** The id of a Vercel project, or null if it can't be found. */
+  projectId(project: string): Promise<string | null>;
+};
+
+export type Who = { by: string; via: string };
+
+export type Outcome = { status: number; body: Record<string, unknown> };
+
+const say = (status: number, body: Record<string, unknown>): Outcome => ({ status, body });
+const problem = (status: number, error: string): Outcome => say(status, { error });
+
+/** `via` as written in the thread: a short label, or the default. Never text that could tag someone or break the note. */
+export function readVia(value: unknown, fallback = "Chief Of Staff chat"): string {
+  if (typeof value !== "string") return fallback;
+  const via = value.replace(/[^\w .,:/'-]/g, "").trim();
+  return via && via.length <= 60 ? via : fallback;
+}
+
+/** The line the thread records: who decided, through what, and when. */
+export function decisionNote(decision: Decision, who: Who, now: Date): string {
+  return `${decision === "approve" ? "Approved" : "Rejected"} by ${untag(who.by)} via ${untag(who.via)} at ${now.toISOString()}.`;
+}
+
+/** One request in a listing. */
+export function summary(asked: Asked, request: ApprovalRequest, agent: string, thread: string, channel: string) {
+  return { id: asked.id, agent, thread, channel, plan: request.plan, repo: request.repo, project: request.project, level: defaultLevel(request), target: targetOf(request), askedAt: asked.createdAt, expiresAt: expiresAt(asked.createdAt) };
+}
+
+/**
+ * Applies a decision to a request the caller already checked is an agent's own answer. Safe to repeat: deciding a
+ * request the same way twice answers 200 with `already: true`; deciding it the other way, or after it expired, is refused.
+ */
+export async function decide(
+  asked: Asked,
+  decision: Decision,
+  input: { confirm?: unknown; who: Who; own: { repo: string; project: string }; agent: string; now?: Date },
+  store: Store,
+): Promise<Outcome> {
+  const now = input.now ?? new Date();
+  const state = approvalState(asked, now.getTime());
+  const request = approvalRequest(asked.text);
+  if (state === "none" || !request) return problem(404, "There's nothing to approve on that message.");
+
+  const wanted = decision === "approve" ? "approved" : "rejected";
+  if (state === wanted) return say(200, { ok: true, state, already: true });
+  if (state === "approved" || state === "rejected") return problem(409, `That request was already ${state}.`);
+  if (state === "expired") return problem(410, "That request is more than a day old. Ask the agent again.");
+
+  const by = input.who.by;
+  const stamp = decisionNote(decision, input.who, now);
+
+  if (decision === "reject") {
+    await store.note(`rejection-${asked.id}`, `Rejected the request from ${untag(input.agent)}; no access was given.\n\n> ${untag(request.plan)}\n\n${stamp}`);
+    await store.label("rejected");
+    return say(200, { ok: true, state: "rejected", already: false });
+  }
+
+  const level = defaultLevel(request);
+  const checked = checkGrant({ level, plan: request.plan, repo: request.repo, project: request.project, confirm: input.confirm }, input.own);
+  if ("problem" in checked) return problem(400, checked.problem.startsWith("Type") ? 'This request can change the live site. Send confirm: "prod" only if the owner approved production.' : checked.problem);
+  const { grant } = checked;
+  if (grant.project) {
+    const id = await store.projectId(grant.project);
+    if (!id) return problem(400, "The agents' Vercel token can't find that project.");
+    if (id === input.own.project) return problem(400, "Agents can't be given write access to this board's own project.");
+  }
+
+  const where = [grant.repo && `repository ${grant.repo}`, grant.project && `Vercel project ${grant.project}`].filter(Boolean).join(" and ");
+  const note = `Approved **${grant.level}** access for ${untag(input.agent)}, for one job, on ${where}:\n\n> ${untag(grant.plan)}\n\n${stamp}`;
+  // The note is posted under a fixed id, so a retry after a failure part-way posts it once.
+  const noteId = await store.note(`approval-${asked.id}`, note);
+  const started = await store.start(grant, noteId);
+  await store.label("given");
+  return say(200, { ok: true, state: "approved", already: !started, level: grant.level, target: where, by });
+}

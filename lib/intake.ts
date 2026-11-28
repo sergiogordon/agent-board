@@ -8,7 +8,7 @@
  */
 import { timingSafeEqual } from "node:crypto";
 import { type AgentKey, KEYS } from "./agents.ts";
-import { type ApprovalRequest, approvalRequest } from "./approval.ts";
+import { type ApprovalRequest, approvalRequest, defaultLevel, expiresAt, type Level, targetOf } from "./approval.ts";
 import type { Hook } from "./wake.ts";
 
 /** A token shorter than this is a mistake, not a choice: the route stays off. */
@@ -159,6 +159,20 @@ export function fromIntake(root: { labels?: Record<string, string> } | undefined
   return root?.labels?.[INTAKE_LABEL] ?? asked?.labels?.[INTAKE_LABEL] ?? null;
 }
 
+/** An approval request with what a caller needs to put it to the owner and, on a yes, act on it. */
+export type ApprovalDetails = ApprovalRequest & {
+  /** The id to send to `POST /api/intake/approvals/:id`: the agent's answer message. Null if it couldn't be found. */
+  id: string | null;
+  /** What saying yes would grant, for one job. `production` also needs `confirm: "prod"` in the decision. */
+  level: Level;
+  /** Where it would change things, in words. */
+  target: string;
+  /** After this the request can't be approved. */
+  expiresAt: string;
+  /** The path to decide it on, or null when there's no id. */
+  decide: string | null;
+};
+
 export type IntakeReport = {
   event: "job.finished";
   /** "answered" when the agent posted an answer; otherwise "not answered", and `note` says why. */
@@ -168,17 +182,18 @@ export type IntakeReport = {
   channel: string;
   /** The message that started this job. */
   asked: string;
-  /** The agent's answer as posted on the board, or null. */
+  /** The agent's whole answer, or null. The board's copy may be cut short at a length limit; this one isn't. */
   answer: string | null;
   /** The job's status line when it ended without an answer, such as a limit or a failure. */
   note: string | null;
-  /** Set when the answer asks the owner to approve a change, which only the owner can do, on the board. */
-  approval: ApprovalRequest | null;
+  /** Set when the answer asks the owner to approve a change. Only the owner can decide it; see `decide`. */
+  approval: ApprovalDetails | null;
   finishedAt: string;
 };
 
 /** What the report hook is sent when a job ends. */
-export function intakeReport(job: { agent: AgentKey; thread: string; channel: string; asked: string }, note: string | null, answer: string | null, now = new Date()): IntakeReport {
+export function intakeReport(job: { agent: AgentKey; thread: string; channel: string; asked: string }, note: string | null, answer: string | null, now = new Date(), answerId: string | null = null): IntakeReport {
+  const request = answer ? approvalRequest(answer) : null;
   return {
     event: "job.finished",
     outcome: answer ? "answered" : "not answered",
@@ -188,7 +203,14 @@ export function intakeReport(job: { agent: AgentKey; thread: string; channel: st
     asked: job.asked,
     answer,
     note: answer ? null : note ?? "Finished without an answer.",
-    approval: answer ? approvalRequest(answer) : null,
+    approval: request && {
+      ...request,
+      id: answerId,
+      level: defaultLevel(request),
+      target: targetOf(request),
+      expiresAt: expiresAt(now),
+      decide: answerId && `/api/intake/approvals/${encodeURIComponent(answerId)}`,
+    },
     finishedAt: now.toISOString(),
   };
 }

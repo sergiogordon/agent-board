@@ -406,7 +406,7 @@ function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message
   const labels = Object.entries(message.labels ?? {}).filter(([key]) => !key.startsWith("board.") && !RUNNER_KEYS.includes(key));
   const working = RUNNER_KEYS.some((key) => message.labels?.[key] === "working");
   const answer = !message.deleted && RUNNER_KEYS.some((key) => message.labels?.[key] === "result");
-  const request = answer && message.labels?.approval !== "given" ? approvalRequest(message.text) : null;
+  const request = answer && !message.labels?.approval ? approvalRequest(message.text) : null;
   const tagged = message.deleted ? [] : [...new Set([...message.text.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "").matchAll(/@\[([^\]\n]+)\]/g)].map((found) => found[1]))];
   const asleep = wakes ? actors.filter((actor) => tagged.includes(actor.id) && actor.id.includes("+") && actor.id !== me && actor.id !== message.author.id && !wakes.includes(actor.id)) : [];
 

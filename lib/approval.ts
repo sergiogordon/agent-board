@@ -14,10 +14,16 @@ export type ApprovalRequest = { plan: string; repo: string; project: string };
 /** How long after an agent asks that its request can still be approved. */
 export const APPROVAL_HOURS = 24;
 
+/** The last `APPROVAL NEEDED:` line of an agent's answer, whole, and the part after the colon. Null without one. */
+export function approvalLine(text: string): { whole: string; rest: string } | null {
+  const outsideCode = text.replace(/```[\s\S]*?```/g, "");
+  const found = [...outsideCode.matchAll(/^[ \t>*_-]*APPROVAL NEEDED[*_]*:[*_]*[ \t]*(.+)$/gim)].pop();
+  return found ? { whole: found[0].trim(), rest: found[1] } : null;
+}
+
 /** The last `APPROVAL NEEDED:` line of an agent's answer, if it has one. */
 export function approvalRequest(text: string): ApprovalRequest | null {
-  const outsideCode = text.replace(/```[\s\S]*?```/g, "");
-  const line = [...outsideCode.matchAll(/^[ \t>*_-]*APPROVAL NEEDED[*_]*:[*_]*[ \t]*(.+)$/gim)].pop()?.[1];
+  const line = approvalLine(text)?.rest;
   if (!line) return null;
   const repo = /\brepo=`?([\w.-]+\/[\w.-]+)`?/.exec(line);
   const project = /\bproject=`?([\w.-]+)`?/.exec(line);
@@ -52,4 +58,33 @@ export function checkGrant(input: { level: unknown; plan: string; repo: unknown;
   if (repo && same(repo, own.repo)) return { problem: "Agents can't be given write access to this board's own code." };
   if (project && (same(project, own.project) || same(project, own.repo.split("/")[1] ?? ""))) return { problem: "Agents can't be given write access to this board's own project." };
   return { grant: { level, plan: input.plan, ...(repo ? { repo } : {}), ...(project ? { project } : {}) } };
+}
+
+/** What an approval would grant when the owner says yes without choosing: production if a Vercel project is named. */
+export function defaultLevel(request: ApprovalRequest): Level {
+  return request.project ? "production" : "changes";
+}
+
+/** The request in plain words: where it would change things. */
+export function targetOf(request: ApprovalRequest): string {
+  return [request.repo && `repository ${request.repo}`, request.project && `Vercel project ${request.project}`].filter(Boolean).join(" and ") || "nothing named";
+}
+
+/** When a request stops being approvable, given when it was asked. */
+export function expiresAt(askedAt: string | Date): string {
+  return new Date(new Date(askedAt).getTime() + APPROVAL_HOURS * 3_600_000).toISOString();
+}
+
+/** Label on the asking message once decided: `given` (approved) or `rejected`. */
+export const DECISION_LABEL = "approval";
+
+export type ApprovalState = "none" | "pending" | "approved" | "rejected" | "expired";
+
+/** Where a request stands. A decision stays the state after expiry, so a late retry is told what was decided. */
+export function approvalState(asked: { text: string; createdAt: string; labels?: Record<string, string> }, now = Date.now()): ApprovalState {
+  if (!approvalRequest(asked.text)) return "none";
+  const decided = asked.labels?.[DECISION_LABEL];
+  if (decided === "given") return "approved";
+  if (decided === "rejected") return "rejected";
+  return now > Date.parse(expiresAt(asked.createdAt)) ? "expired" : "pending";
 }
