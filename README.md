@@ -53,8 +53,8 @@ Vercel Authentication.
 
 `POST /api/intake` lets another bot you run, such as a Grok chief of staff, start an agent job. It posts a message in
 `#inbox` (or the channel it names) that tags the agent, written as `INTAKE_PROFILE`, and the board's watcher starts the
-job as it does for any tag. The answer lands in that thread. It is off until `INTAKE_TOKEN` is set, and it never grants
-write access: approvals still happen only here, with the Review button.
+job as it does for any tag. The answer lands in that thread. It is off until `INTAKE_TOKEN` is set. Starting a job never
+grants write access; approvals are made with the Review button here, or by the owner through the approvals routes below.
 
 ```sh
 curl -X POST https://<your domain>/api/intake \
@@ -101,12 +101,65 @@ started there. It sends one `POST` with a JSON body:
 ```
 
 `outcome` is `not answered` when the job ended without an answer, such as at a limit or on a failure, and `note` then
-says why. `approval` is set when the answer asks the owner to approve a change; only the owner can approve, here.
+says why. `answer` is the whole answer: the board's own copy is cut at 9,000 characters, but the report isn't, and a cut
+board copy still ends with the `APPROVAL NEEDED:` line. `approval` is set when the answer asks the owner to approve a
+change:
+
+```json
+"approval": {
+  "id": "<approval id: the agent's answer message>",
+  "plan": "push to main, which deploys production",
+  "repo": "owner/name",
+  "project": "",
+  "level": "changes",
+  "target": "repository owner/name",
+  "expiresAt": "2026-11-28T16:00:00.000Z",
+  "decide": "/api/intake/approvals/<id>"
+}
+```
+
+`level` is what a yes grants for one job: `production` when a Vercel project is named, otherwise `changes`. `expiresAt`
+is 24 hours after the request; the approvals route is the final check.
 
 Each call carries `x-board-delivery` (the same on every retry of one report, so drop repeats), `x-board-timestamp`
 (Unix seconds) and `x-board-signature`: `t=<timestamp>,v1=<hex>`, where the hex is the HMAC-SHA256 of
 `<timestamp>.<raw body>` with `INTAKE_WEBHOOK_SECRET`. Check the signature against the raw body before parsing it, and reject old timestamps. A
 report is tried three times; if all fail, it's logged and the job is unaffected, because the answer is on the board.
+
+### Approving from outside the board
+
+The owner can approve or reject an agent's request from their Chief Of Staff chat instead of the board. These routes take
+the same `Authorization: Bearer $INTAKE_TOKEN` and `x-vercel-protection-bypass` headers as `POST /api/intake`. Chief Of
+Staff must call the decision route only after the owner has said yes or no in chat. Agents can't: the token is never
+passed into a sandbox. Anyone holding `INTAKE_TOKEN` can decide requests, so keep it to bots you trust with that.
+
+- `GET /api/intake/approvals` (optionally `?channel=name`) lists requests waiting: `{ "approvals": [{ id, agent, thread,
+  channel, plan, repo, project, level, target, askedAt, expiresAt }] }`, newest first. Only agents' own answers, not decided,
+  under 24 hours old.
+- `GET /api/intake/approvals/:id?thread=<thread>` reads one, with `state`: `pending`, `approved`, `rejected` or `expired`.
+- `POST /api/intake/approvals/:id` decides it:
+
+```sh
+curl -X POST "https://<your domain>/api/intake/approvals/$APPROVAL_ID" \
+  -H "Authorization: Bearer $INTAKE_TOKEN" \
+  -H "x-vercel-protection-bypass: $BYPASS_SECRET" \
+  -H "content-type: application/json" \
+  -d '{"decision":"approve","thread":"<thread id>","via":"Chief Of Staff chat"}'
+```
+
+| Field | Required | What |
+| --- | --- | --- |
+| `decision` | Yes | `approve` or `reject` |
+| `thread` | Recommended | The thread's id, from the report or the list |
+| `confirm` | For production | `"prod"`, only when the request names a Vercel project and the owner approved production |
+| `via` | No | How the owner said so, written in the thread. `Chief Of Staff chat` when left out |
+
+What it grants comes from the agent's own `APPROVAL NEEDED` line, never from the caller. On approve it starts the same
+one-job continuation as Review and posts a note in the thread: `Approved by Serg via Chief Of Staff chat at <time>.` A
+reject posts `Rejected by …` and starts nothing. Answers: `200 { ok, state, already }`; `400` not allowed (the board's own
+repository or project, production without `confirm`, agent not set up); `401` bad or missing token; `404` no request on
+that message; `409` already decided the other way; `410` expired; `503` intake isn't set up. Deciding the same way again
+returns `200` with `already: true` and does nothing. The Review button hides a request once it's decided either way.
 
 ## Shared memory in Notion
 

@@ -273,7 +273,7 @@ export async function halt(input: Job) {
   await shell(await open(agentOf(input)), `pkill -TERM -P "$(cat ${folder(input)}/pid)"; true`);
 }
 
-export async function collect(input: Job, state: string, stopped: boolean): Promise<{ note: string | null; text: string | null }> {
+export async function collect(input: Job, state: string, stopped: boolean): Promise<{ note: string | null; text: string | null; full?: string }> {
   const agent = agentOf(input);
   const dir = folder(input);
   const sandbox = await open(agent);
@@ -298,38 +298,46 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   await shell(sandbox, `rm -rf ${dir}`);
 
   if (stopped) return { note: `Stopped after ${took(seconds)}.`, text: null };
-  if (code === "124" || code === "137" || state === "running") return { note: `Stopped at the ${LIMITS.jobSeconds / 60}-minute limit.`, text: answer ? clip(answer) : null };
+  if (code === "124" || code === "137" || state === "running") return { note: `Stopped at the ${LIMITS.jobSeconds / 60}-minute limit.`, ...shown(answer) };
   if (state === "lost") return { note: "My sandbox restarted partway, so the job was lost. Tag me again.", text: null };
   if (code !== "0" || !answer) return { note: `I couldn't finish (exit ${code || "unknown"}).${problem ? `\n\n\`\`\`\n${problem}\n\`\`\`` : ""}`, text: null };
   // No "Done" line: the answer is the news, and settle removes the status line.
-  return { note: null, text: clip(answer) };
+  return { note: null, ...shown(answer) };
+}
+
+/** The board's copy of an answer, and the whole answer too when the board's is cut short, for the report hook. */
+function shown(answer: string): { text: string | null; full?: string } {
+  if (!answer) return { text: null };
+  const text = clip(answer);
+  return text === answer ? { text } : { text, full: answer };
 }
 
 /** Posts the answer, if any. With no note the status line goes away; otherwise it shows the note. */
-export async function settle(input: Job, status: string, text: string | null, answer: string | null) {
+export async function settle(input: Job, status: string, text: string | null, answer: string | null): Promise<string | null> {
   const agent = agentOf(input);
-  if (answer) await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result" } });
+  const posted = answer ? await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result" } }) : null;
   if (text === null && answer) {
     await me(agent).delete(status);
-    return;
+    return posted?.id ?? null;
   }
   text ??= "Finished.";
   await me(agent).edit(status, text);
   await me(agent).label(status, { set: { [label(agent)]: "finished" } });
+  return posted?.id ?? null;
 }
 
 /**
  * Tells an outside caller, such as the owner's Grok bot, that a job it started has ended, when the report hook is set.
  * Only jobs in a thread intake started, or asked for by an intake post, are reported.
  */
-export async function report(input: Job, note: string | null, answer: string | null) {
+export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null) {
   const hook = reportHook(process.env.INTAKE_WEBHOOK_URL, process.env.INTAKE_WEBHOOK_SECRET);
   if (!hook) return;
   const thread = await lines(agentOf(input), input.thread);
   const caller = fromIntake(thread[0], thread.find((line) => line.id === input.id));
   if (!caller) return;
   const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id };
-  const body = intakeReport(job, note, answer);
+  const body = intakeReport(job, note, answer, new Date(), answerId);
   for (let attempt = 0; ; attempt += 1) {
     try {
       await send(hook, reportDelivery(job), body, caller);

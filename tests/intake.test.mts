@@ -114,7 +114,7 @@ test("a report carries the answer and any approval request, or why there was non
   const answered = intakeReport(job, null, "Fixed it.\n\nAPPROVAL NEEDED: repo=sergiogordon/agent-board — open a pull request with the fix", now);
   assert.equal(answered.outcome, "answered");
   assert.equal(answered.note, null);
-  assert.deepEqual(answered.approval, { plan: "open a pull request with the fix", repo: "sergiogordon/agent-board", project: "" });
+  assert.deepEqual(answered.approval, { plan: "open a pull request with the fix", repo: "sergiogordon/agent-board", project: "", id: null, level: "changes", target: "repository sergiogordon/agent-board", expiresAt: "2026-11-28T16:00:00.000Z", decide: null });
   assert.equal(answered.finishedAt, "2026-11-27T16:00:00.000Z");
   const plain = intakeReport(job, null, "Nothing to change.", now);
   assert.equal(plain.approval, null);

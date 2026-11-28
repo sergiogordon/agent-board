@@ -1,17 +1,10 @@
 import { mayAccess } from "@/lib/access";
 import { AGENTS, KEYS, label, readEnv } from "@/lib/agents";
 import { APPROVAL_HOURS, approvalRequest, checkGrant } from "@/lib/approval";
+import { projectId } from "@/lib/approvals";
 import { fail, sameOrigin, team } from "@/lib/board";
 
 type Body = { id?: unknown; thread?: unknown; plan?: unknown; level?: unknown; repo?: unknown; project?: unknown; confirm?: unknown };
-
-/** The id of a Vercel project given by name or id, as the agents' token sees it. */
-async function projectId(project: string): Promise<string | null> {
-  const token = process.env.AGENT_VERCEL_TOKEN?.replace(/\s+/g, "");
-  if (!token) return null;
-  const response = await fetch(`https://api.vercel.com/v9/projects/${encodeURIComponent(project)}`, { headers: { authorization: `Bearer ${token}` } });
-  return response.ok ? ((await response.json()).id ?? null) : null;
-}
 
 /**
  * The owner approving what an agent asked for. This route is the only thing that grants write access: it takes the
@@ -29,6 +22,7 @@ export async function POST(request: Request) {
     const key = asked && KEYS.find((each) => asked.by.actor === `vercel:project:${env.project}:${env.environment}+${AGENTS[each].profile}` && asked.labels?.[label(AGENTS[each])] === "result");
     const wanted = asked && approvalRequest(asked.text);
     if (!asked || !key || !wanted) return fail(new Error("There's nothing to approve on that message."), 400);
+    if (asked.labels?.approval === "rejected") return fail(new Error("That request was rejected."), 409);
     if (wanted.plan !== body.plan) return fail(new Error("The request changed since you read it. Review it again."), 409);
     if (Date.now() - Date.parse(asked.createdAt) > APPROVAL_HOURS * 3_600_000) return fail(new Error("That request is more than a day old. Ask the agent again."), 400);
     if (!env.on.includes(key) || !mayAccess(key, process.env)) return fail(new Error(`${AGENTS[key].name} isn't set up for access here.`), 400);
