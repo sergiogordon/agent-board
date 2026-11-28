@@ -1,19 +1,22 @@
 /**
  * The tool an approved job runs to send its commits when it can't `git push`: GitHub doesn't guard the main branch of
  * a private repository on a free plan, and a push can land on any branch, so the firewall refuses pushes there. This
- * sends the same commits through GitHub's API, which the firewall can hold to branches other than main (see
- * `branchRules` in access.ts). The firewall is what keeps main safe; this file is only the convenient way through.
+ * sends the same commits through GitHub's API, and changes the branch through the site's broker (lib/broker.ts), which
+ * allows only branches other than main and does the replace atomically. The firewall and the broker are what keep main
+ * and the tags safe; this file is only the convenient way through.
  *
  * Kept as text with no template placeholders, so it can be written into the sandbox as is. Usage, inside a clone:
  *   push-branch <branch>                  creates the branch, or moves it forward
  *   push-branch <branch> --replace <sha>  replaces it, after a rebase, only while its tip is still <sha>
- * It reads the sign-in from `gh auth token`. `GH_TOKEN` and `PUSH_BRANCH_API` replace them, for tests.
+ * It holds no credential: the sandbox's firewall signs the API calls, and `PUSH_BRANCH_BROKER` (set by the job) is the
+ * broker's address for this job, ticket included. `PUSH_BRANCH_API` replaces GitHub's address, for tests.
  */
 export const PUSH_BRANCH_SCRIPT = String.raw`#!/usr/bin/env node
 "use strict";
 const { execFileSync } = require("node:child_process");
 
 const API = (process.env.PUSH_BRANCH_API || "https://api.github.com").replace(/\/$/, "");
+const BROKER = (process.env.PUSH_BRANCH_BROKER || "").replace(/\/$/, "");
 const BRANCH = /^[A-Za-z0-9_-][A-Za-z0-9._-]*(\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/;
 const USAGE = "usage: push-branch <branch> [--replace <sha of the branch's tip you fetched>]";
 
@@ -48,18 +51,12 @@ async function main() {
   const found = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(remote);
   if (!found) stop("origin isn't a GitHub repository");
   const repo = found[1];
-  let token = process.env.GH_TOKEN || "";
-  if (!token) {
-    try {
-      token = execFileSync("gh", ["auth", "token", "--hostname", "github.com"], { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
-    } catch {}
-  }
-  if (!token) stop("not signed in to GitHub");
+  if (!BROKER) stop("the site's broker isn't set up for this job, so branches can't be changed");
 
   async function api(method, path, body) {
     const response = await fetch(API + "/repos/" + repo + path, {
       method,
-      headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json", "content-type": "application/json" },
+      headers: { accept: "application/vnd.github+json", "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await response.text();
@@ -72,6 +69,13 @@ async function main() {
   const mainBranch = info && info.default_branch;
   if (!mainBranch) stop("can't read the repository");
   if (branch === mainBranch) stop("can't send to " + mainBranch + ": pick another branch and open a pull request");
+
+  // Ref changes go to the broker, which holds the credential and checks each one.
+  async function broker(op, body) {
+    const response = await fetch(BROKER + "/" + op, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const text = await response.text();
+    if (!response.ok) stop("the broker refused " + op + " (" + response.status + "): " + text.slice(0, 300));
+  }
 
   const existing = await api("GET", "/git/ref/heads/" + branch);
   if (lease !== null) {
@@ -102,22 +106,38 @@ async function main() {
     return;
   }
 
+  // Every commit is read before anything is sent, so one that can't be sent faithfully stops the whole thing first.
+  // GitHub's API takes paths and messages as JSON text, which can't carry bytes that aren't UTF-8; sending them
+  // decoded would quietly rename the file or alter the message, so they are refused.
+  const utf8 = (bytes, what) => {
+    const text = bytes.toString("utf8");
+    if (!Buffer.from(text, "utf8").equals(bytes)) stop(what + " isn't valid UTF-8, which GitHub's API can't carry: rename it or amend the commit (" + JSON.stringify(bytes.toString("latin1")).slice(0, 80) + ")");
+    return text;
+  };
+  const changes = new Map();
+  for (const commit of commits) {
+    const parent = git(["rev-parse", commit + "^"]);
+    const raw = git(["diff-tree", "-r", "-z", "--no-renames", "--raw", parent, commit], true).toString("latin1").split("\0");
+    const found = [];
+    for (let i = 0; i < raw.length; i += 2) {
+      const head = raw[i];
+      if (!head) continue;
+      const [oldMode, newMode, , newSha, status] = head.slice(1).split(" ");
+      const path = utf8(Buffer.from(raw[i + 1], "latin1"), "a file name in " + commit.slice(0, 7));
+      if (newMode === "160000" || oldMode === "160000") stop("submodules can't be sent this way (" + path + ")");
+      found.push({ path, oldMode, newMode, newSha, status });
+    }
+    changes.set(commit, found);
+    utf8(git(["cat-file", "commit", commit], true), "commit " + commit.slice(0, 7));
+  }
+
   const sent = new Map();
   for (const commit of commits) {
     const parent = git(["rev-parse", commit + "^"]);
     const remoteParent = sent.get(parent) || parent;
     const parentTree = sent.has(parent) ? sent.get(parent + "^{tree}") : git(["rev-parse", parent + "^{tree}"]);
-    const raw = git(["diff-tree", "-r", "-z", "--no-renames", "--raw", parent, commit], true).toString("latin1").split("\0");
     const tree = [];
-    for (let i = 0; i + 1 < raw.length; i += 2) {
-      const head = raw[i];
-      if (!head) {
-        i -= 1;
-        continue;
-      }
-      const [oldMode, newMode, , newSha, status] = head.slice(1).split(" ");
-      const path = Buffer.from(raw[i + 1], "latin1").toString("utf8");
-      if (newMode === "160000" || oldMode === "160000") stop("submodules can't be sent this way (" + path + ")");
+    for (const { path, oldMode, newMode, newSha, status } of changes.get(commit)) {
       if (status === "D") {
         tree.push({ path, mode: oldMode, type: "blob", sha: null });
         continue;
@@ -143,13 +163,9 @@ async function main() {
   }
 
   const head = commits.length ? sent.get(commits[commits.length - 1]) : base;
-  if (replacing) {
-    // GitHub's API can't make the swap conditional, so look once more just before it: this narrows the gap to a moment.
-    const now = await api("GET", "/git/ref/heads/" + branch);
-    if (!now || now.object.sha !== existing.object.sha) stop(branch + " changed while sending; nothing was replaced. Fetch it and look before trying again");
-    await api("PATCH", "/git/refs/heads/" + branch, { sha: head, force: true });
-  } else if (existing) await api("PATCH", "/git/refs/heads/" + branch, { sha: head, force: false });
-  else await api("POST", "/git/refs", { ref: "refs/heads/" + branch, sha: head });
+  if (replacing) await broker("replace", { branch, sha: head, expected: existing.object.sha });
+  else if (existing) await broker("update", { branch, sha: head });
+  else await broker("create", { ref: "refs/heads/" + branch, sha: head });
   try {
     git(["fetch", "--quiet", "origin", branch]);
   } catch {}

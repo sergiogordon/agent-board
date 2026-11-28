@@ -34,7 +34,7 @@ function clone() {
 
 /** A stand-in for GitHub's API that records each call, answers with made-up ids, and knows the given branches.
  * A branch given as a list answers each read with the next tip, keeping the last: a branch someone moves meanwhile. */
-async function github(branches: Record<string, string | string[]>) {
+async function github(branches: Record<string, string | string[]>, broker: Record<string, number> = {}) {
   const calls: Call[] = [];
   let next = 0;
   const server = createServer((request, response) => {
@@ -53,7 +53,8 @@ async function github(branches: Record<string, string | string[]>) {
         return tip ? send(200, { object: { sha: tip } }) : send(404, {});
       }
       if (call.method === "POST" && /^\/git\/(blobs|trees|commits)$/.test(path)) return send(201, { sha: `made${++next}`.padEnd(40, "0") });
-      if (/^\/git\/refs/.test(path)) return send(200, {});
+      const op = /^\/broker\/(create|update|replace)$/.exec(path);
+      if (call.method === "POST" && op) return send(broker[op[1]] ?? 200, broker[op[1]] ? { error: "refused" } : { ok: true });
       send(500, { path });
     });
   });
@@ -63,7 +64,7 @@ async function github(branches: Record<string, string | string[]>) {
 
 function run(tool: string, repo: string, api: string, ...args: string[]): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
-    const child = spawn("node", [tool, ...args], { cwd: repo, env: { ...process.env, GH_TOKEN: "test-token", PUSH_BRANCH_API: api, GIT_TERMINAL_PROMPT: "0" } });
+    const child = spawn("node", [tool, ...args], { cwd: repo, env: { ...process.env, PUSH_BRANCH_BROKER: `${api}/broker`, PUSH_BRANCH_API: api, GIT_TERMINAL_PROMPT: "0" } });
     let out = "";
     child.stdout.on("data", (chunk) => (out += chunk));
     child.stderr.on("data", (chunk) => (out += chunk));
@@ -71,13 +72,16 @@ function run(tool: string, repo: string, api: string, ...args: string[]): Promis
   });
 }
 
-/** Whether the sandbox's firewall, for a change approved on o/r with an unguarded main, lets this call through. */
+const grant = { level: "changes" as const, plan: "fix", repo: "o/r", push: false, branches: { main: "main", broker: { host: "board.example", ticket: "tkt.sig" } } };
+
+/** Whether the sandbox's firewall, for a change approved on o/r, lets this call through: GitHub's API, or the broker. */
 function firewallAllows({ method, path }: Call): boolean {
-  const rules = accessRules({ github: true }, { level: "changes", plan: "fix", repo: "o/r", push: false, branches: { main: "main" } })["api.github.com"];
-  const rule = rules.find(({ match }) => {
+  const rules = accessRules({ github: "gh-token" }, grant);
+  const [host, url] = path.startsWith("/broker/") ? ["board.example", path.replace("/broker/", "/api/broker/tkt.sig/")] : ["api.github.com", `/repos/o/r${path}`];
+  const rule = rules[host].find(({ match }) => {
     const pattern = (match?.path as { regex: string } | undefined)?.regex;
     if (match?.method && !match.method.includes(method)) return false;
-    return !pattern || new RegExp(pattern.replace(/^\(\?i\)/, ""), "i").test(`/repos/o/r${path}`);
+    return !pattern || new RegExp(pattern.replace(/^\(\?i\)/, ""), "i").test(url);
   });
   return Boolean(rule && !rule.response);
 }
@@ -100,7 +104,7 @@ test("new commits go to a new branch through the API, each with its files, autho
     const writes = api.calls.filter((call) => call.method !== "GET");
     assert.deepEqual(
       writes.map((call) => `${call.method} ${call.path}`),
-      ["POST /git/blobs", "POST /git/trees", "POST /git/commits", "POST /git/blobs", "POST /git/trees", "POST /git/commits", "POST /git/refs"],
+      ["POST /git/blobs", "POST /git/trees", "POST /git/commits", "POST /git/blobs", "POST /git/trees", "POST /git/commits", "POST /broker/create"],
     );
     assert.ok(writes.every(firewallAllows), "every write is one the firewall allows");
     assert.equal(Buffer.from(String(writes[0].body.content), "base64").toString(), "export const audit = 1;\n");
@@ -119,6 +123,7 @@ test("new commits go to a new branch through the API, each with its files, autho
     assert.equal(writes[4].body.base_tree, "made2".padEnd(40, "0"));
     assert.deepEqual(writes[5].body.parents, ["made3".padEnd(40, "0")]);
     assert.deepEqual(writes[6].body, { ref: "refs/heads/fix/audit", sha: "made6".padEnd(40, "0") });
+    assert.ok(api.calls.every((call) => !/\/git\/refs/.test(call.path) || call.method === "GET"), "the sandbox never writes a ref itself");
   } finally {
     api.close();
   }
@@ -138,7 +143,7 @@ test("an existing branch is moved forward, never forced", async () => {
     const { code, out } = await run(tool, repo, api.url, "claude/workflow");
     assert.equal(code, 0, out);
     const last = api.calls.at(-1)!;
-    assert.deepEqual([last.method, last.path, last.body], ["PATCH", "/git/refs/heads/claude/workflow", { sha: "made3".padEnd(40, "0"), force: false }]);
+    assert.deepEqual([last.method, last.path, last.body], ["POST", "/broker/update", { branch: "claude/workflow", sha: "made3".padEnd(40, "0") }]);
     assert.ok(api.calls.filter((call) => call.method !== "GET").every(firewallAllows));
   } finally {
     api.close();
@@ -196,13 +201,12 @@ test("a rebased branch is replaced only while it's still at the tip you name", a
     const writes = api.calls.filter((call) => call.method !== "GET");
     assert.deepEqual(
       writes.map((call) => `${call.method} ${call.path}`),
-      ["POST /git/blobs", "POST /git/trees", "POST /git/commits", "PATCH /git/refs/heads/claude/workflow"],
+      ["POST /git/blobs", "POST /git/trees", "POST /git/commits", "POST /broker/replace"],
     );
-    // Sent on top of main, not the old version, and checked once more right before the swap.
+    // Sent on top of main, not the old version. The swap carries the tip it expects, so the broker has GitHub apply it
+    // in one step, only if the branch is still there: there is no look-then-write gap left in this tool.
     assert.deepEqual(writes[2].body.parents, [main]);
-    assert.deepEqual(writes[3].body, { sha: "made3".padEnd(40, "0"), force: true });
-    const before = api.calls.indexOf(writes[3]) - 1;
-    assert.equal(`${api.calls[before].method} ${api.calls[before].path}`, "GET /git/ref/heads/claude/workflow");
+    assert.deepEqual(writes[3].body, { branch: "claude/workflow", sha: "made3".padEnd(40, "0"), expected: old });
     assert.ok(writes.every(firewallAllows), "every write is one the firewall allows");
   } finally {
     api.close();
@@ -221,13 +225,14 @@ test("replacing stops if the branch isn't where you saw it, before or during the
   } finally {
     stale.close();
   }
-  // Someone moves it while the commits are being sent: the new commits exist, but the branch isn't touched.
-  const racing = await github({ main, "claude/workflow": [old, other] });
+  // Someone moves it while the commits are being sent: the broker's lease refuses, and the branch stays as it was.
+  const racing = await github({ main, "claude/workflow": old }, { replace: 409 });
   try {
     const result = await run(tool, repo, racing.url, "claude/workflow", "--replace", old);
     assert.equal(result.code, 1);
-    assert.match(result.out, /changed while sending; nothing was replaced/);
-    assert.ok(!racing.calls.some((call) => call.method === "PATCH"), "the branch wasn't moved");
+    assert.match(result.out, /broker refused replace \(409\)/);
+    assert.equal(racing.calls.filter((call) => call.path === "/broker/replace").length, 1, "one attempt, never a forced retry");
+    assert.ok(!racing.calls.some((call) => call.method === "PATCH"), "no unconditional write");
   } finally {
     racing.close();
   }
@@ -245,6 +250,69 @@ test("--replace refuses main, a missing branch, an odd sha, and leaving the bran
     git("checkout", "--quiet", "main");
     assert.match((await run(tool, repo, api.url, "empty", "--replace", old)).out, /no commits beyond main/);
     assert.ok(api.calls.every((call) => call.method === "GET"), "nothing was written");
+  } finally {
+    api.close();
+  }
+});
+
+test("a file name that isn't valid UTF-8 is refused before anything is sent", async () => {
+  const { repo, git, tool } = clone();
+  const main = git("rev-parse", "HEAD");
+  git("checkout", "--quiet", "-b", "fix/names");
+  writeFileSync(join(repo, "fine.txt"), "fine\n");
+  writeFileSync(Buffer.concat([Buffer.from(`${repo}/`), Buffer.from([0x66, 0xff, 0x2e, 0x74, 0x78, 0x74])]), "odd\n");
+  git("add", ".");
+  git("commit", "--quiet", "-m", "Odd name");
+  const api = await github({ main });
+  try {
+    const { code, out } = await run(tool, repo, api.url, "fix/names");
+    assert.equal(code, 1);
+    assert.match(out, /a file name in [0-9a-f]{7} isn't valid UTF-8/);
+    assert.ok(api.calls.every((call) => call.method === "GET"), "not even the valid file was sent");
+  } finally {
+    api.close();
+  }
+});
+
+test("UTF-8 names and messages go through byte for byte", async () => {
+  const { repo, git, tool } = clone();
+  const main = git("rev-parse", "HEAD");
+  git("checkout", "--quiet", "-b", "fix/unicode");
+  writeFileSync(join(repo, "café-日本.txt"), "ok\n");
+  git("add", ".");
+  git("commit", "--quiet", "-m", "Añadir café");
+  const api = await github({ main });
+  try {
+    const { code, out } = await run(tool, repo, api.url, "fix/unicode");
+    assert.equal(code, 0, out);
+    const tree = api.calls.find((call) => call.path === "/git/trees")!.body.tree as { path: string }[];
+    assert.deepEqual(tree.map((entry) => entry.path), ["café-日本.txt"]);
+    assert.equal((api.calls.find((call) => call.path === "/git/commits")!.body as { message: string }).message, "Añadir café\n");
+  } finally {
+    api.close();
+  }
+});
+
+test("without the broker's address the tool changes no ref", async () => {
+  const { repo, git, tool } = clone();
+  git("checkout", "--quiet", "-b", "fix/x");
+  writeFileSync(join(repo, "x.txt"), "x\n");
+  git("add", ".");
+  git("commit", "--quiet", "-m", "x");
+  const api = await github({ main: git("rev-parse", "main") });
+  try {
+    const result = await new Promise<{ code: number; out: string }>((resolve) => {
+      const env: NodeJS.ProcessEnv = { ...process.env, PUSH_BRANCH_API: api.url, GIT_TERMINAL_PROMPT: "0" };
+      delete env.PUSH_BRANCH_BROKER;
+      const child = spawn("node", [tool, "fix/x"], { cwd: repo, env });
+      let out = "";
+      child.stdout.on("data", (chunk) => (out += chunk));
+      child.stderr.on("data", (chunk) => (out += chunk));
+      child.on("close", (code) => resolve({ code: code ?? 1, out }));
+    });
+    assert.equal(result.code, 1);
+    assert.match(result.out, /broker isn't set up/);
+    assert.ok(api.calls.every((call) => call.method === "GET"));
   } finally {
     api.close();
   }
