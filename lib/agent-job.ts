@@ -4,6 +4,7 @@ import { type Access, accessRules, type Allowed, mayAccess } from "@/lib/access"
 import { hub } from "@/lib/board";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
+import { approvalLink } from "@/lib/approvals";
 import { fromIntake, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
 import { notion } from "@/lib/notion";
@@ -337,7 +338,7 @@ export async function report(input: Job, note: string | null, answer: string | n
   const caller = fromIntake(thread[0], thread.find((line) => line.id === input.id));
   if (!caller) return;
   const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id };
-  const body = intakeReport(job, note, answer, new Date(), answerId);
+  const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink);
   for (let attempt = 0; ; attempt += 1) {
     try {
       await send(hook, reportDelivery(job), body, caller);

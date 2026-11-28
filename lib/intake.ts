@@ -171,6 +171,11 @@ export type ApprovalDetails = ApprovalRequest & {
   expiresAt: string;
   /** The path to decide it on, or null when there's no id. */
   decide: string | null;
+  /**
+   * A one-tap link to send the owner: they open it and approve with their passkey. Null when links aren't set up.
+   * It works for two hours; `GET` the `decide` path for a fresh one.
+   */
+  link: string | null;
 };
 
 export type IntakeReport = {
@@ -192,7 +197,14 @@ export type IntakeReport = {
 };
 
 /** What the report hook is sent when a job ends. */
-export function intakeReport(job: { agent: AgentKey; thread: string; channel: string; asked: string }, note: string | null, answer: string | null, now = new Date(), answerId: string | null = null): IntakeReport {
+export function intakeReport(
+  job: { agent: AgentKey; thread: string; channel: string; asked: string },
+  note: string | null,
+  answer: string | null,
+  now = new Date(),
+  answerId: string | null = null,
+  link: (request: ApprovalRequest & { id: string; thread: string; expiresAt: string }) => string | null = () => null,
+): IntakeReport {
   const request = answer ? approvalRequest(answer) : null;
   return {
     event: "job.finished",
@@ -210,6 +222,7 @@ export function intakeReport(job: { agent: AgentKey; thread: string; channel: st
       target: targetOf(request),
       expiresAt: expiresAt(now),
       decide: answerId && `/api/intake/approvals/${encodeURIComponent(answerId)}`,
+      link: answerId ? link({ ...request, id: answerId, thread: job.thread, expiresAt: expiresAt(now) }) : null,
     },
     finishedAt: now.toISOString(),
   };

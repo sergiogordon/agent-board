@@ -114,7 +114,8 @@ change:
   "level": "changes",
   "target": "repository owner/name",
   "expiresAt": "2026-11-28T16:00:00.000Z",
-  "decide": "/api/intake/approvals/<id>"
+  "decide": "/api/intake/approvals/<id>",
+  "link": "https://<your domain>/approve/<token>"
 }
 ```
 
@@ -160,6 +161,31 @@ reject posts `Rejected by …` and starts nothing. Answers: `200 { ok, state, al
 repository or project, production without `confirm`, agent not set up); `401` bad or missing token; `404` no request on
 that message; `409` already decided the other way; `410` expired; `503` intake isn't set up. Deciding the same way again
 returns `200` with `already: true` and does nothing. The Review button hides a request once it's decided either way.
+
+### One-tap approval links, with your passkey
+
+Chief Of Staff can bring a request to you as a link, so you approve from your phone without opening the board. The link
+alone can't approve: whoever holds it, Chief Of Staff included, could open it. Approving needs your passkey (Face ID,
+Touch ID or a security key) on your own device. Rejecting from the link doesn't.
+
+- **Set up once.** Add `APPROVAL_LINK_SECRET` (any random string of 32 characters or more) to the Vercel project. Open
+  `/approve/setup` on the board's production domain from the phone you approve with, tap **Make passkey**, and add the
+  value it shows as `APPROVAL_PASSKEY` (several, comma-separated, for several devices). It's a public key, not a secret.
+  Redeploy. The passkey belongs to the production domain (`VERCEL_PROJECT_PRODUCTION_URL`); set `APPROVAL_PASSKEY_HOST`
+  if you make it on another one.
+- **Where links come from.** The finished report's `approval.link`, and `link` on each request from
+  `GET /api/intake/approvals` and `GET /api/intake/approvals/:id`. A link names one request, is signed by the site,
+  stops working after two hours or when the request expires, and stops working if the request's plan changes. Ask the
+  `GET` route again for a fresh one.
+- **What a tap does.** The link opens a page with the request. **Approve with passkey** asks your device for the
+  passkey, which signs a challenge made for that one link, and the site checks it against `APPROVAL_PASSKEY` before
+  starting the one approved job. Production requests also ask you to tick that you're approving production. The thread
+  records `Approved by Serg via approval link, with passkey`.
+- **What changes once `APPROVAL_PASSKEY` is set.** `POST /api/intake/approvals/:id` can still reject, but answers `403`
+  to approve, so the intake token alone can't grant access. The Review button asks for the passkey too: the protection
+  bypass secret that outside bots hold reaches the board's routes, so being on the site isn't proof that it's you.
+- **Vercel's sign-in still applies.** The page is on the board's domain, behind its deployment protection, so a browser
+  that isn't signed in to Vercel is asked to sign in first.
 
 ## Shared memory in Notion
 
