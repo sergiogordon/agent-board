@@ -32,8 +32,9 @@ function clone() {
   return { repo, git, tool };
 }
 
-/** A stand-in for GitHub's API that records each call, answers with made-up ids, and knows the given branches. */
-async function github(branches: Record<string, string>) {
+/** A stand-in for GitHub's API that records each call, answers with made-up ids, and knows the given branches.
+ * A branch given as a list answers each read with the next tip, keeping the last: a branch someone moves meanwhile. */
+async function github(branches: Record<string, string | string[]>) {
   const calls: Call[] = [];
   let next = 0;
   const server = createServer((request, response) => {
@@ -46,7 +47,11 @@ async function github(branches: Record<string, string>) {
       const send = (status: number, body: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
       if (call.method === "GET" && path === "") return send(200, { default_branch: "main" });
       const ref = /^\/git\/ref\/heads\/(.+)$/.exec(path);
-      if (call.method === "GET" && ref) return branches[ref[1]] ? send(200, { object: { sha: branches[ref[1]] } }) : send(404, {});
+      if (call.method === "GET" && ref) {
+        const tips = branches[ref[1]];
+        const tip = Array.isArray(tips) ? (tips.length > 1 ? tips.shift() : tips[0]) : tips;
+        return tip ? send(200, { object: { sha: tip } }) : send(404, {});
+      }
       if (call.method === "POST" && /^\/git\/(blobs|trees|commits)$/.test(path)) return send(201, { sha: `made${++next}`.padEnd(40, "0") });
       if (/^\/git\/refs/.test(path)) return send(200, {});
       send(500, { path });
@@ -150,6 +155,95 @@ test("it refuses main, odd names, and a branch that moved on without you", async
     const moved = await run(tool, repo, api.url, "elsewhere");
     assert.equal(moved.code, 1);
     assert.match(moved.out, /can't find fffffff/);
+    assert.ok(api.calls.every((call) => call.method === "GET"), "nothing was written");
+  } finally {
+    api.close();
+  }
+});
+
+/** A clone whose branch was rebased onto main after an older version of it reached GitHub. */
+function rebased() {
+  const made = clone();
+  const { repo, git } = made;
+  git("checkout", "--quiet", "-b", "claude/workflow");
+  writeFileSync(join(repo, "a.txt"), "old\n");
+  git("add", ".");
+  git("commit", "--quiet", "-m", "Old version");
+  const old = git("rev-parse", "HEAD");
+  git("checkout", "--quiet", "main");
+  writeFileSync(join(repo, "keep.txt"), "main moved\n");
+  git("commit", "--quiet", "-am", "Main moved on");
+  const main = git("rev-parse", "HEAD");
+  git("checkout", "--quiet", "-B", "claude/workflow");
+  writeFileSync(join(repo, "a.txt"), "new\n");
+  git("add", ".");
+  git("commit", "--quiet", "-m", "Rebased version");
+  return { ...made, old, main };
+}
+
+test("a rebased branch is replaced only while it's still at the tip you name", async () => {
+  const { repo, tool, old, main } = rebased();
+  const api = await github({ main, "claude/workflow": old });
+  try {
+    const plain = await run(tool, repo, api.url, "claude/workflow");
+    assert.equal(plain.code, 1);
+    assert.match(plain.out, new RegExp(`--replace ${old.slice(0, 7)}`), "it says how to replace");
+    assert.ok(api.calls.every((call) => call.method === "GET"), "nothing was written without --replace");
+
+    const { code, out } = await run(tool, repo, api.url, "claude/workflow", "--replace", old.slice(0, 7));
+    assert.equal(code, 0, out);
+    assert.match(out, new RegExp(`Replaced claude/workflow \\(was ${old.slice(0, 7)}\\) with 1 commit`));
+    const writes = api.calls.filter((call) => call.method !== "GET");
+    assert.deepEqual(
+      writes.map((call) => `${call.method} ${call.path}`),
+      ["POST /git/blobs", "POST /git/trees", "POST /git/commits", "PATCH /git/refs/heads/claude/workflow"],
+    );
+    // Sent on top of main, not the old version, and checked once more right before the swap.
+    assert.deepEqual(writes[2].body.parents, [main]);
+    assert.deepEqual(writes[3].body, { sha: "made3".padEnd(40, "0"), force: true });
+    const before = api.calls.indexOf(writes[3]) - 1;
+    assert.equal(`${api.calls[before].method} ${api.calls[before].path}`, "GET /git/ref/heads/claude/workflow");
+    assert.ok(writes.every(firewallAllows), "every write is one the firewall allows");
+  } finally {
+    api.close();
+  }
+});
+
+test("replacing stops if the branch isn't where you saw it, before or during the send", async () => {
+  const { repo, tool, old, main } = rebased();
+  const other = "e".repeat(40);
+  const stale = await github({ main, "claude/workflow": other });
+  try {
+    const result = await run(tool, repo, stale.url, "claude/workflow", "--replace", old);
+    assert.equal(result.code, 1);
+    assert.match(result.out, /is at eeeeeee, not/);
+    assert.ok(stale.calls.every((call) => call.method === "GET"), "nothing was written");
+  } finally {
+    stale.close();
+  }
+  // Someone moves it while the commits are being sent: the new commits exist, but the branch isn't touched.
+  const racing = await github({ main, "claude/workflow": [old, other] });
+  try {
+    const result = await run(tool, repo, racing.url, "claude/workflow", "--replace", old);
+    assert.equal(result.code, 1);
+    assert.match(result.out, /changed while sending; nothing was replaced/);
+    assert.ok(!racing.calls.some((call) => call.method === "PATCH"), "the branch wasn't moved");
+  } finally {
+    racing.close();
+  }
+});
+
+test("--replace refuses main, a missing branch, an odd sha, and leaving the branch empty", async () => {
+  const { repo, git, tool, old, main } = rebased();
+  const api = await github({ main, "claude/workflow": old, empty: old });
+  try {
+    assert.match((await run(tool, repo, api.url, "main", "--replace", main)).out, /can't send to main/);
+    assert.match((await run(tool, repo, api.url, "nowhere", "--replace", old)).out, /doesn't exist, so there's nothing to replace/);
+    assert.match((await run(tool, repo, api.url, "claude/workflow", "--replace", "ae4")).out, /--replace needs the commit/);
+    assert.match((await run(tool, repo, api.url, "claude/workflow", "--force")).out, /usage: push-branch/);
+    assert.match((await run(tool, repo, api.url, "claude/workflow", "--replace")).out, /usage: push-branch/);
+    git("checkout", "--quiet", "main");
+    assert.match((await run(tool, repo, api.url, "empty", "--replace", old)).out, /no commits beyond main/);
     assert.ok(api.calls.every((call) => call.method === "GET"), "nothing was written");
   } finally {
     api.close();
