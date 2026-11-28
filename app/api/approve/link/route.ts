@@ -1,6 +1,6 @@
 import { AGENTS, readEnv } from "@/lib/agents";
 import { approvalRequest, approvalState, defaultLevel, expiresAt, targetOf } from "@/lib/approval";
-import { linkSetup, planHash, readAssertion, readLink } from "@/lib/approval-link";
+import { linkSetup, readAssertion, readLink, scopeHash } from "@/lib/approval-link";
 import { agentOf, approvable, boardStore, checkPasskey, loadAsked, ownerName, ownTargets, passkeyRequest } from "@/lib/approvals";
 import { fail } from "@/lib/board";
 import { type Decision, decide } from "@/lib/decision";
@@ -9,7 +9,7 @@ type Body = { token?: unknown; decision?: unknown; confirm?: unknown; passkey?: 
 
 const noStore = { "cache-control": "no-store" };
 
-/** The request a link names, checked: signed here, not expired, an agent's own answer, and the plan unchanged. */
+/** The request a link names, checked: signed here, not expired, an agent's own answer, and what it grants unchanged. */
 async function open(token: unknown) {
   const setup = linkSetup(process.env);
   if (!setup) return { problem: "Approval links aren't set up here.", status: 503 } as const;
@@ -20,7 +20,8 @@ async function open(token: unknown) {
   const key = asked && agentOf(asked, env);
   const request = asked && approvalRequest(asked.text);
   if (!asked || !key || !request) return { problem: "There's nothing to approve on that message.", status: 404 } as const;
-  if (planHash(request.plan) !== read.link.plan) return { problem: "The request changed since this link was made. Ask for a fresh one.", status: 409 } as const;
+  // The repository and project aren't part of the plan's text, so the whole scope is compared.
+  if (scopeHash(request) !== read.link.scope) return { problem: "The request changed since this link was made. Ask for a fresh one.", status: 409 } as const;
   if (!approvable(key, env)) return { problem: `${AGENTS[key].name} isn't set up for access here.`, status: 400 } as const;
   return { token: token as string, env, message, asked, key, request } as const;
 }

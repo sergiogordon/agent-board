@@ -23,7 +23,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     if (!asked || !key || !wanted) return fail(new Error("There's nothing to approve on that message."), 404);
     const listed = summary(asked, wanted, AGENTS[key].name, message.id, message.channel);
     const state = approvalState(asked);
-    const link = state === "pending" ? approvalLink({ id: asked.id, thread: message.id, plan: wanted.plan, expiresAt: listed.expiresAt }) : null;
+    const link = state === "pending" ? approvalLink({ ...wanted, id: asked.id, thread: message.id, expiresAt: listed.expiresAt }) : null;
     return Response.json({ ...listed, state, link }, { headers: { "cache-control": "no-store" } });
   } catch (error) {
     return fail(error);

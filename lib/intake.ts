@@ -203,7 +203,7 @@ export function intakeReport(
   answer: string | null,
   now = new Date(),
   answerId: string | null = null,
-  link: (request: { id: string; thread: string; plan: string; expiresAt: string }) => string | null = () => null,
+  link: (request: ApprovalRequest & { id: string; thread: string; expiresAt: string }) => string | null = () => null,
 ): IntakeReport {
   const request = answer ? approvalRequest(answer) : null;
   return {
@@ -222,7 +222,7 @@ export function intakeReport(
       target: targetOf(request),
       expiresAt: expiresAt(now),
       decide: answerId && `/api/intake/approvals/${encodeURIComponent(answerId)}`,
-      link: answerId ? link({ id: answerId, thread: job.thread, plan: request.plan, expiresAt: expiresAt(now) }) : null,
+      link: answerId ? link({ ...request, id: answerId, thread: job.thread, expiresAt: expiresAt(now) }) : null,
     },
     finishedAt: now.toISOString(),
   };

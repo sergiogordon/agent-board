@@ -9,6 +9,7 @@
  * without the passkey, as Chief Of Staff already can.
  */
 import { createHash, createHmac, createPublicKey, timingSafeEqual, verify } from "node:crypto";
+import { defaultLevel, type Level } from "./approval.ts";
 
 /** How long a link works. Chief Of Staff can ask for a fresh one any time the request is still open. */
 export const LINK_HOURS = 2;
@@ -16,15 +17,22 @@ export const LINK_HOURS = 2;
 /** Secrets shorter than this are refused, so a placeholder can't sign links. */
 const MIN_SECRET = 32;
 
-export type LinkPayload = { id: string; thread: string; plan: string; exp: number };
+export type LinkPayload = { id: string; thread: string; scope: string; exp: number };
+
+/** What an approval would grant: the plan, where, and how far. */
+export type Scope = { plan: string; repo: string; project: string; level?: Level };
 
 const b64url = (data: Buffer | string) => Buffer.from(data).toString("base64url");
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest();
 const hmac = (secret: string, text: string) => createHmac("sha256", secret).update(text).digest();
 
-/** A fingerprint of the plan, so a link stops working if the agent's request is edited. */
-export function planHash(plan: string): string {
-  return b64url(sha256(plan)).slice(0, 22);
+/**
+ * A fingerprint of everything an approval would grant (plan, repository, project and level), so a link or a passkey
+ * signature stops working if any of them changes after the owner saw it.
+ */
+export function scopeHash(scope: Scope): string {
+  const level = scope.level ?? defaultLevel(scope);
+  return b64url(sha256(JSON.stringify([scope.plan, scope.repo, scope.project, level]))).slice(0, 22);
 }
 
 export function usableSecret(secret: string | undefined): string | null {
@@ -33,14 +41,14 @@ export function usableSecret(secret: string | undefined): string | null {
 }
 
 /** A signed token for one request: `<payload>.<signature>`, both base64url. */
-export function signLink(request: { id: string; thread: string; plan: string; expiresAt?: string }, secret: string, now = Date.now()): string {
+export function signLink(request: Scope & { id: string; thread: string; expiresAt?: string }, secret: string, now = Date.now()): string {
   const cap = request.expiresAt ? Date.parse(request.expiresAt) : Infinity;
   const exp = Math.floor(Math.min(now + LINK_HOURS * 3_600_000, cap) / 1000);
-  const payload = b64url(JSON.stringify({ id: request.id, thread: request.thread, plan: planHash(request.plan), exp }));
+  const payload = b64url(JSON.stringify({ id: request.id, thread: request.thread, scope: scopeHash(request), exp }));
   return `${payload}.${b64url(hmac(secret, `link\n${payload}`))}`;
 }
 
-/** The request a token names, or why it can't be used. Checks the signature and the expiry, not the plan. */
+/** The request a token names, or why it can't be used. Checks the signature and the expiry, not the scope. */
 export function readLink(token: unknown, secret: string, now = Date.now()): { link: LinkPayload } | { problem: "invalid" | "expired" } {
   if (typeof token !== "string" || token.length > 1024) return { problem: "invalid" };
   const [payload, signature, extra] = token.split(".");
@@ -50,7 +58,7 @@ export function readLink(token: unknown, secret: string, now = Date.now()): { li
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) return { problem: "invalid" };
   try {
     const link = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as LinkPayload;
-    if (typeof link.id !== "string" || typeof link.thread !== "string" || typeof link.plan !== "string" || typeof link.exp !== "number") return { problem: "invalid" };
+    if (typeof link.id !== "string" || typeof link.thread !== "string" || typeof link.scope !== "string" || typeof link.exp !== "number") return { problem: "invalid" };
     return now / 1000 > link.exp ? { problem: "expired" } : { link };
   } catch {
     return { problem: "invalid" };
@@ -70,9 +78,9 @@ export function challengeFor(secret: string, purpose: string): Buffer {
   return hmac(secret, `challenge\n${purpose}`);
 }
 
-/** What the Review button's passkey signs for one request. */
-export function reviewPurpose(id: string, plan: string): string {
-  return `review:${id}:${planHash(plan)}`;
+/** What the Review button's passkey signs for one request: the answer, and exactly what the owner chose to grant. */
+export function reviewPurpose(id: string, choice: Scope): string {
+  return `review:${id}:${scopeHash(choice)}`;
 }
 
 /** One registered passkey: its credential id and public key (SPKI), both base64url. */

@@ -16,7 +16,7 @@ export async function GET(request: Request) {
     const found = await pending(channel);
     const approvals = found.map(({ message, request: asked, agent }) => {
       const listed = summary(message, asked, AGENTS[agent].name, message.re ?? message.id, message.channel);
-      return { ...listed, link: approvalLink({ id: message.id, thread: listed.thread, plan: asked.plan, expiresAt: listed.expiresAt }) };
+      return { ...listed, link: approvalLink({ ...asked, id: message.id, thread: listed.thread, expiresAt: listed.expiresAt }) };
     });
     return Response.json({ approvals }, { headers: { "cache-control": "no-store" } });
   } catch (error) {

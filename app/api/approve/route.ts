@@ -1,23 +1,31 @@
 import { mayAccess } from "@/lib/access";
 import { AGENTS, KEYS, label, readEnv } from "@/lib/agents";
 import { APPROVAL_HOURS, approvalRequest, checkGrant } from "@/lib/approval";
-import { reviewPurpose, readAssertion } from "@/lib/approval-link";
+import { readAssertion, reviewPurpose, type Scope } from "@/lib/approval-link";
 import { checkPasskey, passkeyRequest, passkeyRequired, projectId } from "@/lib/approvals";
 import { fail, sameOrigin, team } from "@/lib/board";
 
 type Body = { id?: unknown; thread?: unknown; plan?: unknown; level?: unknown; repo?: unknown; project?: unknown; confirm?: unknown; passkey?: unknown };
 
+/** What the owner chose in the Review form, as the passkey signs it. Whitespace is trimmed as the grant trims it. */
+function choiceOf(input: { plan?: unknown; level?: unknown; repo?: unknown; project?: unknown }): Scope | null {
+  const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  if (typeof input.plan !== "string") return null;
+  const level = input.level === "production" ? "production" : input.level === "changes" ? "changes" : null;
+  return level ? { plan: input.plan, level, repo: text(input.repo), project: text(input.project) } : null;
+}
+
 /**
  * What the Review button needs before approving: `{ passkey: null }` when no passkey is set up, otherwise the challenge
- * for the owner's passkey to sign for this request (`?id=` the agent's answer, `?plan=` its plan as shown).
+ * for the owner's passkey to sign: `?id=` the agent's answer, and `plan`, `level`, `repo` and `project` as chosen.
  */
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const id = url.searchParams.get("id");
-  const plan = url.searchParams.get("plan");
-  if (!id || plan === null) return fail(new Error("A request to approve is required"), 400);
+  const choice = choiceOf(Object.fromEntries(url.searchParams));
+  if (!id || !choice) return fail(new Error("A request to approve is required"), 400);
   if (!passkeyRequired()) return Response.json({ passkey: null });
-  const asking = passkeyRequest(reviewPurpose(id, plan));
+  const asking = passkeyRequest(reviewPurpose(id, choice));
   if (!asking) return fail(new Error("Approvals need your passkey, but it isn't fully set up here: set APPROVAL_LINK_SECRET and APPROVAL_PASSKEY."), 500);
   return Response.json({ passkey: asking }, { headers: { "cache-control": "no-store" } });
 }
@@ -44,7 +52,9 @@ export async function POST(request: Request) {
     if (Date.now() - Date.parse(asked.createdAt) > APPROVAL_HOURS * 3_600_000) return fail(new Error("That request is more than a day old. Ask the agent again."), 400);
     if (!env.on.includes(key) || !mayAccess(key, process.env)) return fail(new Error(`${AGENTS[key].name} isn't set up for access here.`), 400);
     if (passkeyRequired()) {
-      const problem = checkPasskey(readAssertion(body.passkey), reviewPurpose(asked.id, wanted.plan));
+      // The signature covers what the owner chose, so a changed repository, project or level needs a new one.
+      const choice = choiceOf(body);
+      const problem = choice ? checkPasskey(readAssertion(body.passkey), reviewPurpose(asked.id, choice)) : "Choose changes or production.";
       if (problem) return fail(new Error(problem), 403);
     }
 

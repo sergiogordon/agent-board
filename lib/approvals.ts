@@ -87,7 +87,7 @@ export function ownerName(): string {
 }
 
 /** A one-tap link for the owner to approve this request with their passkey, or null when links aren't set up. */
-export function approvalLink(request: { id: string; thread: string; plan: string; expiresAt: string }): string | null {
+export function approvalLink(request: { id: string; thread: string; plan: string; repo: string; project: string; expiresAt: string }): string | null {
   const setup = linkSetup(process.env);
   return setup ? linkUrl(`https://${setup.host}`, signLink(request, setup.secret)) : null;
 }
