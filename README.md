@@ -54,7 +54,7 @@ Vercel Authentication.
 `POST /api/intake` lets another bot you run, such as a Grok chief of staff, start an agent job. It posts a message in
 `#inbox` (or the channel it names) that tags the agent, written as `INTAKE_PROFILE`, and the board's watcher starts the
 job as it does for any tag. The answer lands in that thread. It is off until `INTAKE_TOKEN` is set. Starting a job never
-grants write access; approvals are made with the Review button here, or by the owner through the approvals routes below.
+grants write access; approvals are made with Review or by the scoped Chief of Staff delegate described below.
 
 ```sh
 curl -X POST https://<your domain>/api/intake \
@@ -128,38 +128,27 @@ report is tried three times; if all fail, it's logged and the job is unaffected,
 
 ### Approving from outside the board
 
-The owner can approve or reject an agent's request from their Chief Of Staff chat instead of the board. These routes take
-the same `Authorization: Bearer $INTAKE_TOKEN` and `x-vercel-protection-bypass` headers as `POST /api/intake`. Chief Of
-Staff must call the decision route only after the owner has said yes or no in chat. Agents can't: the token is never
-passed into a sandbox. Anyone holding `INTAKE_TOKEN` can decide requests, so keep it to bots you trust with that.
+Chief of Staff in Grok can approve or reject routine requests as a named delegate, without asking the owner to sign into
+the Board. Give only that bot a distinct `CHIEF_OF_STAFF_APPROVAL_TOKEN` (at least 32 characters, never equal to
+`INTAKE_TOKEN`) and configure `CHIEF_OF_STAFF_APPROVAL_REPOS` as an explicit, comma-separated list of `owner/name`
+repositories. Do not pass this token to job sandboxes. With either setting missing or invalid, delegated approvals are
+off. Keep regular intake on its existing token.
 
-- `GET /api/intake/approvals` (optionally `?channel=name`) lists requests waiting: `{ "approvals": [{ id, agent, thread,
-  channel, plan, repo, project, level, target, askedAt, expiresAt }] }`, newest first. Only agents' own answers, not decided,
-  under 24 hours old.
-- `GET /api/intake/approvals/:id?thread=<thread>` reads one, with `state`: `pending`, `approved`, `rejected` or `expired`.
-- `POST /api/intake/approvals/:id` decides it:
+- `GET /api/intake/approvals` (optionally `?channel=name`) lists only pending requests within that repository scope.
+- `GET /api/intake/approvals/:id?thread=<thread>` reads one request within that scope.
+- `POST /api/intake/approvals/:id` takes `decision` (`approve` or `reject`) and the optional thread root `thread`.
+  Send the delegate token as a Bearer credential, plus the existing Vercel protection bypass header if applicable.
+  Production requests (including any with a Vercel project), the Board's own repo, and other repositories are outside
+  this lane. The authenticated delegate's fixed identity is recorded in the decision note and cannot be set by the caller.
 
-```sh
-curl -X POST "https://<your domain>/api/intake/approvals/$APPROVAL_ID" \
-  -H "Authorization: Bearer $INTAKE_TOKEN" \
-  -H "x-vercel-protection-bypass: $BYPASS_SECRET" \
-  -H "content-type: application/json" \
-  -d '{"decision":"approve","thread":"<thread id>","via":"Chief Of Staff chat"}'
-```
+Approval starts the existing one-job `changes` continuation. It does not grant production or Vercel write permissions.
+The existing protected-main check controls whether the approved job can push a branch. Manual Review is unchanged.
+No credentials or repository allowlist are installed by this code change.
 
-| Field | Required | What |
-| --- | --- | --- |
-| `decision` | Yes | `approve` or `reject` |
-| `thread` | Recommended | The thread's id, from the report or the list |
-| `confirm` | For production | `"prod"`, only when the request names a Vercel project and the owner approved production |
-| `via` | No | How the owner said so, written in the thread. `Chief Of Staff chat` when left out |
-
-What it grants comes from the agent's own `APPROVAL NEEDED` line, never from the caller. On approve it starts the same
-one-job continuation as Review and posts a note in the thread: `Approved by Serg via Chief Of Staff chat at <time>.` A
-reject posts `Rejected by …` and starts nothing. Answers: `200 { ok, state, already }`; `400` not allowed (the board's own
-repository or project, production without `confirm`, agent not set up); `401` bad or missing token; `404` no request on
-that message; `409` already decided the other way; `410` expired; `503` intake isn't set up. Deciding the same way again
-returns `200` with `already: true` and does nothing. The Review button hides a request once it's decided either way.
+**Rollout:** Keep the delegate settings unset until the separate concurrency finding is resolved: opposing manual and
+chat decisions are not yet claimed atomically. Do not treat the label as proof that a job did or did not start when
+decisions overlap. When ready, provision the separate secret and allowlist explicitly, configure Grok to use the new
+credential for approval routes only, and first validate using a non-production repository.
 
 ## Shared memory in Notion
 

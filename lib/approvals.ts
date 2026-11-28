@@ -2,17 +2,13 @@ import { mayAccess } from "@/lib/access";
 import { AGENTS, type AgentKey, KEYS, label, readEnv } from "@/lib/agents";
 import { approvalRequest, approvalState } from "@/lib/approval";
 import { fail, team } from "@/lib/board";
-import { checkToken, intakeProfile } from "@/lib/intake";
+import { authorizeDelegate } from "@/lib/delegated-approval";
 
-/**
- * Lets in only a caller with the intake token, the same one `POST /api/intake` takes. Null when allowed; otherwise the
- * refusal. Agents never hold this token: it isn't passed into any sandbox (see lib/agent-job.ts).
- */
-export function refuse(request: Request): Response | null {
-  const token = (process.env.INTAKE_TOKEN ?? "").trim();
-  if (!token || !intakeProfile(process.env.INTAKE_PROFILE, process.env.BOARD_PROFILE ?? "serg")) return fail(new Error("Intake isn't set up here."), 503);
-  if (!checkToken(request.headers.get("authorization"), token)) return fail(new Error("Not allowed."), 401);
-  return null;
+/** Verify the distinct, scoped Chief of Staff identity on every delegated approval route. */
+export function delegateFor(request: Request) {
+  const result = authorizeDelegate(request.headers.get("authorization"), process.env);
+  if ("delegate" in result) return result;
+  return { refused: fail(new Error(result.status === 503 ? "Delegated approvals are not configured." : "Not allowed."), result.status) };
 }
 
 /** The agent whose own answer this is, if one of this site's sandbox agents posted it as a result. */

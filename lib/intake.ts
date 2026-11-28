@@ -4,7 +4,7 @@
  *
  * An intake call never starts a job itself. It posts a message that tags one agent, as the `INTAKE_PROFILE` profile,
  * and the board's watcher starts that agent the way it does for any tag. It can never grant write access: that still
- * comes only from the owner pressing Review on the board.
+ * comes from the owner in Board Review or a separately authenticated, scoped delegate.
  */
 import { timingSafeEqual } from "node:crypto";
 import { type AgentKey, KEYS } from "./agents.ts";
