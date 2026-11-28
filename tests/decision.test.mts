@@ -173,8 +173,12 @@ test("the finished report carries the approval id, what changes, where, and when
     target: "repository acme/app and Vercel project app-web",
     expiresAt: "2026-11-29T12:00:00.000Z",
     decide: "/api/intake/approvals/msg_9",
+    link: null,
   });
   assert.equal(intakeReport(job, null, "No approval here.", NOW, "msg_9").approval, null);
+  // With links set up, the report carries one for the owner, made for this request.
+  const linked = intakeReport(job, null, production.text, NOW, "msg_9", (request) => `https://board/approve/${request.id}:${request.thread}:${request.expiresAt}`);
+  assert.equal(linked.approval?.link, "https://board/approve/msg_9:msg_1:2026-11-29T12:00:00.000Z");
 });
 
 test("a long answer keeps its approval request when the board's copy is cut", () => {

@@ -1,7 +1,9 @@
 import { mayAccess } from "@/lib/access";
 import { AGENTS, type AgentKey, KEYS, label, readEnv } from "@/lib/agents";
 import { approvalRequest, approvalState } from "@/lib/approval";
+import { type Assertion, challengeFor, linkSetup, linkUrl, signLink, verifyAssertion } from "@/lib/approval-link";
 import { fail, team } from "@/lib/board";
+import type { Store } from "@/lib/decision";
 import { checkToken, intakeProfile } from "@/lib/intake";
 
 /**
@@ -47,4 +49,67 @@ export async function pending(channel?: string) {
     found.push({ message, request, agent });
   }
   return found.sort((a, b) => Date.parse(b.message.createdAt) - Date.parse(a.message.createdAt));
+}
+
+/** The thread a request was asked in, and the request itself, by the answer's id. */
+export async function loadAsked(id: string, thread: string | undefined) {
+  const { message, replies } = await team.thread(thread ?? id);
+  const asked = [message, ...replies].find((each) => each.id === id);
+  return { message, asked };
+}
+
+/** What a decision does here: notes in the thread, the label, and starting the approved job. */
+export function boardStore(asked: { id: string }, root: { id: string; channel: string }, agent: AgentKey): Store {
+  return {
+    // No tags in these notes: the approved job is started here, not by the board's watcher.
+    note: async (noteId, text) => (await team.reply(asked.id, { id: noteId, text })).id,
+    label: async (state) => void (await team.label(asked.id, { set: { approval: state } })),
+    start: async (grant, noteId) => {
+      // Loaded here because the job itself uses the board.
+      const { startApproved } = await import("@/lib/agent-start");
+      return startApproved({ agent, id: noteId, thread: root.id, channel: root.channel, grant }, asked.id);
+    },
+    projectId,
+  };
+}
+
+/** This site's own repository and project, which nothing may be granted on. Null if the site can't tell. */
+export function ownTargets(env = readEnv(process.env)): { repo: string; project: string } | null {
+  const owner = process.env.VERCEL_GIT_REPO_OWNER;
+  const slug = process.env.VERCEL_GIT_REPO_SLUG;
+  return owner && slug ? { repo: `${owner}/${slug}`, project: env.project } : null;
+}
+
+/** The owner's name as the thread records it. */
+export function ownerName(): string {
+  const profile = process.env.BOARD_PROFILE ?? "serg";
+  return profile.charAt(0).toUpperCase() + profile.slice(1);
+}
+
+/** A one-tap link for the owner to approve this request with their passkey, or null when links aren't set up. */
+export function approvalLink(request: { id: string; thread: string; plan: string; expiresAt: string }): string | null {
+  const setup = linkSetup(process.env);
+  return setup ? linkUrl(`https://${setup.host}`, signLink(request, setup.secret)) : null;
+}
+
+/**
+ * Whether approving here needs the owner's passkey: yes once `APPROVAL_PASSKEY` is set. Then the Review button can't be
+ * used by anything that only reaches the site, such as a caller with the protection bypass secret.
+ */
+export function passkeyRequired(): boolean {
+  return Boolean(process.env.APPROVAL_PASSKEY?.trim());
+}
+
+/** Checks the owner's passkey signed `purpose`. Null when it did; otherwise why not. */
+export function checkPasskey(assertion: Assertion | null, purpose: string): string | null {
+  const setup = linkSetup(process.env);
+  if (!setup) return "Approvals need your passkey, but it isn't fully set up here: set APPROVAL_LINK_SECRET and APPROVAL_PASSKEY.";
+  if (!assertion) return "Approve with your passkey.";
+  return verifyAssertion(assertion, { passkeys: setup.passkeys, host: setup.host, challenge: challengeFor(setup.secret, purpose) }) ? null : "Your passkey didn't check out. Try again.";
+}
+
+/** What the browser needs to ask for the passkey on `purpose`. Null when links aren't set up. */
+export function passkeyRequest(purpose: string): { challenge: string; host: string; credentials: string[] } | null {
+  const setup = linkSetup(process.env);
+  return setup ? { challenge: challengeFor(setup.secret, purpose).toString("base64url"), host: setup.host, credentials: setup.passkeys.map((each) => each.id) } : null;
 }

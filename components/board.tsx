@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "next-themes";
+import { signWithPasskey } from "@/lib/passkey-client";
 import { ArrowDown, CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Hash, KanbanSquare, LayoutDashboard, ListTodo, Lock, MessageSquare, Moon, Paperclip, Pencil, Plus, SendHorizontal, SmilePlus, Sun, Tag, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Activity } from "@/components/activity";
@@ -681,7 +682,11 @@ export function Board() {
       await load();
     },
     approve: async (id, thread, choice) => {
-      await call("/api/approve", "POST", { id, thread, ...choice });
+      // Once a passkey is set up, approving also needs it, so only the owner's own device can grant access.
+      const ask = await fetch(`/api/approve?${new URLSearchParams({ id, plan: choice.plan })}`).then((response) => response.json());
+      if (ask.error) throw new Error(ask.error);
+      const passkey = ask.passkey ? await signWithPasskey(ask.passkey) : undefined;
+      await call("/api/approve", "POST", { id, thread, ...choice, passkey });
       await load();
     },
   };

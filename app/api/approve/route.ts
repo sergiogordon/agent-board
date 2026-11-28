@@ -1,14 +1,31 @@
 import { mayAccess } from "@/lib/access";
 import { AGENTS, KEYS, label, readEnv } from "@/lib/agents";
 import { APPROVAL_HOURS, approvalRequest, checkGrant } from "@/lib/approval";
-import { projectId } from "@/lib/approvals";
+import { reviewPurpose, readAssertion } from "@/lib/approval-link";
+import { checkPasskey, passkeyRequest, passkeyRequired, projectId } from "@/lib/approvals";
 import { fail, sameOrigin, team } from "@/lib/board";
 
-type Body = { id?: unknown; thread?: unknown; plan?: unknown; level?: unknown; repo?: unknown; project?: unknown; confirm?: unknown };
+type Body = { id?: unknown; thread?: unknown; plan?: unknown; level?: unknown; repo?: unknown; project?: unknown; confirm?: unknown; passkey?: unknown };
 
 /**
- * The owner approving what an agent asked for. This route is the only thing that grants write access: it takes the
- * request from the agent's own message, and starts one job that carries the grant.
+ * What the Review button needs before approving: `{ passkey: null }` when no passkey is set up, otherwise the challenge
+ * for the owner's passkey to sign for this request (`?id=` the agent's answer, `?plan=` its plan as shown).
+ */
+export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const id = url.searchParams.get("id");
+  const plan = url.searchParams.get("plan");
+  if (!id || plan === null) return fail(new Error("A request to approve is required"), 400);
+  if (!passkeyRequired()) return Response.json({ passkey: null });
+  const asking = passkeyRequest(reviewPurpose(id, plan));
+  if (!asking) return fail(new Error("Approvals need your passkey, but it isn't fully set up here: set APPROVAL_LINK_SECRET and APPROVAL_PASSKEY."), 500);
+  return Response.json({ passkey: asking }, { headers: { "cache-control": "no-store" } });
+}
+
+/**
+ * The owner approving what an agent asked for, with the Review button. It takes the request from the agent's own
+ * message, and starts one job that carries the grant. Once `APPROVAL_PASSKEY` is set it also needs the owner's
+ * passkey: reaching the site isn't enough, because the protection bypass secret that outside bots hold reaches it too.
  */
 export async function POST(request: Request) {
   if (!sameOrigin(request)) return fail(new Error("Cross-site request refused"), 403);
@@ -26,6 +43,10 @@ export async function POST(request: Request) {
     if (wanted.plan !== body.plan) return fail(new Error("The request changed since you read it. Review it again."), 409);
     if (Date.now() - Date.parse(asked.createdAt) > APPROVAL_HOURS * 3_600_000) return fail(new Error("That request is more than a day old. Ask the agent again."), 400);
     if (!env.on.includes(key) || !mayAccess(key, process.env)) return fail(new Error(`${AGENTS[key].name} isn't set up for access here.`), 400);
+    if (passkeyRequired()) {
+      const problem = checkPasskey(readAssertion(body.passkey), reviewPurpose(asked.id, wanted.plan));
+      if (problem) return fail(new Error(problem), 403);
+    }
 
     const owner = process.env.VERCEL_GIT_REPO_OWNER;
     const slug = process.env.VERCEL_GIT_REPO_SLUG;
