@@ -1,11 +1,12 @@
 import { AGENTS, readEnv } from "@/lib/agents";
-import { agentOf, approvable, projectId, refuse } from "@/lib/approvals";
+import { agentOf, approvable, delegateFor, projectId } from "@/lib/approvals";
 import { approvalRequest, approvalState } from "@/lib/approval";
 import { fail, team } from "@/lib/board";
-import { type Decision, decide, readVia, summary } from "@/lib/decision";
+import { decide, summary } from "@/lib/decision";
+import { boardRepo, inDelegateScope } from "@/lib/delegated-approval";
 import { MAX_BODY } from "@/lib/intake";
 
-type Body = { decision?: unknown; thread?: unknown; confirm?: unknown; via?: unknown };
+type Body = { decision?: unknown; thread?: unknown; confirm?: unknown };
 
 async function load(id: string, thread: string | undefined) {
   const { message, replies } = await team.thread(thread ?? id);
@@ -15,29 +16,25 @@ async function load(id: string, thread: string | undefined) {
 
 /** One request, and where it stands: pending, approved, rejected or expired. `?thread=` is the thread's first message. */
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const refused = refuse(request);
-  if (refused) return refused;
+  const auth = delegateFor(request);
+  if ("refused" in auth) return auth.refused;
   try {
     const { id } = await params;
     const { message, asked } = await load(id, new URL(request.url).searchParams.get("thread") ?? undefined);
     const env = readEnv(process.env);
     const key = asked && agentOf(asked, env);
     const wanted = asked && approvalRequest(asked.text);
-    if (!asked || !key || !wanted) return fail(new Error("There's nothing to approve on that message."), 404);
+    if (!asked || !key || !wanted || !inDelegateScope(auth.delegate, wanted, boardRepo(process.env))) return fail(new Error("There's nothing to approve on that message."), 404);
     return Response.json({ ...summary(asked, wanted, AGENTS[key].name, message.id, message.channel), state: approvalState(asked) }, { headers: { "cache-control": "no-store" } });
   } catch (error) {
     return fail(error);
   }
 }
 
-/**
- * The owner's decision on an agent's request, relayed by Chief Of Staff after the owner said so in chat. Body:
- * `{ "decision": "approve" | "reject", "thread": "<first message of the thread>", "confirm": "prod", "via": "..." }`.
- * `confirm: "prod"` is needed only when the request names a Vercel project. Same token as `POST /api/intake`.
- */
+/** Chief of Staff decides a routine request; production and other repositories stay in manual Review. */
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const refused = refuse(request);
-  if (refused) return refused;
+  const auth = delegateFor(request);
+  if ("refused" in auth) return auth.refused;
   const raw = await request.text().catch(() => "");
   if (raw.length > MAX_BODY) return fail(new Error("That is too long."), 413);
   let body: Body | null = null;
@@ -45,6 +42,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     body = JSON.parse(raw) as Body;
   } catch {}
   if (!body || typeof body !== "object" || (body.decision !== "approve" && body.decision !== "reject")) return fail(new Error('Send {"decision":"approve"} or {"decision":"reject"}.'), 400);
+  if (body.confirm !== undefined) return fail(new Error("Production decisions require manual Review."), 403);
   if (body.thread !== undefined && (typeof body.thread !== "string" || !body.thread || body.thread.length > 128)) return fail(new Error("thread must be a message id."), 400);
 
   try {
@@ -53,18 +51,14 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const { message, asked } = await load(id, body.thread as string | undefined);
     // Only an answer that one of this site's own sandbox agents posted can be decided.
     const key = asked && agentOf(asked, env);
-    if (!asked || !key) return fail(new Error("There's nothing to approve on that message."), 404);
+    const wanted = asked && approvalRequest(asked.text);
+    const own = boardRepo(process.env);
+    if (!asked || !key || !wanted || !inDelegateScope(auth.delegate, wanted, own)) return fail(new Error("There's nothing to approve on that message."), 404);
     if (!approvable(key, env)) return fail(new Error(`${AGENTS[key].name} isn't set up for access here.`), 400);
-    const owner = process.env.VERCEL_GIT_REPO_OWNER;
-    const slug = process.env.VERCEL_GIT_REPO_SLUG;
-    if (!owner || !slug) return fail(new Error("The site can't tell which repository is its own, so it won't grant write access."), 500);
-
-    const profile = process.env.BOARD_PROFILE ?? "serg";
-    const who = { by: profile.charAt(0).toUpperCase() + profile.slice(1), via: readVia(body.via) };
     const outcome = await decide(
       asked,
-      body.decision as Decision,
-      { confirm: body.confirm, who, own: { repo: `${owner}/${slug}`, project: env.project }, agent: AGENTS[key].name },
+      body.decision,
+      { who: auth.delegate.who, own: { repo: own, project: env.project }, agent: AGENTS[key].name },
       {
         // No tags in these notes: the approved job is started here, not by the board's watcher.
         note: async (noteId, text) => (await team.reply(asked.id, { id: noteId, text })).id,
