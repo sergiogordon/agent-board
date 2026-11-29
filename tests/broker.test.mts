@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { broker as run, type Github, liveGithub, readTicket, signTicket, type Ticket } from "../lib/broker.ts";
 
 const secret = "s3cret";
-const ticket: Ticket = { repo: "o/r", repoId: "42", agent: "codex", thread: "t1", job: "j1", exp: Math.floor(Date.now() / 1000) + 3600 };
+const ticket: Ticket = { repo: "o/r", repoId: "42", agent: "codex", thread: "t1", job: "j1", status: "m_77", run: "wrun_1", exp: Math.floor(Date.now() / 1000) + 3600 };
 const zero = "0".repeat(40);
 let running = true;
 const broker = (op: string, t: Ticket, body: Record<string, unknown> | null, github: Github) => run(op, t, body, github, async () => running);
@@ -128,7 +128,7 @@ test("a ticket works only while its job is running", async () => {
 });
 
 test("a ticket needs a job and a numeric repository id", () => {
-  for (const bad of [{ ...ticket, repoId: "" }, { ...ticket, repoId: "abc" }, { ...ticket, job: "" }, { ...ticket, thread: undefined }, { ...ticket, agent: 5 }]) {
+  for (const bad of [{ ...ticket, status: "" }, { ...ticket, run: undefined }, { ...ticket, repoId: "" }, { ...ticket, repoId: "abc" }, { ...ticket, job: "" }, { ...ticket, thread: undefined }, { ...ticket, agent: 5 }]) {
     assert.equal(readTicket(signTicket(bad as unknown as Ticket, secret), secret), null);
   }
 });
@@ -144,4 +144,41 @@ test("the real adapter counts only a confirmed updateRefs as success", async () 
   // And through the broker, a malformed 200 is a refusal.
   const bad = fake({ updateRefs: (id, updates) => liveGithub("tok", answer(200, "<html>")).updateRefs(id, updates) });
   assert.equal((await broker("replace", ticket, { branch: "fix", sha, expected: old }, bad.github)).status, 409);
+});
+
+test("the real adapter rejects a payload that is an array, an empty shape, or beside malformed errors", async () => {
+  const answer = (body: unknown) => async () => new Response(JSON.stringify(body), { status: 200 });
+  const swap = (body: unknown) => liveGithub("tok", answer(body)).updateRefs("R_1", [{ name: "refs/heads/x", before: old, after: sha, force: true }]);
+  for (const body of [
+    { data: { updateRefs: [] } },
+    { data: { updateRefs: {} } },
+    { data: { updateRefs: { clientMutationId: 5 } } },
+    { data: { updateRefs: [] }, errors: { message: "stale" } },
+    { data: { updateRefs: { clientMutationId: null } }, errors: { message: "stale" } },
+    { data: { updateRefs: { clientMutationId: null } }, errors: "x" },
+    [],
+  ]) assert.equal((await swap(body)).ok, false, JSON.stringify(body));
+  assert.equal((await swap({ data: { updateRefs: { clientMutationId: "m" } }, errors: [] })).ok, true);
+  assert.equal((await swap({ data: { updateRefs: { clientMutationId: null } }, errors: null })).ok, true);
+});
+
+test("a stop or a default-branch change that lands after the first checks is caught before the write", async () => {
+  // The job stops while the request is being handled: active answers yes once, then no.
+  let asked = 0;
+  const { github, calls } = fake();
+  const once = (op: string) => run(op, ticket, { ref: "refs/heads/fix", branch: "fix", sha, expected: old }, github, async () => ++asked === 1);
+  for (const op of ["create", "update", "replace"]) {
+    asked = 0;
+    assert.equal((await once(op)).status, 403, op);
+  }
+  assert.equal(calls.length, 0, "nothing was written");
+  // The default branch moves between the lookup and the write.
+  let reads = 0;
+  const shifting = fake({ rest: async (method, path) => (method === "GET" ? { status: 200, json: { id: 42, node_id: "R_1", default_branch: ++reads === 1 ? "main" : "fix", full_name: "o/r" } } : (calls.push([path]), { status: 201, json: {} })) });
+  assert.equal((await broker("update", ticket, { branch: "fix", sha }, shifting.github)).status, 409);
+  assert.equal(calls.length, 0);
+  // A ticket whose time ran out while the request was in flight writes nothing either.
+  const lapsed = { ...ticket, exp: Math.floor(Date.now() / 1000) - 1 };
+  assert.equal((await broker("update", lapsed, { branch: "fix", sha }, github)).status, 403);
+  assert.equal(calls.length, 0);
 });

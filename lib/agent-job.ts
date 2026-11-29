@@ -1,5 +1,6 @@
 import { type NetworkPolicyRule, Sandbox } from "@vercel/sandbox";
 import { getVercelOidcToken } from "@vercel/oidc";
+import { getWorkflowMetadata } from "workflow";
 import { type Access, accessRules, type Allowed, mayAccess, PUSH_BRANCH } from "@/lib/access";
 import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
@@ -88,8 +89,8 @@ async function mainBranch(token: string, repo: string): Promise<string | undefin
   }
 }
 
-/** How long a job's broker ticket lasts after it began: the job's own limit and a short margin, which is also what lets a renewal rebuild the same ticket. The ticket also ends with the job (see lib/job-live.ts). */
-const TICKET_SECONDS = LIMITS.jobSeconds + 5 * 60;
+/** How long a job's broker ticket lasts after it began: the job's own limit and one minute, a deadline for writes that holds whatever the board or the run says, which is also what lets a renewal rebuild the same ticket. The ticket also ends with the job (see lib/job-live.ts). */
+const TICKET_SECONDS = LIMITS.jobSeconds + 60;
 
 /** The site's broker address, which the firewall opens for one job's ticket. Undefined if the site has none set up. */
 function brokerHost(): string | undefined {
@@ -112,7 +113,7 @@ function brokerUrl(allow: Allowed | undefined): string {
  * branch. A `changes` job sends commits through the API, and moves branches through the site's broker, which allows
  * branches other than main and never tags. Without a repository, a credential, or the broker's setup, it can't send code.
  */
-async function allowed(input: Job, token: string | undefined, grant: Grant | undefined, began: number): Promise<Allowed | undefined> {
+async function allowed(input: Job, status: string, token: string | undefined, grant: Grant | undefined, began: number): Promise<Allowed | undefined> {
   if (!grant) return undefined;
   if (!grant.repo || !token) return { ...grant, push: false };
   if (grant.level === "production") return { ...grant, push: true };
@@ -121,7 +122,7 @@ async function allowed(input: Job, token: string | undefined, grant: Grant | und
   const host = brokerHost();
   if (!main || !secret || !host) return { ...grant, push: false };
   if (!grant.repoId) return { ...grant, push: false };
-  const ticket = signTicket({ repo: grant.repo, repoId: grant.repoId, agent: input.agent, thread: input.thread, job: input.id, exp: began + TICKET_SECONDS }, secret);
+  const ticket = signTicket({ repo: grant.repo, repoId: grant.repoId, agent: input.agent, thread: input.thread, job: input.id, status, run: getWorkflowMetadata().workflowRunId, exp: began + TICKET_SECONDS }, secret);
   return { ...grant, push: false, branches: { main, broker: { host, ticket, bypass: process.env.VERCEL_AUTOMATION_BYPASS_SECRET?.trim() || undefined } } };
 }
 
@@ -242,7 +243,7 @@ export async function remember(input: Job, answer: string): Promise<void> {
   }
 }
 
-export async function launch(input: Job, memory: { notes: string } | null = null): Promise<{ ok: true } | { ok: false; reason: string }> {
+export async function launch(input: Job, status: string, memory: { notes: string } | null = null): Promise<{ ok: true } | { ok: false; reason: string }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
   if (agent.gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
@@ -267,7 +268,7 @@ export async function launch(input: Job, memory: { notes: string } | null = null
     return { ok: false, reason: error instanceof Error ? error.message : "I couldn't set up GitHub access, so I can't start." };
   }
   const access = bound.access;
-  const grant = await allowed(input, access.github, bound.grant, began);
+  const grant = await allowed(input, status, access.github, bound.grant, began);
   await sandbox.update({ networkPolicy: await network(agent, access, grant), timeout: LIMITS.idleSeconds * 1000 });
   await keepUp(sandbox);
   if (agent.key === "codex") {
@@ -300,7 +301,7 @@ echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 }
 
 /** `running`, `done`, or `lost` when the VM restarted under it. */
-export async function check(input: Job): Promise<string> {
+export async function check(input: Job, status: string): Promise<string> {
   const dir = folder(input);
   const agent = agentOf(input);
   const sandbox = await open(agent);
@@ -309,7 +310,7 @@ export async function check(input: Job): Promise<string> {
     const began = Number((await shell(sandbox, `cat ${dir}/began`)).out) || Math.floor(Date.now() / 1000);
     // If the approved repository can't be shown to be the same any more, nothing is renewed and the tokens run out.
     await accessFor(agent, input.grant)
-      .then(async ({ access, grant }) => sandbox.update({ networkPolicy: await network(agent, access, await allowed(input, access.github, grant, began)) }))
+      .then(async ({ access, grant }) => sandbox.update({ networkPolicy: await network(agent, access, await allowed(input, status, access.github, grant, began)) }))
       .then(() => shell(sandbox, `date +%s > ${dir}/renewed`))
       .catch(() => {});
   }

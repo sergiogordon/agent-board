@@ -56,37 +56,63 @@ export function checkApp(env: Env): void {
 const READ_REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.\.?$)[A-Za-z0-9_.-]{1,100}$/;
 
 /**
- * The repository names a read token is limited to, from the job or from `AGENT_READ_REPOS`. Unset means the whole
- * installation, which is what it is installed for. Set but malformed or empty throws: it never widens by being wrong.
+ * The repositories (`owner/name`) a read token is limited to, from the job or from `AGENT_READ_REPOS`. Undefined means
+ * the whole installation, which is what it is installed for, and only when the setting doesn't exist at all. Set but
+ * blank means no repositories. Set but malformed throws: it never widens by being wrong.
  */
-export function readNames(repos: string[] | undefined, env: Env): string[] {
-  const listed = repos ?? (env.AGENT_READ_REPOS === undefined || env.AGENT_READ_REPOS.trim() === "" ? undefined : env.AGENT_READ_REPOS.split(",").map((each) => each.trim()));
-  if (!listed) return [];
+export function readEntries(repos: string[] | undefined, env: Env): string[] | undefined {
+  if (repos === undefined && env.AGENT_READ_REPOS === undefined) return undefined;
+  if (repos === undefined && env.AGENT_READ_REPOS!.trim() === "") return [];
+  const listed = repos ?? env.AGENT_READ_REPOS!.split(",").map((each) => each.trim());
   if (listed.length === 0 || listed.some((each) => !READ_REPO.test(each))) throw new Error("The list of repositories agents may read is malformed; each must be owner/name");
-  return [...new Set(listed.map((each) => each.split("/")[1]))];
+  return [...new Set(listed.map((each) => each.toLowerCase()))];
 }
 
-/**
- * A token for one job. Undefined when the site has no GitHub credential for agents. Throws if the App is partly set up,
- * or set up and GitHub refuses to mint: a job must never quietly fall back to something broader. The stopgap
- * `AGENT_GITHUB_TOKEN` is used only when no App setting exists at all, and only for reading: it can't be narrowed to
- * one repository, so it is never used for a write. A write needs `repoIds`.
- */
-export async function githubToken(need: Need, env: Env = process.env, fetcher: Fetch = fetch): Promise<string | undefined> {
-  checkApp(env);
-  if (!hasApp(env)) return need.write ? undefined : env.AGENT_GITHUB_TOKEN?.replace(/\s+/g, "") || undefined;
-  if (need.write && !(need.repoIds?.length && need.repoIds.every((id) => /^[1-9][0-9]*$/.test(id)))) throw new Error("A write token needs the approved repository's id");
+type Mint = { permissions: Record<string, string>; repository_ids?: number[] };
+
+async function mint(env: Env, fetcher: Fetch, body: Mint): Promise<string> {
   const key = env.GITHUB_APP_PRIVATE_KEY!.replace(/\\n/g, "\n");
-  const scope = need.write ? { repository_ids: need.repoIds!.map(Number) } : readNames(need.repos, env).length ? { repositories: readNames(need.repos, env) } : {};
   const response = await fetcher(`https://api.github.com/app/installations/${encodeURIComponent(env.GITHUB_APP_INSTALLATION_ID!.trim())}/access_tokens`, {
     method: "POST",
     headers: { authorization: `Bearer ${appJwt(env.GITHUB_APP_ID!.trim(), key)}`, accept: "application/vnd.github+json", "content-type": "application/json" },
-    body: JSON.stringify({ permissions: permissionsFor(need.write), ...scope }),
+    body: JSON.stringify(body),
   });
   if (!response.ok) throw new Error(`GitHub wouldn't mint a token (${response.status})`);
   const token = (await response.json()).token;
   if (typeof token !== "string" || !token) throw new Error("GitHub's answer had no token");
   return token;
+}
+
+/**
+ * Each entry's permanent repository id, owner included, so a read token is limited to those repositories and a
+ * same-named repository under another owner never matches. The lookup uses a metadata-only token that stays here.
+ * Throws if an entry can't be found, or now lives under another name (renamed or moved).
+ */
+async function readIds(entries: string[], env: Env, fetcher: Fetch): Promise<number[]> {
+  const lookup = await mint(env, fetcher, { permissions: { metadata: "read" } });
+  const ids: number[] = [];
+  for (const entry of entries) {
+    const found = await canonicalRepo(entry, lookup, fetcher);
+    if (!found || found.name.toLowerCase() !== entry) throw new Error(`The repository ${entry} agents may read can't be verified (not found, renamed or moved)`);
+    ids.push(Number(found.id));
+  }
+  return [...new Set(ids)];
+}
+
+/**
+ * A token for one job. Undefined when the site has no GitHub credential for agents, or the read list is set but blank.
+ * Throws if the App is partly set up, or set up and GitHub refuses to mint: a job must never quietly fall back to
+ * something broader. The stopgap `AGENT_GITHUB_TOKEN` is used only when no App setting exists at all, and only for
+ * reading: it can't be narrowed to one repository, so it is never used for a write. A write needs `repoIds`.
+ */
+export async function githubToken(need: Need, env: Env = process.env, fetcher: Fetch = fetch): Promise<string | undefined> {
+  checkApp(env);
+  if (!hasApp(env)) return need.write ? undefined : env.AGENT_GITHUB_TOKEN?.replace(/\s+/g, "") || undefined;
+  if (need.write && !(need.repoIds?.length && need.repoIds.every((id) => /^[1-9][0-9]*$/.test(id)))) throw new Error("A write token needs the approved repository's id");
+  if (need.write) return mint(env, fetcher, { permissions: permissionsFor(need.write), repository_ids: need.repoIds!.map(Number) });
+  const entries = readEntries(need.repos, env);
+  if (entries && entries.length === 0) return undefined;
+  return mint(env, fetcher, { permissions: permissionsFor(undefined), ...(entries ? { repository_ids: await readIds(entries, env, fetcher) } : {}) });
 }
 
 /** The repository as GitHub knows it: its permanent id and current full name. Null if it can't be found. */
