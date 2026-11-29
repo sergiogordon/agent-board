@@ -37,8 +37,10 @@ export async function agentJob(input: Job) {
     }
 
     try {
+      // The ticket deadline comes from here, in the run, and is passed to every step: nothing in the sandbox can move it.
+      const began = Math.floor(Date.now() / 1000);
       const memory = await recall(input);
-      const launched = await launch(input, status, memory.notes);
+      const launched = await launch(input, status, began, memory.notes);
       if (!launched.ok) {
         await end(input, status, launched.reason, null);
         return { outcome: "not started" };
@@ -53,7 +55,7 @@ export async function agentJob(input: Job) {
         await sleep(pause * 1000);
         waited += pause;
         if (!stopped && (await stopping(input))) stopped = await halt(input);
-        state = await check(input, status);
+        state = await check(input, status, began);
       }
       const answer = await collect(input, state, stopped);
       await end(input, status, answer.note, answer.text, answer.full);
@@ -111,9 +113,9 @@ async function recall(input: Job): Promise<{ notes: { notes: string } | null; fa
   }
 }
 
-async function launch(input: Job, status: string, memory: { notes: string } | null) {
+async function launch(input: Job, status: string, began: number, memory: { notes: string } | null) {
   "use step";
-  return job.launch(input, status, memory);
+  return job.launch(input, status, began, memory);
 }
 
 /** Never fails the job: the answer is already on the board, which is the record. */
@@ -126,9 +128,9 @@ async function remember(input: Job, answer: string) {
   }
 }
 
-async function check(input: Job, status: string) {
+async function check(input: Job, status: string, began: number) {
   "use step";
-  return job.check(input, status);
+  return job.check(input, status, began);
 }
 
 async function halt(input: Job) {

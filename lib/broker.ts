@@ -75,11 +75,14 @@ async function current(ticket: Ticket, github: Github): Promise<Repo | Answer> {
  * request was being handled is caught here, so only the last instant between this check and GitHub remains.
  */
 async function recheck(ticket: Ticket, github: Github, active: (ticket: Ticket) => Promise<boolean>, seen: Repo): Promise<Answer | null> {
-  if (ticket.exp * 1000 <= Date.now()) return no(403, "This job's time is up, so its branch access is over.");
+  const over = () => ticket.exp * 1000 <= Date.now();
+  if (over()) return no(403, "This job's time is up, so its branch access is over.");
   if (!(await active(ticket))) return no(403, "This job has ended, so its branch access is over.");
   const now = await current(ticket, github);
   if ("status" in now) return now;
   if (now.main !== seen.main || now.repo !== seen.repo) return no(409, "The repository changed while this was being checked. Try again.");
+  // The lookups above can be slow: the clock is read again after them, as the last thing before the write is sent.
+  if (over()) return no(403, "This job's time is up, so its branch access is over.");
   return null;
 }
 
@@ -140,7 +143,8 @@ export function liveGithub(token: string, fetcher: typeof fetch = fetch): Github
       const bad = (error: string) => ({ ok: false, error });
       const plain = (value: unknown): value is Record<string, any> => typeof value === "object" && value !== null && !Array.isArray(value);
       if (!response.ok || !plain(json)) return bad("GitHub's answer couldn't be read, so the branch wasn't confirmed replaced.");
-      if (json.errors !== undefined && json.errors !== null) {
+      // A present `errors` field must be an empty array: null or any other shape is not a confirmation.
+      if (json.errors !== undefined) {
         if (!Array.isArray(json.errors)) return bad("GitHub's answer had a malformed error list, so the branch wasn't confirmed replaced.");
         if (json.errors.length) return bad(String(json.errors[0]?.message ?? "GitHub refused."));
       }

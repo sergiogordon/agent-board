@@ -243,7 +243,7 @@ export async function remember(input: Job, answer: string): Promise<void> {
   }
 }
 
-export async function launch(input: Job, status: string, memory: { notes: string } | null = null): Promise<{ ok: true } | { ok: false; reason: string }> {
+export async function launch(input: Job, status: string, began: number, memory: { notes: string } | null = null): Promise<{ ok: true } | { ok: false; reason: string }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
   if (agent.gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
@@ -260,7 +260,6 @@ export async function launch(input: Job, status: string, memory: { notes: string
   if ((await shell(sandbox, `test -e ${dir}/boot && echo started`)).out === "started") return { ok: true };
 
   // Brings the firewall and timeout up to date, including a sign-in replaced since the last job.
-  const began = Math.floor(Date.now() / 1000);
   let bound: Awaited<ReturnType<typeof accessFor>>;
   try {
     bound = await accessFor(agent, input.grant);
@@ -289,7 +288,7 @@ ${brokerUrl(grant) ? `export PUSH_BRANCH_BROKER=${brokerUrl(grant)}` : ""}
 ${command(agent, dir, work)}
 echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 `;
-  await shell(sandbox, `mkdir -p ${dir} ${work} ${HOME}/.codex ${HOME}/bin && chmod 700 ${HOME}/jobs ${HOME}/.codex && echo ${began} > ${dir}/began`);
+  await shell(sandbox, `mkdir -p ${dir} ${work} ${HOME}/.codex ${HOME}/bin && chmod 700 ${HOME}/jobs ${HOME}/.codex && echo ${Math.floor(Date.now() / 1000)} > ${dir}/began`);
   await sandbox.writeFiles([
     ...(agent.key === "codex" ? [{ path: `${HOME}/.codex/config.toml`, content: Buffer.from(CODEX_CONFIG) }] : []),
     ...(grant?.branches?.broker ? [{ path: PUSH_BRANCH, content: Buffer.from(PUSH_BRANCH_SCRIPT), mode: 0o755 }] : []),
@@ -301,13 +300,12 @@ echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 }
 
 /** `running`, `done`, or `lost` when the VM restarted under it. */
-export async function check(input: Job, status: string): Promise<string> {
+export async function check(input: Job, status: string, began: number): Promise<string> {
   const dir = folder(input);
   const agent = agentOf(input);
   const sandbox = await open(agent);
   // A gateway agent's Vercel identity and a GitHub App token last about an hour, so a long job renews them every few minutes.
   if ((agent.gateway || hasApp(process.env)) && (await shell(sandbox, renewalDue(dir))).out === "due") {
-    const began = Number((await shell(sandbox, `cat ${dir}/began`)).out) || Math.floor(Date.now() / 1000);
     // If the approved repository can't be shown to be the same any more, nothing is renewed and the tokens run out.
     await accessFor(agent, input.grant)
       .then(async ({ access, grant }) => sandbox.update({ networkPolicy: await network(agent, access, await allowed(input, status, access.github, grant, began)) }))

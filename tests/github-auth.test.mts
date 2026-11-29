@@ -115,3 +115,10 @@ test("a repository is known by its permanent id and current name", async () => {
   assert.deepEqual(await canonicalRepo("acme/old-name", "t", found), { id: "42", name: "Acme/App" });
   assert.equal(await canonicalRepo("acme/none", "t", async () => new Response("{}", { status: 404 })), null);
 });
+
+test("the stopgap token is never used once a read list is configured, even a blank one", async () => {
+  const legacy = { AGENT_GITHUB_TOKEN: "ghp_broad" };
+  assert.equal(await githubToken({}, legacy), "ghp_broad");
+  for (const list of ["", "  ", "o/a"]) assert.equal(await githubToken({}, { ...legacy, AGENT_READ_REPOS: list }), undefined, JSON.stringify(list));
+  assert.equal(await githubToken({ repos: ["o/a"] }, legacy), undefined, "a job's own read list can't be enforced either");
+});

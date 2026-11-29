@@ -156,10 +156,11 @@ test("the real adapter rejects a payload that is an array, an empty shape, or be
     { data: { updateRefs: [] }, errors: { message: "stale" } },
     { data: { updateRefs: { clientMutationId: null } }, errors: { message: "stale" } },
     { data: { updateRefs: { clientMutationId: null } }, errors: "x" },
+    { data: { updateRefs: { clientMutationId: null } }, errors: null },
     [],
   ]) assert.equal((await swap(body)).ok, false, JSON.stringify(body));
   assert.equal((await swap({ data: { updateRefs: { clientMutationId: "m" } }, errors: [] })).ok, true);
-  assert.equal((await swap({ data: { updateRefs: { clientMutationId: null } }, errors: null })).ok, true);
+  assert.equal((await swap({ data: { updateRefs: { clientMutationId: null } }, errors: null })).ok, false, "a present errors field must be an empty array");
 });
 
 test("a stop or a default-branch change that lands after the first checks is caught before the write", async () => {
@@ -181,4 +182,15 @@ test("a stop or a default-branch change that lands after the first checks is cau
   const lapsed = { ...ticket, exp: Math.floor(Date.now() / 1000) - 1 };
   assert.equal((await broker("update", lapsed, { branch: "fix", sha }, github)).status, 403);
   assert.equal(calls.length, 0);
+});
+
+test("the clock is read again after the slow lookups, right before the write", async () => {
+  const soon = { ...ticket, exp: Math.floor(Date.now() / 1000) + 1 };
+  const { github, calls } = fake({ rest: async (method, path) => {
+    if (method !== "GET") return calls.push([path]), { status: 201, json: {} };
+    await new Promise((done) => setTimeout(done, 1200)); // a lookup slow enough to outlast the ticket
+    return { status: 200, json: { id: 42, node_id: "R_1", default_branch: "main", full_name: "o/r" } };
+  } });
+  assert.equal((await broker("update", soon, { branch: "fix", sha }, github)).status, 403);
+  assert.equal(calls.length, 0, "nothing was written");
 });

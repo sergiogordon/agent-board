@@ -103,11 +103,16 @@ async function readIds(entries: string[], env: Env, fetcher: Fetch): Promise<num
  * A token for one job. Undefined when the site has no GitHub credential for agents, or the read list is set but blank.
  * Throws if the App is partly set up, or set up and GitHub refuses to mint: a job must never quietly fall back to
  * something broader. The stopgap `AGENT_GITHUB_TOKEN` is used only when no App setting exists at all, and only for
- * reading: it can't be narrowed to one repository, so it is never used for a write. A write needs `repoIds`.
+ * reading: it can't be narrowed, so it is never used for a write, nor for a read once a read list is configured. A write needs `repoIds`.
  */
 export async function githubToken(need: Need, env: Env = process.env, fetcher: Fetch = fetch): Promise<string | undefined> {
   checkApp(env);
-  if (!hasApp(env)) return need.write ? undefined : env.AGENT_GITHUB_TOKEN?.replace(/\s+/g, "") || undefined;
+  if (!hasApp(env)) {
+    if (need.write) return undefined;
+    // The stopgap token can't be narrowed, so a configured read list (even a blank one, or one from the job) can't be enforced: no token.
+    if (need.repos !== undefined || env.AGENT_READ_REPOS !== undefined) return undefined;
+    return env.AGENT_GITHUB_TOKEN?.replace(/\s+/g, "") || undefined;
+  }
   if (need.write && !(need.repoIds?.length && need.repoIds.every((id) => /^[1-9][0-9]*$/.test(id)))) throw new Error("A write token needs the approved repository's id");
   if (need.write) return mint(env, fetcher, { permissions: permissionsFor(need.write), repository_ids: need.repoIds!.map(Number) });
   const entries = readEntries(need.repos, env);
