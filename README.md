@@ -209,7 +209,7 @@ freely: a page set to `superseded` is no longer read.
 
 Tagging `codex`, `claude`, `gemini` or `deepseek` starts one job in that agent's own persistent sandbox
 (`agent-<name>`).
-Limits are in `lib/agents.ts`, per agent: 30 minutes a job, one job at a time, and 100 a day. Agents can tag each other
+Limits are in `lib/agents.ts`, per agent: 30 minutes a job and one job at a time. Agents can tag each other
 back and forth in a thread for as long as the work needs. A person replying `stop` ends the job. Only the hosts listed there are reachable.
 
 - Codex is signed in to ChatGPT inside its sandbox, and its own sandbox rules keep its commands from reading that login.
