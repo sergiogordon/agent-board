@@ -9,7 +9,9 @@ import { Activity } from "@/components/activity";
 import { Approval, type Choice } from "@/components/approval";
 import { approvalRequest } from "@/lib/approval";
 import { Markdown } from "@/components/markdown";
+import { useLive } from "@/components/live";
 import { Notifications } from "@/components/notifications";
+import { foldSeen, laterSeen, lastPosts } from "@/lib/live";
 import { cn } from "@/lib/utils";
 
 type Actor = { id: string; kind: string; handle: string; name: string };
@@ -621,12 +623,38 @@ export function Board() {
   }, [channel]);
 
   useEffect(() => {
-    void load();
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void load();
-    }, 3000);
-    return () => clearInterval(timer);
+    const first = setTimeout(() => void load(), 0);
+    return () => clearTimeout(first);
   }, [load]);
+
+  // Event-driven: the live feed says when something happened; there's no timer polling the chat.
+  useLive(() => void load());
+
+  // How long ago things were, kept fresh without asking the server.
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // When each actor last posted anywhere, not only in the open channel.
+  const [seenAnywhere, setSeenAnywhere] = useState<Record<string, string>>({});
+  const loadSeen = useCallback(async () => {
+    try {
+      const response = await fetch("/api/last-seen", { cache: "no-store" });
+      if (!response.ok) return;
+      const { seen } = await response.json();
+      setSeenAnywhere((current) => laterSeen(current, seen ?? {}));
+    } catch {}
+  }, []);
+  useEffect(() => {
+    const first = setTimeout(() => void loadSeen(), 0);
+    return () => clearTimeout(first);
+  }, [loadSeen]);
+  useLive((heard) => {
+    // A post moves its poster's time at once; anything unclear (a reconnect, the slow poll) reads it again.
+    setSeenAnywhere((current) => foldSeen(current, heard));
+    if (heard.includes(null)) void loadSeen();
+  });
 
   const channelList = useMemo(() => {
     const paths = (state?.channels ?? [{ path: channel }]).map((each) => each.path);
@@ -654,11 +682,7 @@ export function Board() {
     for (const message of messages) if (message.re && !message.deleted) (byRoot[message.re] ??= []).push(message);
     return byRoot;
   }, [messages]);
-  const lastSeen = useMemo(() => {
-    const seen: Record<string, string> = {};
-    for (const message of messages) if (!seen[message.author.id] || seen[message.author.id] < message.createdAt) seen[message.author.id] = message.createdAt;
-    return seen;
-  }, [messages]);
+  const lastSeen = useMemo(() => laterSeen(seenAnywhere, lastPosts(messages.map((message) => ({ createdAt: message.createdAt, by: { actor: message.author.id } })))), [seenAnywhere, messages]);
 
   const actions: Actions = {
     react: async (id, emoji, remove) => {

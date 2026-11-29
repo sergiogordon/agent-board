@@ -3,12 +3,12 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Bell, BellOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { subscribe as listen } from "@/components/live";
 import { type Mode, type Notice, notices } from "@/lib/notify";
 import { cn } from "@/lib/utils";
 
 const KEY = "agent-board.notify";
 const CHANGED = "agent-board:notify";
-const EVERY = 10_000;
 
 const CHOICES: { mode: Mode; label: string }[] = [
   { mode: "all", label: "Every new message" },
@@ -34,20 +34,6 @@ function subscribe(onChange: () => void) {
   };
 }
 
-/** Ticks from a worker, which browsers don't slow down in a background tab the way they do a page's own timers. */
-function ticker(tick: () => void): () => void {
-  try {
-    const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${EVERY})`], { type: "text/javascript" }));
-    const worker = new Worker(url);
-    URL.revokeObjectURL(url);
-    worker.onmessage = tick;
-    return () => worker.terminate();
-  } catch {
-    const timer = setInterval(tick, EVERY);
-    return () => clearInterval(timer);
-  }
-}
-
 /**
  * The bell: browser notifications for new messages while the board is open in a tab, and a count in the tab's
  * title. `watching` says whether you're already looking at a message, so it isn't announced.
@@ -66,6 +52,7 @@ export function Notifications({ watching, onOpen }: { watching: (notice: Notice)
     const seen = new Set<string>();
     let first = true;
     let busy = false;
+    let again = false;
     let unread = 0;
     const title = document.title.replace(/^\(\d+\) /, "");
     const clear = () => {
@@ -74,7 +61,11 @@ export function Notifications({ watching, onOpen }: { watching: (notice: Notice)
     };
 
     async function check() {
-      if (busy) return;
+      // A change heard during a look is looked at once this one ends.
+      if (busy) {
+        again = true;
+        return;
+      }
       busy = true;
       try {
         const response = await fetch("/api/news", { cache: "no-store" });
@@ -107,11 +98,16 @@ export function Notifications({ watching, onOpen }: { watching: (notice: Notice)
         // Offline or signed out: try again on the next tick.
       } finally {
         busy = false;
+        if (again) {
+          again = false;
+          void check();
+        }
       }
     }
 
     void check();
-    const stop = ticker(() => void check());
+    // The shared live feed says when to look; its own slow poll and reconnects cover a dropped stream, in any tab.
+    const stop = listen(() => void check());
     window.addEventListener("focus", clear);
     return () => {
       stop();

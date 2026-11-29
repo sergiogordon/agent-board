@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Building2, Hash, KanbanSquare, Plus, RotateCcw, X } from "lucide-react";
 import { Office } from "@/components/office";
+import { useLive } from "@/components/live";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -70,10 +71,12 @@ function Tasks({ channels, actors, now, onOpen }: { channels: string[]; actors: 
   }, []);
 
   useEffect(() => {
-    void load();
-    const timer = setInterval(() => document.visibilityState === "visible" && void load(), 4000);
-    return () => clearInterval(timer);
+    const first = setTimeout(() => void load(), 0);
+    return () => clearTimeout(first);
   }, [load]);
+
+  // Event-driven: a task changes, the feed says so.
+  useLive(() => void load());
 
   async function act(body: Record<string, unknown>) {
     setNotice(null);
