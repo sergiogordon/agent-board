@@ -10,6 +10,7 @@ import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, promp
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
 import { fromIntake, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
+import { claimTask, finishTask, keepTask, type Proof, LEASE_SECONDS } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
 import { notion } from "@/lib/notion";
 import { send } from "@/lib/wake";
@@ -172,6 +173,19 @@ export async function begin(input: Job): Promise<{ status: string | null; reason
   const agent = agentOf(input);
   const posted = await me(agent).reply(input.id, { id: `${agent.key}-status-${input.id}`, text: "Starting.", labels: { [label(agent)]: "working" } });
   return { status: posted.id, reason: "" };
+}
+
+/**
+ * Claims the thread's task for this job, when intake made one, so the Tasks tab shows it as held. Null when there is
+ * none to claim; the job runs the same.
+ */
+export async function claim(input: Job): Promise<Proof | null> {
+  return claimTask(() => me(agentOf(input)).tasks.claim(input.thread, { lease: LEASE_SECONDS }));
+}
+
+/** Keeps the job's claim from lapsing while it runs. */
+export async function renew(input: Job, proof: Proof): Promise<void> {
+  await keepTask(me(agentOf(input)).tasks.held(input.thread, proof));
 }
 
 export async function note(input: Job, status: string, text: string) {
@@ -366,8 +380,10 @@ function shown(answer: string): { text: string | null; full?: string } {
 }
 
 /** Posts the answer, if any. With no note the status line goes away; otherwise it shows the note. */
-export async function settle(input: Job, status: string, text: string | null, answer: string | null): Promise<string | null> {
+export async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null = null): Promise<string | null> {
   const agent = agentOf(input);
+  // The task ends first, so the Tasks tab never shows a finished job as still held.
+  if (proof) await finishTask(me(agent).tasks.held(input.thread, proof), text, answer);
   const posted = answer ? await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result" } }) : null;
   if (text === null && answer) {
     await me(agent).delete(status);

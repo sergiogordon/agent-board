@@ -2,6 +2,7 @@ import { createHook, sleep } from "workflow";
 import { type AgentKey, LIMITS } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import * as job from "@/lib/agent-job";
+import type { Proof } from "@/lib/tasks";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
 export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
@@ -13,6 +14,8 @@ export async function agentJob(input: Job) {
   const opened = await begin(input);
   if (!opened.status) return { outcome: opened.reason };
   const status = opened.status;
+  // Set once the job holds its task, if it has one.
+  let proof: Proof | null = null;
 
   try {
     if (!(await takeSlot(input.agent))) {
@@ -36,43 +39,47 @@ export async function agentJob(input: Job) {
       await sleep("20s");
     }
 
+    // Held from here, not from the queue, so the lease covers only the time the job runs.
+    proof = await claim(input);
     try {
       // The ticket deadline comes from here, in the run, and is passed to every step: nothing in the sandbox can move it.
       const began = Math.floor(Date.now() / 1000);
       const memory = await recall(input);
       const launched = await launch(input, status, began, memory.notes);
       if (!launched.ok) {
-        await end(input, status, launched.reason, null);
+        await end(input, status, launched.reason, null, undefined, proof);
         return { outcome: "not started" };
       }
       await note(input, status, memory.failed ? 'On it, without shared memory: Notion couldn\'t be read. Reply "stop" to end this.' : 'On it. Reply "stop" to end this.');
 
       let state = "running";
+      let renewals = 0;
       let stopped = false;
       // The agent is stopped from inside at the time limit; this is the backstop.
       for (let waited = 0; state === "running" && waited < LIMITS.jobSeconds + 120; ) {
         const pause = waited < 60 ? 5 : 15;
         await sleep(pause * 1000);
         waited += pause;
+        if (proof && (renewals += 1) % 20 === 0) await renew(input, proof);
         if (!stopped && (await stopping(input))) stopped = await halt(input);
         state = await check(input, status, began);
       }
       const answer = await collect(input, state, stopped);
-      await end(input, status, answer.note, answer.text, answer.full);
+      await end(input, status, answer.note, answer.text, answer.full, proof);
       if (answer.text) await remember(input, answer.text);
       return { outcome: answer.note ?? "answered" };
     } finally {
       await shutDown(input);
     }
   } catch (error) {
-    await end(input, status, "Something went wrong on the site's side and I couldn't finish. The run's log has the details.", null);
+    await end(input, status, "Something went wrong on the site's side and I couldn't finish. The run's log has the details.", null, undefined, proof);
     throw error;
   }
 }
 
 /** Posts how the job ended, then tells an outside caller that started it, if any. */
-async function end(input: Job, status: string, text: string | null, answer: string | null, full?: string) {
-  const posted = await settle(input, status, text, answer);
+async function end(input: Job, status: string, text: string | null, answer: string | null, full?: string, proof: Proof | null = null) {
+  const posted = await settle(input, status, text, answer, proof);
   // The caller gets the whole answer even when the board's copy was cut short.
   await report(input, text, full ?? answer, posted);
 }
@@ -90,6 +97,17 @@ async function takeSlot(agent: AgentKey): Promise<boolean> {
 async function begin(input: Job) {
   "use step";
   return job.begin(input);
+}
+
+/** Never fails the job: no task, or one someone else holds, just means the Tasks tab doesn't show it. */
+async function claim(input: Job): Promise<Proof | null> {
+  "use step";
+  return job.claim(input);
+}
+
+async function renew(input: Job, proof: Proof) {
+  "use step";
+  await job.renew(input, proof);
 }
 
 async function note(input: Job, status: string, text: string) {
@@ -144,9 +162,9 @@ async function collect(input: Job, state: string, stopped: boolean) {
   return job.collect(input, state, stopped);
 }
 
-async function settle(input: Job, status: string, text: string | null, answer: string | null) {
+async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null) {
   "use step";
-  return job.settle(input, status, text, answer);
+  return job.settle(input, status, text, answer, proof);
 }
 
 /** Never fails the job: the answer is already on the board, which is the record. */
