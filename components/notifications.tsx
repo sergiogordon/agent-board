@@ -53,6 +53,8 @@ export function Notifications({ watching, onOpen }: { watching: (notice: Notice)
     let first = true;
     let busy = false;
     let again = false;
+    // Set when the mode changes or the component goes: a look still in flight then does nothing with its answer.
+    const gone = new AbortController();
     let unread = 0;
     const title = document.title.replace(/^\(\d+\) /, "");
     const clear = () => {
@@ -68,9 +70,10 @@ export function Notifications({ watching, onOpen }: { watching: (notice: Notice)
       }
       busy = true;
       try {
-        const response = await fetch("/api/news", { cache: "no-store" });
+        const response = await fetch("/api/news", { cache: "no-store", signal: gone.signal });
         if (!response.ok) return;
         const data = await response.json();
+        if (gone.signal.aborted) return;
         const found = notices(data.messages, seen, data.me, data.names, mode);
         // The first look only learns what's already there.
         if (first) {
@@ -98,7 +101,7 @@ export function Notifications({ watching, onOpen }: { watching: (notice: Notice)
         // Offline or signed out: try again on the next tick.
       } finally {
         busy = false;
-        if (again) {
+        if (again && !gone.signal.aborted) {
           again = false;
           void check();
         }
@@ -110,6 +113,7 @@ export function Notifications({ watching, onOpen }: { watching: (notice: Notice)
     const stop = listen(() => void check());
     window.addEventListener("focus", clear);
     return () => {
+      gone.abort();
       stop();
       window.removeEventListener("focus", clear);
       clear();

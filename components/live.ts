@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { type Change, FALLBACK_MS } from "@/lib/live";
+import { type Change, FALLBACK_MS, HEALTHY_MS, reconnectDelay } from "@/lib/live";
 
 /** What a listener is told: a change from the board, or null for "look again" (reconnected, tab visible, slow poll). */
 export type Heard = Change | null;
@@ -10,7 +10,6 @@ type Listener = (heard: Heard) => void;
 const listeners = new Set<Listener>();
 let source: EventSource | null = null;
 let poll: ReturnType<typeof setInterval> | undefined;
-let opened = 0;
 
 function tell(heard: Heard) {
   for (const listener of listeners) listener(heard);
@@ -20,18 +19,38 @@ function visible() {
   if (document.visibilityState === "visible") tell(null);
 }
 
+let retry: ReturnType<typeof setTimeout> | undefined;
+let failures = 0;
+
 function connect() {
-  source = new EventSource("/api/live");
-  source.addEventListener("change", (event) => {
+  const mine = new EventSource("/api/live");
+  source = mine;
+  let since = 0;
+  mine.addEventListener("change", (event) => {
     try {
       tell(JSON.parse((event as MessageEvent<string>).data) as Change);
     } catch {}
   });
-  // After a reconnect, events may have been missed: everyone looks again. The first open has nothing to catch up on.
-  source.onopen = () => {
-    opened += 1;
-    if (opened > 1) tell(null);
+  // Everyone looks again on every open, the first too: an event between the page's first snapshot and the
+  // subscription would otherwise be missed.
+  mine.onopen = () => {
+    since = Date.now();
+    tell(null);
   };
+  // The browser's own reconnect has a fixed pace, so it is replaced: a stream that ran its time comes back after a
+  // short random wait, and one that failed backs off, up to 30 seconds.
+  mine.onerror = () => {
+    mine.close();
+    if (source !== mine) return;
+    failures = since && Date.now() - since >= HEALTHY_MS ? 0 : failures + 1;
+    retry = setTimeout(() => {
+      if (source === mine) connect();
+    }, reconnectDelay(failures, Math.random()));
+  };
+}
+
+function start() {
+  connect();
   // The one slow poll, only while the tab is showing: the stream does the work.
   poll = setInterval(visible, FALLBACK_MS);
   document.addEventListener("visibilitychange", visible);
@@ -40,7 +59,8 @@ function connect() {
 function disconnect() {
   source?.close();
   source = null;
-  opened = 0;
+  failures = 0;
+  clearTimeout(retry);
   clearInterval(poll);
   document.removeEventListener("visibilitychange", visible);
 }
@@ -48,7 +68,7 @@ function disconnect() {
 /** Listens to the one shared live feed, which is open while anything listens. Returns how to stop. */
 export function subscribe(listener: Listener): () => void {
   listeners.add(listener);
-  if (listeners.size === 1) connect();
+  if (listeners.size === 1) start();
   return () => {
     listeners.delete(listener);
     if (listeners.size === 0) disconnect();

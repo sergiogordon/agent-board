@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Building2, Hash, KanbanSquare, Plus, RotateCcw, X } from "lucide-react";
 import { Office } from "@/components/office";
 import { useLive } from "@/components/live";
@@ -58,14 +58,19 @@ function Tasks({ channels, actors, now, onOpen }: { channels: string[]; actors: 
   const [channel, setChannel] = useState(channels.includes("general") ? "general" : (channels[0] ?? "general"));
   const [filter, setFilter] = useState<string>("all");
 
+  // Only the newest look's answer is used, so a slow older one can't overwrite it.
+  const looks = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++looks.current;
     try {
       const response = await fetch("/api/tasks", { cache: "no-store" });
       const data = await response.json();
+      if (mine !== looks.current) return;
       if (!response.ok) throw new Error(data.error ?? "Couldn't load tasks");
       setTasks(data.tasks);
       setError(null);
     } catch (failure) {
+      if (mine !== looks.current) return;
       setError(failure instanceof Error ? failure.message : "Couldn't load tasks");
     }
   }, []);

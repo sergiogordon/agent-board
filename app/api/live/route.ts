@@ -13,32 +13,43 @@ export async function GET(request: Request) {
   // Read at request time, never while the site is built.
   await connection();
   const stop = new AbortController();
-  request.signal.addEventListener("abort", () => stop.abort());
   const encoder = new TextEncoder();
   let ping: ReturnType<typeof setInterval> | undefined;
   let limit: ReturnType<typeof setTimeout> | undefined;
+  let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let closed = false;
+
+  // The one way out, for the browser leaving, the stream being cancelled, a failed write, the feed ending and the
+  // time limit. Safe to call any number of times.
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(ping);
+    clearTimeout(limit);
+    request.signal.removeEventListener("abort", cleanup);
+    stop.abort();
+    try {
+      controller?.close();
+    } catch {}
+  };
+  const send = (text: string) => {
+    if (closed) return;
+    try {
+      controller?.enqueue(encoder.encode(text));
+    } catch {
+      cleanup();
+    }
+  };
 
   try {
     const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const send = (text: string) => {
-          try {
-            controller.enqueue(encoder.encode(text));
-          } catch {
-            stop.abort();
-          }
-        };
-        const close = () => {
-          clearInterval(ping);
-          clearTimeout(limit);
-          stop.abort();
-          try {
-            controller.close();
-          } catch {}
-        };
+      start(opened) {
+        controller = opened;
+        if (request.signal.aborted) return cleanup();
+        request.signal.addEventListener("abort", cleanup);
         send(": connected\n\n");
         ping = setInterval(() => send(": ping\n\n"), PING_MS);
-        limit = setTimeout(close, LIVE_SECONDS * 1000);
+        limit = setTimeout(cleanup, LIVE_SECONDS * 1000);
         void (async () => {
           try {
             for await (const event of team.events({}, { signal: stop.signal })) {
@@ -48,18 +59,15 @@ export async function GET(request: Request) {
           } catch {
             // The feed dropped: closing makes the browser reconnect and catch up with a refresh.
           } finally {
-            close();
+            cleanup();
           }
         })();
       },
-      cancel() {
-        clearInterval(ping);
-        clearTimeout(limit);
-        stop.abort();
-      },
+      cancel: cleanup,
     });
     return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store, no-transform", connection: "keep-alive", "x-accel-buffering": "no" } });
   } catch (error) {
+    cleanup();
     return fail(error);
   }
 }

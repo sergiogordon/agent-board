@@ -2,7 +2,7 @@ import { createHook, sleep } from "workflow";
 import { type AgentKey, LIMITS } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import * as job from "@/lib/agent-job";
-import type { Proof } from "@/lib/tasks";
+import { type Kept, type Proof, RENEW_EVERY_MS } from "@/lib/tasks";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
 export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
@@ -47,25 +47,36 @@ export async function agentJob(input: Job) {
       const memory = await recall(input);
       const launched = await launch(input, status, began, memory.notes);
       if (!launched.ok) {
-        await end(input, status, launched.reason, null, undefined, proof);
+        const settling = proof;
+        proof = null;
+        await end(input, status, launched.reason, null, undefined, settling);
         return { outcome: "not started" };
       }
       await note(input, status, memory.failed ? 'On it, without shared memory: Notion couldn\'t be read. Reply "stop" to end this.' : 'On it. Reply "stop" to end this.');
 
       let state = "running";
-      let renewals = 0;
+      // Renewed by elapsed time, until the board says the claim is over.
+      let renewed = Date.now();
       let stopped = false;
       // The agent is stopped from inside at the time limit; this is the backstop.
       for (let waited = 0; state === "running" && waited < LIMITS.jobSeconds + 120; ) {
         const pause = waited < 60 ? 5 : 15;
         await sleep(pause * 1000);
         waited += pause;
-        if (proof && (renewals += 1) % 20 === 0) await renew(input, proof);
+        if (proof && Date.now() - renewed >= RENEW_EVERY_MS) {
+          renewed = Date.now();
+          const kept = await renew(input, proof);
+          if (kept.ok) proof = { ...proof, until: kept.until ?? proof.until };
+          else if (kept.lost) proof = null; // the board ended the claim: stop renewing, and nothing is left to settle
+        }
         if (!stopped && (await stopping(input))) stopped = await halt(input);
         state = await check(input, status, began);
       }
       const answer = await collect(input, state, stopped);
-      await end(input, status, answer.note, answer.text, answer.full, proof);
+      // The task is settled once: a later failure in this run must not write a second terminal state.
+      const settling = proof;
+      proof = null;
+      await end(input, status, answer.note, answer.text, answer.full, settling);
       if (answer.text) await remember(input, answer.text);
       return { outcome: answer.note ?? "answered" };
     } finally {
@@ -105,9 +116,9 @@ async function claim(input: Job): Promise<Proof | null> {
   return job.claim(input);
 }
 
-async function renew(input: Job, proof: Proof) {
+async function renew(input: Job, proof: Proof): Promise<Kept> {
   "use step";
-  await job.renew(input, proof);
+  return job.renew(input, proof);
 }
 
 async function note(input: Job, status: string, text: string) {

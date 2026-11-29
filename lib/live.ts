@@ -61,3 +61,34 @@ export function laterSeen(a: Record<string, string>, b: Record<string, string>):
   for (const [actor, at] of Object.entries(b)) if (!merged[actor] || merged[actor] < at) merged[actor] = at;
   return merged;
 }
+
+/** How many channels the last-seen read looks at at once. */
+export const SEEN_PARALLEL = 8;
+
+/** Maps `items` with at most `limit` calls running at once, keeping the order of the results. */
+export async function mapLimit<T, R>(items: T[], limit: number, call: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const at = next++;
+      results[at] = await call(items[at]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
+/** A stream that ended after a full run of this many ms was ended on purpose (the time limit), not by a fault. */
+export const HEALTHY_MS = 10_000;
+
+/**
+ * How long before the browser connects again. After a planned end (the stream ran its time) a short random wait, so
+ * tabs the server closed together don't return together. After errors, exponential from 1s and capped at 30s, with
+ * jitter, so a board that is down isn't hammered. `random` is 0 to 1.
+ */
+export function reconnectDelay(failures: number, random: number): number {
+  if (failures <= 0) return Math.round(random * 2000);
+  const base = Math.min(30_000, 1000 * 2 ** (failures - 1));
+  return Math.round(base / 2 + (random * base) / 2);
+}

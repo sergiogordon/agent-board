@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { changeOf, foldSeen, frame, laterSeen, lastPosts } from "../lib/live.ts";
+import { changeOf, foldSeen, frame, laterSeen, lastPosts, mapLimit, reconnectDelay } from "../lib/live.ts";
 
 const post = (actor: string, at: string, channel = "inbox") => ({ type: "message.posted", createdAt: at, message: { channel, by: { actor } } });
 
@@ -35,4 +35,25 @@ test("a live post moves its poster forward, never back, and other changes move n
 
 test("the later of two maps wins per actor", () => {
   assert.deepEqual(laterSeen({ a: "2", b: "1" }, { a: "1", c: "3" }), { a: "2", b: "1", c: "3" });
+});
+
+test("mapLimit never runs more than the limit at once and keeps the order", async () => {
+  let running = 0;
+  let peak = 0;
+  const out = await mapLimit([1, 2, 3, 4, 5, 6, 7], 3, async (n) => {
+    peak = Math.max(peak, ++running);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    running -= 1;
+    return n * 2;
+  });
+  assert.deepEqual(out, [2, 4, 6, 8, 10, 12, 14]);
+  assert.equal(peak, 3);
+  assert.deepEqual(await mapLimit([], 8, async (n) => n), []);
+});
+
+test("reconnecting waits a short random time after a planned end, and backs off to a cap after errors", () => {
+  assert.ok(reconnectDelay(0, 0) === 0 && reconnectDelay(0, 1) === 2000);
+  assert.ok(reconnectDelay(1, 0) >= 500 && reconnectDelay(1, 1) <= 1000);
+  assert.ok(reconnectDelay(3, 0.5) > reconnectDelay(1, 0.5));
+  for (const n of [6, 10, 50]) assert.ok(reconnectDelay(n, 1) <= 30_000 && reconnectDelay(n, 0) >= 15_000);
 });

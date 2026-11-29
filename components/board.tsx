@@ -609,20 +609,28 @@ export function Board() {
     } catch {}
   }, []);
 
+  // Each look takes a number; only the newest one's answer is used, so a slow answer (or one for the channel
+  // just left) never overwrites a newer one.
+  const looks = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++looks.current;
     try {
       const response = await fetch(`/api/state?channel=${encodeURIComponent(channel)}`, { cache: "no-store" });
       const data = await response.json();
+      if (mine !== looks.current) return;
       if (!response.ok) throw new Error(data.error ?? "Couldn't reach the board");
       setState(data);
       setError(null);
     } catch (failure) {
+      if (mine !== looks.current) return;
       setError(failure instanceof Error ? failure.message : "Couldn't reach the board");
     }
     setNow(Date.now());
   }, [channel]);
 
   useEffect(() => {
+    // Looks begun for another channel are out of date from here.
+    looks.current += 1;
     const first = setTimeout(() => void load(), 0);
     return () => clearTimeout(first);
   }, [load]);
