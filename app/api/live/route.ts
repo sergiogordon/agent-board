@@ -1,7 +1,7 @@
+import { connection } from "next/server";
 import { fail, team } from "@/lib/board";
 import { changeOf, frame, LIVE_SECONDS, PING_MS } from "@/lib/live";
 
-export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
 /**
@@ -10,6 +10,8 @@ export const maxDuration = 300;
  * from it instead of polling. It closes after LIVE_SECONDS and the browser reconnects.
  */
 export async function GET(request: Request) {
+  // Read at request time, never while the site is built.
+  await connection();
   const stop = new AbortController();
   request.signal.addEventListener("abort", () => stop.abort());
   const encoder = new TextEncoder();
