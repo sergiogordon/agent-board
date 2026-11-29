@@ -8,7 +8,8 @@ import { signTicket } from "@/lib/broker";
 import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
-import { approvalLink } from "@/lib/approvals";
+import { agentOf as resultOf, approvalLink } from "@/lib/approvals";
+import { type Attached, collectCommand, intakeActor, postWithFiles, readCollected, ready, servable } from "@/lib/attach";
 import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
 import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
@@ -307,7 +308,7 @@ ${brokerUrl(grant) ? `export PUSH_BRANCH_BROKER=${brokerUrl(grant)}` : ""}
 ${command(agent, dir, work)}
 echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 `;
-  await shell(sandbox, `mkdir -p ${dir} ${work} ${HOME}/.codex ${HOME}/bin && chmod 700 ${HOME}/jobs ${HOME}/.codex && echo ${Math.floor(Date.now() / 1000)} > ${dir}/began`);
+  await shell(sandbox, `rm -rf ${work}/out && mkdir -p ${dir} ${work}/out ${HOME}/.codex ${HOME}/bin && chmod 700 ${HOME}/jobs ${HOME}/.codex && echo ${Math.floor(Date.now() / 1000)} > ${dir}/began`);
   await sandbox.writeFiles([
     ...(agent.key === "codex" ? [{ path: `${HOME}/.codex/config.toml`, content: Buffer.from(CODEX_CONFIG) }] : []),
     ...(grant?.branches?.broker ? [{ path: PUSH_BRANCH, content: Buffer.from(PUSH_BRANCH_SCRIPT), mode: 0o755 }] : []),
@@ -345,7 +346,43 @@ export async function halt(input: Job) {
   await shell(await open(agentOf(input)), `pkill -TERM -P "$(cat ${folder(input)}/pid)"; true`);
 }
 
-export async function collect(input: Job, state: string, stopped: boolean): Promise<{ note: string | null; text: string | null; full?: string }> {
+/** How long collecting and uploading a job's files may take in all, so they can never hold up the answer. */
+const ATTACH_SECONDS = 90;
+
+/**
+ * The files this job wrote under the thread's out/ folder (emptied when the job started), read safely, cleared of
+ * sign-ins and uploaded to the board. Runs while the sandbox is up. Never throws, and never takes longer than
+ * ATTACH_SECONDS: a failure or a stall gives fewer files, and the answer goes out regardless.
+ */
+async function attach(input: Job, sandbox: Sandbox, secrets: string[]): Promise<Attached> {
+  const attached: Attached = { files: [], skipped: [] };
+  let open = true;
+  const work = (async () => {
+    const run = await sandbox.runCommand({ cmd: "bash", args: ["-c", collectCommand(`${HOME}/work/${slug(input.thread)}/out`)], timeoutMs: 45_000 });
+    const { take, skipped } = ready(readCollected(await run.stdout()), secrets);
+    attached.skipped.push(...skipped);
+    for (const file of take) {
+      if (!open) return;
+      try {
+        const posted = await me(agentOf(input)).upload({ data: new Uint8Array(file.data), name: file.name, type: "text/plain" });
+        if (open) attached.files.push({ id: posted.id, name: file.name, bytes: file.bytes, sha256: file.sha256 });
+      } catch {
+        attached.skipped.push({ name: file.name, reason: "couldn't be uploaded" });
+      }
+    }
+  })().catch((error) => console.error("Job files couldn't be collected:", error instanceof Error ? error.message : "unknown error"));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(true), ATTACH_SECONDS * 1000);
+  });
+  const timedOut = await Promise.race([work.then(() => false), late]);
+  clearTimeout(timer);
+  open = false;
+  if (timedOut) attached.skipped.push({ name: "(more files)", reason: "ran out of time" });
+  return { files: [...attached.files], skipped: [...attached.skipped] };
+}
+
+export async function collect(input: Job, state: string, stopped: boolean): Promise<{ note: string | null; text: string | null; full?: string; attached?: Attached }> {
   const agent = agentOf(input);
   const dir = folder(input);
   const sandbox = await open(agent);
@@ -367,14 +404,15 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   answer = redact(answer, secrets);
   problem = redact(problem, secrets).slice(0, 500);
   const seconds = Number((await shell(sandbox, `echo $(( $(date +%s) - $(cat ${dir}/began) ))`)).out) || 0;
+  const attached = await attach(input, sandbox, secrets);
   await shell(sandbox, `rm -rf ${dir}`);
 
-  if (stopped) return { note: `Stopped after ${took(seconds)}.`, text: null };
-  if (code === "124" || code === "137" || state === "running") return { note: `Stopped at the ${LIMITS.jobSeconds / 60}-minute limit.`, ...shown(answer) };
-  if (state === "lost") return { note: "My sandbox restarted partway, so the job was lost. Tag me again.", text: null };
-  if (code !== "0" || !answer) return { note: `I couldn't finish (exit ${code || "unknown"}).${problem ? `\n\n\`\`\`\n${problem}\n\`\`\`` : ""}`, text: null };
+  if (stopped) return { note: `Stopped after ${took(seconds)}.`, text: null, attached };
+  if (code === "124" || code === "137" || state === "running") return { note: `Stopped at the ${LIMITS.jobSeconds / 60}-minute limit.`, ...shown(answer), attached };
+  if (state === "lost") return { note: "My sandbox restarted partway, so the job was lost. Tag me again.", text: null, attached };
+  if (code !== "0" || !answer) return { note: `I couldn't finish (exit ${code || "unknown"}).${problem ? `\n\n\`\`\`\n${problem}\n\`\`\`` : ""}`, text: null, attached };
   // No "Done" line: the answer is the news, and settle removes the status line.
-  return { note: null, ...shown(answer) };
+  return { note: null, ...shown(answer), attached };
 }
 
 /** The board's copy of an answer, and the whole answer too when the board's is cut short, for the report hook. */
@@ -385,16 +423,29 @@ function shown(answer: string): { text: string | null; full?: string } {
 }
 
 /**
- * Posts the answer, if any. With no note the status line goes away; otherwise it shows the note. The task is settled
- * last, once, whichever way this goes: a result that can't be posted fails it with that as the reason; a status line
- * that can't be cleared doesn't, since the result is out. The error still surfaces.
+ * Posts the answer, if any, with the job's files attached. With no note the status line goes away; otherwise it shows
+ * the note. The task is settled last, once, whichever way this goes: a result that can't be posted fails it with that
+ * as the reason; a status line that can't be cleared doesn't, since the result is out. The error still surfaces.
  */
-export async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null = null): Promise<string | null> {
+export async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null = null, attached?: Attached): Promise<string | null> {
   const agent = agentOf(input);
+  const ids = attached?.files.map((file) => file.id) ?? [];
+  // With files but no answer, a short reply still carries the files.
+  const body = answer ?? (ids.length ? "Files from this job are attached." : null);
+  const result = { id: `${agent.key}-result-${input.id}`, text: body ?? "", labels: { [label(agent)]: "result" } };
   return closing(
-    async () => (answer ? ((await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result" } })).id) : null),
     async () => {
-      if (text === null && answer) return void (await me(agent).delete(status));
+      if (!body) return null;
+      // The board may refuse the attachments; the answer text must still go out.
+      const posted = await postWithFiles((attachments) => me(agent).reply(input.id, { ...result, ...(attachments ? { attachments } : {}) }), ids, Boolean(answer)).catch((error) => {
+        // Files alone are not worth failing the job over.
+        if (answer) throw error;
+        return null;
+      });
+      return posted?.id ?? null;
+    },
+    async () => {
+      if (text === null && body) return void (await me(agent).delete(status));
       await me(agent).edit(status, text ?? "Finished.");
       await me(agent).label(status, { set: { [label(agent)]: "finished" } });
     },
@@ -404,18 +455,35 @@ export async function settle(input: Job, status: string, text: string | null, an
   );
 }
 
+/** The files that really are on the posted answer, and only when the files route will serve them (a thread intake started). The rest stay out of the report. */
+async function confirmed(input: Job, answerId: string | null, attached?: Attached): Promise<Attached | undefined> {
+  if (!attached) return undefined;
+  const none = { files: [], skipped: attached.skipped };
+  const profile = intakeProfile(process.env.INTAKE_PROFILE, siteProfile());
+  if (!attached.files.length || !answerId || !profile) return none;
+  try {
+    const { message, replies } = await me(agentOf(input)).thread(input.thread);
+    const env = readEnv(process.env);
+    const everything = [message, ...replies];
+    const files = attached.files.filter((file) => servable(message, everything, file.id, intakeActor(env, profile), (each) => each.id === answerId && resultOf(each, env) !== null));
+    return { files, skipped: attached.skipped };
+  } catch {
+    return none;
+  }
+}
+
 /**
  * Tells an outside caller, such as the owner's Grok bot, that a job it started has ended, when the report hook is set.
  * Only jobs in a thread intake started, or asked for by an intake post, are reported.
  */
-export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null) {
+export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null, attached?: Attached) {
   const hook = reportHook(process.env.INTAKE_WEBHOOK_URL, process.env.INTAKE_WEBHOOK_SECRET);
   if (!hook) return;
   const thread = await lines(agentOf(input), input.thread);
   const caller = fromIntake(thread[0], thread.find((line) => line.id === input.id));
   if (!caller) return;
   const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id };
-  const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink);
+  const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink, await confirmed(input, answerId, attached));
   for (let attempt = 0; ; attempt += 1) {
     try {
       await send(hook, reportDelivery(job), body, caller);
