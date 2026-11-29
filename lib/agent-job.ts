@@ -9,7 +9,8 @@ import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
-import { fromIntake, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
+import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
+import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
 import { notion } from "@/lib/notion";
 import { send } from "@/lib/wake";
@@ -172,6 +173,24 @@ export async function begin(input: Job): Promise<{ status: string | null; reason
   const agent = agentOf(input);
   const posted = await me(agent).reply(input.id, { id: `${agent.key}-status-${input.id}`, text: "Starting.", labels: { [label(agent)]: "working" } });
   return { status: posted.id, reason: "" };
+}
+
+/**
+ * Claims the job's own task: only when its asked message is the thread's root and intake made it a task. Replies and
+ * later tags never claim. Null when there is none to claim; the job runs the same. The token is derived from
+ * the job, so a replay of this step gets the claim the board already made rather than losing its proof.
+ */
+export async function claim(input: Job): Promise<Proof | null> {
+  const agent = agentOf(input);
+  const root = await me(agent).thread(input.thread).then((read) => read.message).catch(() => undefined);
+  if (!ownTask(root, input.id, intakeProfile(process.env.INTAKE_PROFILE, siteProfile()))) return null;
+  const token = claimToken(process.env.BROKER_SECRET?.trim(), agent.key, input.thread, input.id);
+  return claimTask((signal) => me(agent).tasks.claim(input.thread, { lease: LEASE_SECONDS, token, signal }));
+}
+
+/** Keeps the job's claim from lapsing while it runs; says when the lease now ends, or that the claim is over. */
+export async function renew(input: Job, proof: Proof): Promise<Kept> {
+  return keepTask(me(agentOf(input)).tasks.held(input.thread, proof));
 }
 
 export async function note(input: Job, status: string, text: string) {
@@ -365,18 +384,24 @@ function shown(answer: string): { text: string | null; full?: string } {
   return text === answer ? { text } : { text, full: answer };
 }
 
-/** Posts the answer, if any. With no note the status line goes away; otherwise it shows the note. */
-export async function settle(input: Job, status: string, text: string | null, answer: string | null): Promise<string | null> {
+/**
+ * Posts the answer, if any. With no note the status line goes away; otherwise it shows the note. The task is settled
+ * last, once, whichever way this goes: a result that can't be posted fails it with that as the reason; a status line
+ * that can't be cleared doesn't, since the result is out. The error still surfaces.
+ */
+export async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null = null): Promise<string | null> {
   const agent = agentOf(input);
-  const posted = answer ? await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result" } }) : null;
-  if (text === null && answer) {
-    await me(agent).delete(status);
-    return posted?.id ?? null;
-  }
-  text ??= "Finished.";
-  await me(agent).edit(status, text);
-  await me(agent).label(status, { set: { [label(agent)]: "finished" } });
-  return posted?.id ?? null;
+  return closing(
+    async () => (answer ? ((await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result" } })).id) : null),
+    async () => {
+      if (text === null && answer) return void (await me(agent).delete(status));
+      await me(agent).edit(status, text ?? "Finished.");
+      await me(agent).label(status, { set: { [label(agent)]: "finished" } });
+    },
+    proof ? me(agent).tasks.held(input.thread, proof) : null,
+    text,
+    answer,
+  );
 }
 
 /**

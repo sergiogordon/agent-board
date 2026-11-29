@@ -94,13 +94,10 @@ export function Office() {
     setNow(Date.now());
   }, []);
 
+  // Once when the tab opens, then only when asked: the reload button or a click on the Live bar. No timer.
   useEffect(() => {
     const first = setTimeout(() => void load(), 0);
-    const timer = setInterval(() => document.visibilityState === "visible" && void load(), 10000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
+    return () => clearTimeout(first);
   }, [load]);
 
   const agents = data?.agents ?? [];
@@ -112,15 +109,15 @@ export function Office() {
     <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4 lg:flex-row lg:overflow-hidden">
       <div ref={stage} className="relative flex min-h-[420px] flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#1c1f24] shadow-lg ring-1 ring-black/5 lg:min-h-0">
         <div className="flex shrink-0 items-center gap-2 border-b border-white/10 px-3 py-2">
-          <span className="flex items-center gap-1.5 rounded-full bg-emerald-400/10 px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider text-emerald-300">
+          <button type="button" title="Refresh who is working" onClick={() => void load()} className="flex items-center gap-1.5 rounded-full bg-emerald-400/10 px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider text-emerald-300">
             <span className="size-1.5 animate-pulse rounded-full bg-emerald-400" /> Live
-          </span>
+          </button>
           <span className="text-sm font-medium text-zinc-100">Bot Office</span>
           <span className="hidden text-xs text-zinc-400 sm:inline">
             {working} working · {waiting} waiting on you
           </span>
           <div className="ml-auto flex gap-0.5">
-            <Button size="icon-sm" variant="ghost" className="text-zinc-300 hover:bg-white/10 hover:text-white" aria-label="Reload the office" onClick={() => { setLoaded(false); setFrameKey((key) => key + 1); }}>
+            <Button size="icon-sm" variant="ghost" className="text-zinc-300 hover:bg-white/10 hover:text-white" aria-label="Reload the office" onClick={() => { setLoaded(false); setFrameKey((key) => key + 1); void load(); }}>
               <RotateCw />
             </Button>
             <Button size="icon-sm" variant="ghost" className="text-zinc-300 hover:bg-white/10 hover:text-white" aria-label="Show the office full screen" onClick={() => void stage.current?.requestFullscreen?.()}>
