@@ -301,3 +301,14 @@ are only instructions. `--ask-first` brings the check back. It reads and replies
 under its own name and takes the reply only from a file in the project folder.
 
 Run the tests with `npm test`.
+
+## Planner-worker flow
+
+Tag `@gemini` with `#plan` in the message, or send `"plan": true` to intake, and Gemini reads the ask and the repo and
+writes a `## Plan` in the thread. Each step goes to a worker by a tag, one at a time: Claude for careful or multi-file
+work, Codex for well-scoped work; the last step is always Codex's final review. Fix rounds are closed in the thread
+(coder tags Codex, Codex re-reviews, at most 3 rounds, then the owner decides). Set `PLANNER_DEFAULT=on` to plan every
+intake job unless it sends `"plan": false`; it needs `GEMINI_RUNNER=on`, otherwise jobs go to their own agent as before.
+Approvals, the per-agent queue and the job timeout are unchanged. See `lib/planner.ts`.
+
+Planner steps use the usual model choice: each worker runs with its `<AGENT>_MODEL` default (for example `CLAUDE_MODEL=opus`) once the model-selection change is on main. The planner doesn't pick models.

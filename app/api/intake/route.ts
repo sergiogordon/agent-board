@@ -1,6 +1,7 @@
 import { AGENTS, readEnv } from "@/lib/agents";
 import { fail, hub } from "@/lib/board";
 import { postIntake, TASK_DEADLINE_MS } from "@/lib/tasks";
+import { PLANNER, planFirst } from "@/lib/planner";
 import { checkToken, INTAKE_LABEL, intakeId, intakeProfile, intakeText, MAX_BODY, readIntake } from "@/lib/intake";
 
 /**
@@ -30,12 +31,13 @@ export async function POST(request: Request) {
   if (!env.on.includes(job.agent)) return fail(new Error(`${AGENTS[job.agent].name} isn't switched on here.`), 409);
 
   try {
-    const agentActor = `vercel:project:${env.project}:${env.environment}+${AGENTS[job.agent].profile}`;
-    const input = { id: intakeId(job), text: intakeText(job, agentActor), labels: { [INTAKE_LABEL]: profile } };
+    const planned = planFirst(job.plan, process.env.PLANNER_DEFAULT, env.on);
+    const agentActor = `vercel:project:${env.project}:${env.environment}+${AGENTS[planned ? PLANNER : job.agent].profile}`;
+    const input = { id: intakeId(job), text: intakeText(job, agentActor, planned), labels: { [INTAKE_LABEL]: profile } };
     const writer = hub.as(profile);
     // A new thread is made a task in the same write, so the task exists before the watcher can start the job.
     const { posted, task } = await postIntake(writer, { thread: job.thread, channel: job.channel }, input, TASK_DEADLINE_MS);
-    return Response.json({ ok: true, task, id: posted.id, thread: posted.re ?? posted.id, channel: posted.channel, agent: job.agent }, { status: 202 });
+    return Response.json({ ok: true, task, id: posted.id, thread: posted.re ?? posted.id, channel: posted.channel, agent: planned ? PLANNER : job.agent, planned }, { status: 202 });
   } catch (error) {
     return fail(error);
   }
