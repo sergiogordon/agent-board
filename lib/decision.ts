@@ -6,7 +6,7 @@
  * Only what the agent asked for can be approved: the repository and project come from its own `APPROVAL NEEDED`
  * line, never from the caller. A request that names a Vercel project is production-level and needs `confirm: "prod"`.
  */
-import { type ApprovalRequest, approvalRequest, approvalState, checkGrant, defaultLevel, expiresAt, type Grant, targetOf } from "./approval.ts";
+import { type ApprovalRequest, approvalRequest, approvalState, bindGrant, checkGrant, defaultLevel, expiresAt, type Grant, type Lookup, targetOf } from "./approval.ts";
 import { untag } from "./intake.ts";
 
 export type Decision = "approve" | "reject";
@@ -20,8 +20,8 @@ export type Store = {
   label(state: "given" | "rejected"): Promise<void>;
   /** Starts the one job the grant allows: the same continuation the Review button starts. False if already started. */
   start(grant: Grant, noteId: string): Promise<boolean>;
-  /** The id of a Vercel project, or null if it can't be found. */
-  projectId(project: string): Promise<string | null>;
+  /** Looks up the repository and Vercel project by name, for the ids a grant is held to. */
+  lookup: Lookup;
 };
 
 export type Who = { by: string; via: string };
@@ -55,7 +55,7 @@ export function summary(asked: Asked, request: ApprovalRequest, agent: string, t
 export async function decide(
   asked: Asked,
   decision: Decision,
-  input: { confirm?: unknown; who: Who; own: { repo: string; project: string }; agent: string; now?: Date },
+  input: { confirm?: unknown; who: Who; own: { repo: string; project: string; repoId?: string }; agent: string; now?: Date },
   store: Store,
 ): Promise<Outcome> {
   const now = input.now ?? new Date();
@@ -80,13 +80,9 @@ export async function decide(
   const level = defaultLevel(request);
   const checked = checkGrant({ level, plan: request.plan, repo: request.repo, project: request.project, confirm: input.confirm }, input.own);
   if ("problem" in checked) return problem(400, checked.problem.startsWith("Type") ? 'This request can change the live site. Send confirm: "prod" only if the owner approved production.' : checked.problem);
-  const { grant } = checked;
-  if (grant.project) {
-    const id = await store.projectId(grant.project);
-    if (!id) return problem(400, "The agents' Vercel token can't find that project.");
-    if (id === input.own.project) return problem(400, "Agents can't be given write access to this board's own project.");
-  }
-
+  const bound = await bindGrant(checked.grant, input.own, store.lookup);
+  if ("problem" in bound) return problem(400, bound.problem);
+  const { grant } = bound;
   const where = [grant.repo && `repository ${grant.repo}`, grant.project && `Vercel project ${grant.project}`].filter(Boolean).join(" and ");
   const note = `Approved **${grant.level}** access for ${untag(input.agent)}, for one job, on ${where}:\n\n> ${untag(grant.plan)}\n\n${stamp}`;
   // The note is posted under a fixed id, so a retry after a failure part-way posts it once.

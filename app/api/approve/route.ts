@@ -1,8 +1,8 @@
 import { mayAccess } from "@/lib/access";
 import { AGENTS, KEYS, label, readEnv } from "@/lib/agents";
-import { APPROVAL_HOURS, approvalRequest, checkGrant } from "@/lib/approval";
+import { APPROVAL_HOURS, approvalRequest, bindGrant, checkGrant } from "@/lib/approval";
 import { readAssertion, reviewPurpose, type Scope } from "@/lib/approval-link";
-import { checkPasskey, passkeyRequest, passkeyRequired, projectId } from "@/lib/approvals";
+import { checkPasskey, lookup, passkeyRequest, passkeyRequired } from "@/lib/approvals";
 import { fail, sameOrigin, team } from "@/lib/board";
 
 type Body = { id?: unknown; thread?: unknown; plan?: unknown; level?: unknown; repo?: unknown; project?: unknown; confirm?: unknown; passkey?: unknown };
@@ -63,12 +63,9 @@ export async function POST(request: Request) {
     if (!owner || !slug) return fail(new Error("The site can't tell which repository is its own, so it won't grant write access."), 500);
     const checked = checkGrant({ level: body.level, plan: wanted.plan, repo: body.repo, project: body.project, confirm: body.confirm }, { repo: `${owner}/${slug}`, project: env.project });
     if ("problem" in checked) return fail(new Error(checked.problem), 400);
-    const { grant } = checked;
-    if (grant.project) {
-      const id = await projectId(grant.project);
-      if (!id) return fail(new Error("The agents' Vercel token can't find that project."), 400);
-      if (id === env.project) return fail(new Error("Agents can't be given write access to this board's own project."), 400);
-    }
+    const bound = await bindGrant(checked.grant, { repo: `${owner}/${slug}`, project: env.project, repoId: process.env.VERCEL_GIT_REPO_ID }, lookup);
+    if ("problem" in bound) return fail(new Error(bound.problem), 400);
+    const { grant } = bound;
 
     const where = [grant.repo && `repository ${grant.repo}`, grant.project && `Vercel project ${grant.project}`].filter(Boolean).join(" and ");
     // No tags in this note: the approved job is started here, not by the board's watcher.

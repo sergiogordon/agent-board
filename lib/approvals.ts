@@ -1,6 +1,7 @@
 import { mayAccess } from "@/lib/access";
 import { AGENTS, type AgentKey, KEYS, label, readEnv } from "@/lib/agents";
-import { approvalRequest, approvalState } from "@/lib/approval";
+import { approvalRequest, approvalState, type Lookup } from "@/lib/approval";
+import { canonicalRepo, githubToken } from "@/lib/github-auth";
 import { type Assertion, challengeFor, linkSetup, linkUrl, signLink, verifyAssertion } from "@/lib/approval-link";
 import { fail, team } from "@/lib/board";
 import type { Store } from "@/lib/decision";
@@ -27,13 +28,24 @@ export function approvable(key: AgentKey | null, env = readEnv(process.env)): bo
   return Boolean(key) && env.on.includes(key as AgentKey) && mayAccess(key as string, process.env);
 }
 
-/** The id of a Vercel project given by name or id, as the agents' token sees it. */
-export async function projectId(project: string): Promise<string | null> {
+/** A Vercel project given by name or id, as the agents' token sees it: its id, and the team that owns it. */
+export async function projectInfo(project: string): Promise<{ id: string; teamId: string } | null> {
   const token = process.env.AGENT_VERCEL_TOKEN?.replace(/\s+/g, "");
   if (!token) return null;
   const response = await fetch(`https://api.vercel.com/v9/projects/${encodeURIComponent(project)}`, { headers: { authorization: `Bearer ${token}` } });
-  return response.ok ? ((await response.json()).id ?? null) : null;
+  if (!response.ok) return null;
+  const found = await response.json();
+  return found.id && found.accountId ? { id: String(found.id), teamId: String(found.accountId) } : null;
 }
+
+/** The repository and project lookups a grant is bound with. Read-only GitHub access for the repository. */
+export const lookup: Lookup = {
+  repo: async (name) => {
+    const token = await githubToken({ repos: [name] }).catch(() => undefined);
+    return token ? canonicalRepo(name, token) : null;
+  },
+  project: projectInfo,
+};
 
 /** Requests waiting for a decision: an agent's answer asking, not decided, under a day old. Newest first. */
 export async function pending(channel?: string) {
@@ -69,15 +81,15 @@ export function boardStore(asked: { id: string }, root: { id: string; channel: s
       const { startApproved } = await import("@/lib/agent-start");
       return startApproved({ agent, id: noteId, thread: root.id, channel: root.channel, grant }, asked.id);
     },
-    projectId,
+    lookup,
   };
 }
 
 /** This site's own repository and project, which nothing may be granted on. Null if the site can't tell. */
-export function ownTargets(env = readEnv(process.env)): { repo: string; project: string } | null {
+export function ownTargets(env = readEnv(process.env)): { repo: string; project: string; repoId?: string } | null {
   const owner = process.env.VERCEL_GIT_REPO_OWNER;
   const slug = process.env.VERCEL_GIT_REPO_SLUG;
-  return owner && slug ? { repo: `${owner}/${slug}`, project: env.project } : null;
+  return owner && slug ? { repo: `${owner}/${slug}`, project: env.project, repoId: process.env.VERCEL_GIT_REPO_ID } : null;
 }
 
 /** The owner's name as the thread records it. */

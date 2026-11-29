@@ -6,7 +6,7 @@ import { type Asked, decide, decisionNote, readVia, type Store } from "../lib/de
 import { checkToken, intakeReport } from "../lib/intake.ts";
 
 const NOW = new Date("2026-11-28T12:00:00Z");
-const own = { repo: "sergiogordon/agent-board", project: "prj_board" };
+const own = { repo: "sergiogordon/agent-board", project: "prj_board", repoId: "100" };
 const who = { by: "Serg", via: "Chief Of Staff chat" };
 const ask = (line: string, over: Partial<Asked> = {}): Asked => ({ id: "msg_9", text: `Done.\n\n${line}`, createdAt: "2026-11-28T10:00:00Z", ...over });
 const changes = ask("APPROVAL NEEDED: repo=acme/app — open a pull request with the fix");
@@ -25,7 +25,7 @@ function fake(over: Partial<Store> = {}) {
       started = true;
       return first;
     },
-    projectId: async () => "prj_app",
+    lookup: { repo: async (name) => ({ id: "1", name }), project: async () => ({ id: "prj_app", teamId: "team_1" }) },
     ...over,
   };
   return { store, calls };
@@ -39,7 +39,7 @@ test("approving a pending request starts the one approved job and records who, h
   assert.equal(out.status, 200);
   assert.equal(out.body.state, "approved");
   assert.equal(out.body.already, false);
-  assert.deepEqual(calls.starts, [{ grant: { level: "changes", plan: "open a pull request with the fix", repo: "acme/app" }, noteId: "note_1" }]);
+  assert.deepEqual(calls.starts, [{ grant: { level: "changes", plan: "open a pull request with the fix", repo: "acme/app", repoId: "1" }, noteId: "note_1" }]);
   assert.equal(calls.notes[0].id, "approval-msg_9");
   assert.match(calls.notes[0].text, /Approved by Serg via Chief Of Staff chat at 2026-11-28T12:00:00\.000Z\./);
   assert.deepEqual(calls.labels, ["given"]);
@@ -49,7 +49,7 @@ test("the grant comes from the agent's own request, not the caller", async () =>
   const { store, calls } = fake();
   const out = await decide(changes, "approve", { who, own, agent: "Claude", now: NOW, confirm: "prod", ...({ repo: "evil/other", level: "production" } as object) }, store);
   assert.equal(out.status, 200);
-  assert.deepEqual((calls.starts[0] as { grant: unknown }).grant, { level: "changes", plan: "open a pull request with the fix", repo: "acme/app" });
+  assert.deepEqual((calls.starts[0] as { grant: unknown }).grant, { level: "changes", plan: "open a pull request with the fix", repo: "acme/app", repoId: "1" });
 });
 
 test("a request that names a Vercel project is production and needs confirm: prod", async () => {
@@ -68,11 +68,41 @@ test("never grants write access to the board's own repository or project", async
   const { store, calls } = fake();
   const self = ask("APPROVAL NEEDED: repo=sergiogordon/agent-board — change the rules");
   assert.equal((await run(self, "approve", store)).status, 400);
-  const ownProject = fake({ projectId: async () => own.project });
+  const ownProject = fake({ lookup: { repo: async (name) => ({ id: "1", name }), project: async () => ({ id: own.project, teamId: "team_1" }) } });
   assert.equal((await run(production, "approve", ownProject.store, { confirm: "prod" })).status, 400);
-  const unknown = fake({ projectId: async () => null });
+  const unknown = fake({ lookup: { repo: async (name) => ({ id: "1", name }), project: async () => null } });
   assert.equal((await run(production, "approve", unknown.store, { confirm: "prod" })).status, 400);
   assert.equal(calls.starts.length + ownProject.calls.starts.length + unknown.calls.starts.length, 0);
+});
+
+test("the board's repository is refused by GitHub's id, however it is named", async () => {
+  const lookups = (repo: Store["lookup"]["repo"]) => fake({ lookup: { repo, project: async () => ({ id: "prj_app", teamId: "team_1" }) } });
+  // A renamed or redirected name for the board's repository resolves to the board's id, or to its current name.
+  const redirected = lookups(async () => ({ id: own.repoId, name: "sergiogordon/agent-board" }));
+  assert.equal((await run(changes, "approve", redirected.store)).status, 400);
+  const renamedAway = lookups(async () => ({ id: "100", name: "sergiogordon/old-name" }));
+  assert.equal((await run(changes, "approve", renamedAway.store)).status, 400);
+  // A name GitHub can't find isn't granted, and a .git spelling never reaches a lookup.
+  const missing = lookups(async () => null);
+  assert.equal((await run(changes, "approve", missing.store)).status, 400);
+  let asked = 0;
+  const dotGit = lookups(async (name) => (asked++, { id: "1", name }));
+  assert.equal((await run(ask("APPROVAL NEEDED: repo=sergiogordon/agent-board.git — x"), "approve", dotGit.store)).status, 400);
+  assert.equal((await run(ask("APPROVAL NEEDED: repo=acme/app.git — x"), "approve", dotGit.store)).status, 400);
+  assert.equal(asked, 0);
+  // Without the site knowing its own id it can't compare, so it grants nothing.
+  const blind = await decide(changes, "approve", { who, own: { repo: own.repo, project: own.project }, agent: "Claude", now: NOW }, fake().store);
+  assert.equal(blind.status, 400);
+  // The grant carries the canonical name and id GitHub reports.
+  const canonical = lookups(async () => ({ id: "7", name: "Acme/App" }));
+  await run(changes, "approve", canonical.store);
+  assert.deepEqual((canonical.calls.starts[0] as { grant: unknown }).grant, { level: "changes", plan: "open a pull request with the fix", repo: "Acme/App", repoId: "7" });
+});
+
+test("a Vercel grant carries the project's id and team id, looked up once when approved", async () => {
+  const { store, calls } = fake();
+  await run(production, "approve", store, { confirm: "prod" });
+  assert.deepEqual(calls.starts[0], { grant: { level: "production", plan: "push to main, which deploys production", repo: "acme/app", repoId: "1", project: "app-web", projectId: "prj_app", teamId: "team_1" }, noteId: "note_1" });
 });
 
 test("an expired request can't be approved or rejected, and nothing is written", async () => {

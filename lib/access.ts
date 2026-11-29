@@ -1,21 +1,22 @@
 /**
  * Agents' access to the owner's services, held to by the sandbox firewall. Jobs can only read; a job the owner
- * approved can also write, to what was approved and nothing else. GitHub is signed in inside each sandbox by the
- * owner, so the firewall only decides what may be sent. The Vercel token stays outside and the firewall adds it.
+ * approved can also write, to what was approved and nothing else. No sandbox holds a GitHub or Vercel token: the site
+ * holds them and the firewall adds them on the way out, after deciding what may be sent.
  * Dependency-free, so tests can run it in plain Node.
  */
 import type { NetworkPolicyMatch, NetworkPolicyRule } from "@vercel/sandbox";
 import type { Grant } from "./approval.ts";
 
-/** What one job has: whether its sandbox is signed in to GitHub, and the Vercel token the firewall may add. */
-export type Access = { github?: boolean; vercel?: string };
+/** What one job has: the GitHub and Vercel tokens the firewall may add. Neither is ever inside the sandbox. */
+export type Access = { github?: string; vercel?: string };
 
 /**
- * An approved job's grant, with how it may send code (see `accessRules`). `push` allows `git push`. `branches` is set
- * when `git push` can't be allowed because GitHub doesn't guard the main branch (a private repository on a free plan
- * can't): it names that branch, and the job may build commits and move any other branch through the API instead.
+ * An approved job's grant, with how it may send code (see `accessRules`). `push` allows raw `git push`, which can land
+ * on any branch, so it is for production grants only. A `changes` grant sends code on branches other than `main`
+ * instead: commits through the API, and ref changes through the site's broker (see lib/broker.ts), which `broker`
+ * names: its host and the signed ticket for this job, and the bypass secret for the site's deployment protection.
  */
-export type Allowed = Grant & { push: boolean; branches?: { main: string } };
+export type Allowed = Grant & { push: boolean; branches?: { main: string; broker?: { host: string; ticket: string; bypass?: string } } };
 
 /** Agents given the owner's services when `ACCESS_AGENTS` doesn't say otherwise. */
 const DEFAULT_AGENTS = "codex,claude,gemini,deepseek";
@@ -34,6 +35,10 @@ const WRITES = ["POST", "PUT", "PATCH", "DELETE"];
 
 /** The firewall only counts a rule that changes something, so letting a request through adds a harmless header. */
 const through = [{ headers: { "x-agent-board": "allowed" } }];
+
+/** Letting a request through, signed with the site's token when it has one. GitHub's git routes take Basic auth. */
+const signedFor = (token: string | undefined, basic: boolean) =>
+  token ? [{ headers: { authorization: basic ? `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` : `Bearer ${token}` } }] : through;
 
 /** Hosts an agent downloads from. With private code in the sandbox, nothing may be sent or published to them. */
 const DOWNLOAD_ONLY = [
@@ -60,25 +65,30 @@ const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Refused before any write is considered: paths that could be read as somewhere else once decoded. */
 const disguised: NetworkPolicyRule = { match: { method: WRITES, path: { regex: "(%2[eEfF]|/\\.\\.?(/|$))" } }, ...refuse };
 
-/** One branch name as the firewall lets it through: plain segments, nothing that could be decoded into another name. */
-const BRANCH = "[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*";
-
 /**
- * Sending code on a branch other than main, through GitHub's API, for a job that can't `git push`. New commits and
- * their files can be created; a new ref can be created, which GitHub refuses for one that already exists, so main can't
- * be replaced that way; and an existing branch can be moved, except main. Nothing can be deleted.
+ * Sending code on a branch other than main, for a job that can't `git push`. Through GitHub's API the sandbox may
+ * create commits and the files in them. It can't touch a ref at all: a request's body decides whether a ref is a branch
+ * or a tag, and whether a move is forced, which this firewall can't see. Refs go through the site's broker instead,
+ * which does look (see `brokerRules`). Nothing can be deleted.
  */
-function branchRules(repo: string, main: string): NetworkPolicyRule[] {
+function branchRules(repo: string, token: string | undefined): NetworkPolicyRule[] {
   const base = `(?i)^/repos/${escape(repo)}/git`;
-  const allow = (method: string[], path: string): NetworkPolicyRule => ({ match: { method, path: { regex: `${base}${path}$` } }, transform: through });
+  // Signed like every other write to GitHub: the sandbox holds no token, so an unsigned request would be anonymous.
+  const allow = (method: string[], path: string): NetworkPolicyRule => ({ match: { method, path: { regex: `${base}${path}$` } }, transform: signedFor(token, false) });
   return [
-    { match: { method: WRITES, path: { regex: `${base}/refs/heads/${escape(main)}(/.*)?$` } }, ...refuse },
-    { match: { method: WRITES, path: { regex: `${base}/refs.*%` } }, ...refuse },
+    { match: { method: WRITES, path: { regex: `${base}/refs.*` } }, ...refuse },
     { match: { method: ["DELETE"], path: { regex: `${base}/` } }, ...refuse },
     allow(["POST"], "/(blobs|trees|commits)"),
-    allow(["POST"], "/refs"),
-    allow(["PATCH"], `/refs/heads/${BRANCH}`),
   ];
+}
+
+/**
+ * The routes to the site's broker: ref writes for this job's repository, and nothing else. The job's ticket is added
+ * here as a header, so the sandbox never holds it and it appears in no URL.
+ */
+function brokerRules(broker: { ticket: string; bypass?: string }): NetworkPolicyRule[] {
+  const headers: Record<string, string> = { "x-agent-board-ticket": broker.ticket, ...(broker.bypass ? { "x-vercel-protection-bypass": broker.bypass } : {}) };
+  return [{ match: { method: ["POST"], path: { regex: "^/api/broker/(create|update|replace)$" } }, transform: [{ headers }] }, refuse];
 }
 
 /** Writes on one repository: talking about code, and for production, changing what's on its branches. */
@@ -107,39 +117,46 @@ function githubWrites(grant: Allowed): NetworkPolicyMatch[] {
   return [...talk, ...(grant.level === "production" ? ship : [])];
 }
 
-/** Writes on one Vercel project: its environment variables, and moving production to another deployment. */
-function vercelPaths(project: string): string[] {
-  const base = `^/v[0-9]+/projects/${escape(project)}`;
+/**
+ * Writes on one Vercel project, held to its permanent id: a path naming the project by name, or one that could be
+ * another project after a rename, doesn't match. Requests on behalf of a team must name the team the grant was made for.
+ */
+function vercelPaths(projectId: string): string[] {
+  const base = `^/v[0-9]+/projects/${escape(projectId)}`;
   return [`${base}/env(/${ID})?$`, `${base}/(promote|rollback)/${ID}$`];
 }
 
 /**
  * Firewall rules per host, for every job. Rules run in order and the first that matches decides.
  * `grant` opens writes for an approved job. `grant.push` also lets git push to its repository; a push can land on
- * any branch, so the caller allows it only for production, or when GitHub itself protects the main branch.
+ * any branch, so the caller allows it only for production.
  */
 export function accessRules(access: Access, grant?: Allowed): Record<string, NetworkPolicyRule[]> {
   const rules: Record<string, NetworkPolicyRule[]> = {};
   for (const host of DOWNLOAD_ONLY) rules[host] = [{ match: { method: WRITES }, ...refuse }];
 
-  const allow = (match: NetworkPolicyMatch): NetworkPolicyRule => ({ match, transform: through });
-  const branches = grant?.repo && grant.branches && grant.level === "changes" ? branchRules(grant.repo, grant.branches.main) : [];
-  rules["api.github.com"] = [disguised, ...branches, ...(grant ? githubWrites(grant).map(allow) : []), allow({ method: READS }), refuse];
+  const allow = (match: NetworkPolicyMatch, basic = false): NetworkPolicyRule => ({ match, transform: signedFor(access.github, basic) });
+  const branches = grant?.repo && grant.branches && grant.level === "changes" ? branchRules(grant.repo, access.github) : [];
+  rules["api.github.com"] = [disguised, ...branches, ...(grant ? githubWrites(grant).map((match) => allow(match)) : []), allow({ method: READS }), refuse];
+  if (grant?.repo && grant.level === "changes" && grant.branches?.broker) rules[grant.branches.broker.host] = brokerRules(grant.branches.broker);
   rules["github.com"] = [
     disguised,
-    ...(grant?.push && grant.repo ? [allow({ method: ["GET", "POST"], path: { regex: `(?i)^/${escape(grant.repo)}(\\.git)?/(info/refs|git-receive-pack)$` } })] : []),
+    // Raw push can land on any branch, so only production has it.
+    ...(grant?.push && grant.level === "production" && grant.repo ? [allow({ method: ["GET", "POST"], path: { regex: `(?i)^/${escape(grant.repo)}(\\.git)?/(info/refs|git-receive-pack)$` } }, true)] : []),
     // Pushing starts by asking for `git-receive-pack`; both steps are refused.
     { match: { path: { regex: "git-receive-pack" } }, ...refuse },
     { match: { queryString: [{ key: { exact: "service" }, value: { exact: "git-receive-pack" } }] }, ...refuse },
-    allow({ method: READS }),
+    allow({ method: READS }, true),
     // Cloning and fetching are the one POST that only reads.
-    allow({ method: ["POST"], path: { regex: "/git-upload-pack$" } }),
+    allow({ method: ["POST"], path: { regex: "/git-upload-pack$" } }, true),
     refuse,
   ];
 
   if (access.vercel) {
     const vercel = [{ headers: { authorization: `Bearer ${access.vercel}` } }];
-    const writes = grant?.level === "production" && grant.project ? vercelPaths(grant.project).map((regex) => ({ match: { method: ["POST", "PATCH", "DELETE"], path: { regex } }, transform: vercel })) : [];
+    // Only a grant bound to a project id and team id opens writes; a bare name never does.
+    const team = grant?.teamId?.startsWith("team_") ? [{ key: { exact: "teamId" }, value: { exact: grant.teamId } }] : [];
+    const writes = grant?.level === "production" && grant.projectId && grant.teamId ? vercelPaths(grant.projectId).map((regex) => ({ match: { method: ["POST", "PATCH", "DELETE"], path: { regex }, ...(team.length ? { queryString: team } : {}) }, transform: vercel })) : [];
     rules["api.vercel.com"] = [disguised, ...writes, ...VERCEL_READS.map((regex) => ({ match: { method: ["GET"], path: { regex } }, transform: vercel })), refuse];
   }
   return rules;
@@ -152,15 +169,16 @@ function grantNote(grant: Allowed): string[] {
     lines.push(`  - GitHub ${grant.repo}: you may open and comment on pull requests and issues through api.github.com.`);
     lines.push(
       grant.push
-        ? `  - You may \`git push\` to https://github.com/${grant.repo}.git. Set a commit name and email in that repository first.${grant.level === "changes" ? " Push a new branch and open a pull request: GitHub refuses pushes to the main branch." : " This can change production: push to the main branch only if the approved plan says to."}`
-        : grant.branches
-          ? `  - \`git push\` is blocked here, because GitHub doesn't guard this repository's main branch. Instead, commit in your clone (set a commit name and email first), then run \`${PUSH_BRANCH} <branch>\` from inside it: it sends your new commits to that branch through GitHub's API, creating the branch or moving it forward. Any branch but ${grant.branches.main} works; then open a pull request. Merge commits and submodules aren't supported, so rebase first. If you rebased a branch that's already on GitHub, it can't move forward: fetch it, and run \`${PUSH_BRANCH} <branch> --replace <its tip>\`, which replaces the branch only while it's still at the tip you fetched.`
-          : "  - Pushing code is blocked: GitHub doesn't protect this repository's main branch, so a push needs production approval.",
+        ? `  - You may \`git push\` to https://github.com/${grant.repo}. Set a commit name and email in that repository first. This can change production: push to the main branch only if the approved plan says to.`
+        : grant.branches?.broker
+          ? `  - \`git push\` is blocked here: a push can land on any branch, so only production approval allows it. Instead, commit in your clone (set a commit name and email first), then run \`${PUSH_BRANCH} <branch>\` from inside it: it sends your new commits to that branch through GitHub's API and the site's broker, creating the branch or moving it forward. Branches only, never tags, and never ${grant.branches.main}; then open a pull request. File names must be valid UTF-8, and merge commits and submodules aren't supported, so rebase first. If you rebased a branch that's already on GitHub, it can't move forward: fetch it, and run \`${PUSH_BRANCH} <branch> --replace <its tip>\`, which replaces the branch only while it's still at the tip you fetched, checked by GitHub in one step.`
+          : "  - Pushing code is blocked: a push needs production approval, and the site's branch broker isn't set up.",
     );
     if (grant.level === "production") lines.push("  - You may also merge pull requests and change branches and files through the API.");
   }
-  if (grant.project) {
-    lines.push(`  - Vercel project ${grant.project}: you may set environment variables (POST https://api.vercel.com/v10/projects/${grant.project}/env?upsert=true) and move production (POST /v10/projects/${grant.project}/promote/{deploymentId}, or /v1/projects/${grant.project}/rollback/{deploymentId}). Use that project name exactly.`);
+  if (grant.project && grant.projectId && grant.teamId) {
+    const team = grant.teamId.startsWith("team_") ? `&teamId=${grant.teamId}` : "";
+    lines.push(`  - Vercel project ${grant.project} (id ${grant.projectId}): you may set environment variables (POST https://api.vercel.com/v10/projects/${grant.projectId}/env?upsert=true${team}) and move production (POST /v10/projects/${grant.projectId}/promote/{deploymentId}${team ? `?${team.slice(1)}` : ""}, or POST /v1/projects/${grant.projectId}/rollback/{deploymentId}${team ? `?${team.slice(1)}` : ""}). Use the project id exactly, not its name${team ? ", and keep the teamId parameter" : ""}.`);
   }
   lines.push("  - Everything else stays read-only.");
   return lines;
@@ -175,7 +193,7 @@ export function accessNote(access: Access, grant?: Allowed): string {
     `- You can read some of the owner's services${grant ? "" : ", and can't change them"}. You can't reach any site outside a short list.`,
   ];
   if (access.github) {
-    lines.push("  - GitHub: you're signed in here. Clone over https, and read with `gh api <path>`, such as `gh api 'user/repos?per_page=100' --paginate`. The GraphQL API is blocked, so most other `gh` commands fail. Never print, copy or move your sign-in.");
+    lines.push("  - GitHub: requests are signed outside the sandbox, so send no token and don't look for one. Clone over https, and read with `gh api <path>`, such as `gh api repos/owner/name/pulls`. Access is limited to the repositories the owner shared with the agents, and what lists your own account, such as `user/repos`, doesn't work. The GraphQL API is blocked, so most other `gh` commands fail.");
   } else {
     lines.push("  - GitHub: no sign-in. Only public repositories can be cloned.");
   }

@@ -222,26 +222,38 @@ back and forth in a thread for as long as the work needs. A person replying `sto
 
 ## Access to your services
 
-GitHub is signed in inside each agent's sandbox, by you: run `sh scripts/sign-in-github.sh` and approve each code in
-your browser. The sign-in can reach every repository you can, and the agent in that sandbox can read it. Agents in
-`ACCESS_AGENTS` can also read Vercel when `AGENT_VERCEL_TOKEN` is set; the firewall adds that token, so it is never in
-a sandbox. The rules in `lib/access.ts` refuse everything that isn't a read, for every job: git can clone but not push,
-only deployment and log routes of the Vercel API answer, and package hosts take no uploads. Those rules guard what is
-sent from the sandbox. They can't stop a sign-in that was copied out from being used somewhere else, so if one may have
-leaked, revoke "GitHub CLI" under GitHub's authorized OAuth apps and sign in again.
+No sandbox holds a GitHub or Vercel credential. The site holds them, and the sandbox firewall adds them to the
+requests it lets through (the sandbox only has a placeholder `GH_TOKEN`, so `gh` and git work).
+
+- **GitHub** (preferred): a GitHub App installed on the repositories agents may reach. Set `GITHUB_APP_ID`,
+  `GITHUB_APP_PRIVATE_KEY` and `GITHUB_APP_INSTALLATION_ID`. Each job gets a one-hour installation token: read-only for
+  a plain job (narrow it with `AGENT_READ_REPOS=owner/a,owner/b`), and write on the one approved repository, with no
+  repository-administration, secrets or workflow-file permissions, for an approved one. Without an App, set
+  `AGENT_GITHUB_TOKEN` to a fine-grained token limited to those repositories. It stays outside the sandbox but never
+  expires, so prefer the App.
+- **Vercel**: agents in `ACCESS_AGENTS` can read Vercel when `AGENT_VERCEL_TOKEN` is set.
+- `scripts/sign-in-github.sh` is retired: signing in inside a sandbox put a reusable credential there. A job removes
+  any such leftover sign-in from its sandbox when it starts, but a copy in an old snapshot, or one that was used
+  elsewhere, stays valid until revoked: revoke "GitHub CLI" under GitHub's authorized OAuth apps.
+
+The rules in `lib/access.ts` refuse everything that isn't a read, for every job: git can clone but not push, only
+deployment and log routes of the Vercel API answer, and package hosts take no uploads.
 
 To change something, an agent ends its answer with an `APPROVAL NEEDED:` line. The board shows it with a **Review**
 button. Approving starts one more job with write access to the repository (and Vercel project) you confirm:
 
-- **Changes**: pull requests and issues, and code on any branch but main. If a GitHub ruleset requires pull requests on
-  the main branch, the agent can `git push`. If not (a private repository on a free plan can't have one), `git push`
-  stays closed, because it can land on main; the agent runs `/vercel/bin/push-branch <branch>` instead, which sends its
-  commits through GitHub's API, and the firewall lets that API create commits and branches and move any branch except
-  main. After a rebase, `push-branch <branch> --replace <sha>` replaces a branch, but only while its tip is still the
-  `<sha>` the agent fetched (GitHub's API can't make that swap atomic, so the tool checks again just before it). It can't
-  delete anything. It can create a tag, which nothing here uses.
-- **Production** (type `prod`): also push to any branch, merge, change files and branches through the API, set the
-  Vercel project's environment variables, and promote or roll back its deployments.
+- **Changes**: pull requests and issues, and code on branches other than main, never tags. Raw `git push` can land on
+  any branch, so a `changes` job never has it, whatever GitHub guards. The agent runs `/vercel/bin/push-branch <branch>`:
+  it sends commits through GitHub's API, and changes the branch through the site's broker (`app/api/broker`), because
+  only the broker can see whether a ref is a branch or a tag and whether a move is forced. Set `BROKER_SECRET` (random,
+  never in a sandbox) and, if the site isn't at its production URL, `BROKER_URL`; if deployment protection is on, the
+  firewall adds `VERCEL_AUTOMATION_BYPASS_SECRET` when it is set. After a rebase, `push-branch <branch> --replace <sha>`
+  replaces a branch in one step that GitHub applies only if the tip is still the `<sha>` the agent fetched. File names
+  and messages must be valid UTF-8, or the tool refuses before sending anything. It can't delete anything.
+- **Production** (type `prod`): also `git push` to any branch, merge, change files and branches through the API, set the
+  Vercel project's environment variables, and promote or roll back its deployments. The Vercel grant is bound, when you
+  approve, to the project's id and its team's id; a name, or another team, opens nothing. A repository is checked against this
+  board's by GitHub's id, and `.git` spellings are refused.
 
 Neither level can change repository settings, secrets or collaborators, delete a repository or project, create tokens,
 or touch this board's own repository and project. The writes and the Vercel token come off when the job ends. A request can be
