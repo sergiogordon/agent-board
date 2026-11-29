@@ -44,8 +44,7 @@ export function arrange(rows: Row[], filter: Filter): Row[] {
     .filter((row) => filter.state === "all" || row.state === filter.state)
     .filter((row) => filter.severity === "all" || row.severity === filter.severity)
     .filter((row) => filter.repo === "all" || row.seen.some((each) => each.repo === filter.repo) || row.repo === filter.repo)
-    .filter((row) => !pr || row.seen.some((each) => String(each.pr) === pr))
-    .filter((row) => filter.merged === "all" || row.seen.some((each) => (filter.merged === "merged") === each.merged))
+    .filter((row) => (!pr && filter.merged === "all") || row.seen.some((each) => (!pr || String(each.pr) === pr) && (filter.merged === "all" || (filter.merged === "merged") === each.merged)))
     .sort((a, b) => rank(a.severity) - rank(b.severity) || last(b).localeCompare(last(a)) || a.title.localeCompare(b.title));
 }
 

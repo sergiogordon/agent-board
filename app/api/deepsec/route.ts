@@ -1,5 +1,5 @@
 import { fail, team } from "@/lib/board";
-import { DEEPSEC_CHANNEL, rowOf } from "@/lib/deepsec";
+import { assemble, DEEPSEC_CHANNEL } from "@/lib/deepsec";
 
 const LIMIT = 200;
 
@@ -10,7 +10,7 @@ const LIMIT = 200;
 export async function GET() {
   try {
     const page = await team.channel(DEEPSEC_CHANNEL).messages({ limit: LIMIT });
-    const rows = page.messages.filter((message) => !message.re).map(rowOf).filter((row) => row !== null);
+    const rows = assemble(page.messages.filter((message) => !message.re));
     return Response.json({ rows, full: page.messages.length >= LIMIT }, { headers: { "cache-control": "no-store" } });
   } catch (error) {
     return fail(error);

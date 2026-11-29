@@ -76,54 +76,61 @@ export function readFindings(body: unknown): { scan: string; findings: Incoming[
   return { scan, findings };
 }
 
-/**
- * Adds one sighting to a finding. The same pull request seen again changes nothing except that it may now be merged
- * (a PR doesn't un-merge); the worst severity seen is kept. Returns the finding unchanged when nothing is new.
- */
-export function addSighting(found: Finding, incoming: Incoming, scan: string): Finding {
-  const worst = rank(incoming.severity) < rank(found.severity) ? incoming.severity : found.severity;
-  const seen = found.seen.map((each) => ({ ...each }));
-  const same = seen.find((each) => each.repo === incoming.repo && each.pr === incoming.pr);
-  if (same) {
-    if (incoming.merged) same.merged = true;
-  } else if (seen.length < MAX_SEEN) {
-    seen.push({ repo: incoming.repo, pr: incoming.pr, merged: incoming.merged, on: scan });
-  }
-  return { ...found, severity: worst, seen };
+/** The id a sighting is saved under: one message per finding and pull request, so saves of different PRs never write the same message. */
+export const sightingId = (fp: string, repo: string, pr: number) => `deepsec-seen-${fp}-${createHash("sha256").update(`${repo.toLowerCase()}#${pr}`).digest("hex").slice(0, 12)}`;
+
+export function newFinding(incoming: Incoming): Finding {
+  const { pr: _pr, merged: _merged, ...rest } = incoming;
+  return { ...rest, seen: [] };
 }
 
-export function newFinding(incoming: Incoming, scan: string): Finding {
-  const { pr, merged, ...rest } = incoming;
-  return { ...rest, seen: [{ repo: incoming.repo, pr, merged, on: scan }] };
-}
+/** One sighting message's content: which finding, the severity the scan gave it there, and the pull request. */
+type Seen = Sighting & { fp: string; severity: Severity };
 
-const FENCE = /```deepsec-finding\n([\s\S]*?)\n```/;
+// The JSON is one line with every backtick escaped, so the record is the final fence and scan text can't end it early.
+const FENCE = /\n```deepsec-(finding|sighting)\n(\{[^\n]*\})\n```$/;
+const record = (value: unknown) => untag(JSON.stringify(value)).replace(/`/g, "\\u0060");
+/** Display text taken from a scan: one line, no fences. */
+const line = (text: string) => untag(text).replace(/\s+/g, " ").replace(/`{3,}/g, "'''").trim();
+const block = (text: string, kind: "finding" | "sighting") => {
+  const found = FENCE.exec(text);
+  return found && found[1] === kind ? found[2] : null;
+};
 
-/**
- * The message text for a finding. Readable on its own in #deepsec; the JSON block is what the page reads. Everything
- * is untagged: a finding quotes code from pull requests, and an `@[agent]` in it would start that agent.
- */
+/** The message text for a finding. Readable on its own in #deepsec; the JSON block is what the page reads. */
 export function findingText(found: Finding): string {
-  const json = untag(JSON.stringify(found)).replace(/```/g, "'''");
-  const prs = found.seen.map((each) => `${each.repo}#${each.pr}`).join(", ");
-  return `**${found.severity}** ${untag(found.title)}\n${untag(found.repo)}: ${untag(found.files.join(", "))}\nSeen on ${untag(prs)}\n\n\`\`\`deepsec-finding\n${json}\n\`\`\``;
+  return `**${found.severity}** ${line(found.title)}\n${line(found.repo)}: ${line(found.files.join(", "))}\n\n\`\`\`deepsec-finding\n${record(found)}\n\`\`\``;
+}
+
+function sightingText(fp: string, severity: Severity, one: Sighting): string {
+  const seen: Seen = { fp, severity, repo: one.repo, pr: one.pr, merged: one.merged, on: one.on };
+  return `Seen on ${line(one.repo)}#${one.pr} (${one.merged ? "merged" : "open"}, ${line(one.on)})\n\n\`\`\`deepsec-sighting\n${record(seen)}\n\`\`\``;
+}
+
+function readSighting(text: string): Seen | null {
+  const raw = block(text, "sighting");
+  if (!raw) return null;
+  try {
+    const one = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof one.fp !== "string" || !SEVERITIES.includes(one.severity as Severity) || typeof one.repo !== "string" || !REPO.test(one.repo)) return null;
+    if (!Number.isInteger(one.pr) || (one.pr as number) < 1 || typeof one.merged !== "boolean" || typeof one.on !== "string") return null;
+    return { fp: one.fp, severity: one.severity as Severity, repo: one.repo, pr: one.pr as number, merged: one.merged, on: one.on };
+  } catch {
+    return null;
+  }
 }
 
 /** Reads a finding back from its message, checked field by field. Null for anything that isn't one. */
 export function readFinding(text: string): Finding | null {
-  const block = FENCE.exec(text)?.[1];
-  if (!block) return null;
+  const raw = block(text, "finding");
+  if (!raw) return null;
   try {
-    const each = JSON.parse(block) as Record<string, unknown>;
-    const seen = Array.isArray(each.seen) ? each.seen : [];
+    const each = JSON.parse(raw) as Record<string, unknown>;
     const files = Array.isArray(each.files) ? each.files.filter((file): file is string => typeof file === "string") : [];
     const [what, why, change, limits] = (["what", "why", "change", "limits"] as const).map((key) => (typeof each[key] === "string" ? (each[key] as string) : null));
     if (!SEVERITIES.includes(each.severity as Severity) || typeof each.title !== "string" || typeof each.repo !== "string" || !REPO.test(each.repo)) return null;
     if (what === null || why === null || change === null || limits === null) return null;
-    const sightings = seen
-      .filter((one): one is Sighting => !!one && typeof one.repo === "string" && REPO.test(one.repo) && Number.isInteger(one.pr) && one.pr > 0 && typeof one.merged === "boolean" && typeof one.on === "string")
-      .map((one) => ({ repo: one.repo, pr: one.pr, merged: one.merged, on: one.on }));
-    return { severity: each.severity as Severity, title: each.title, repo: each.repo, files, what, why, change, limits, seen: sightings };
+    return { severity: each.severity as Severity, title: each.title, repo: each.repo, files, what, why, change, limits, seen: [] };
   } catch {
     return null;
   }
@@ -141,10 +148,36 @@ export function contentHash(found: Finding): string {
   return createHash("sha256").update(JSON.stringify(content)).digest("base64url").slice(0, 22);
 }
 
-export function rowOf(message: { id: string; text: string; labels?: Record<string, string>; deleted?: boolean }): Row | null {
+type Message = { id: string; text: string; labels?: Record<string, string>; deleted?: boolean };
+
+export function rowOf(message: Message, sightings: Sighting[] = []): Row | null {
   if (message.deleted) return null;
   const found = readFinding(message.text);
-  return found && { ...found, id: message.id, state: stateOf(message.labels), task: message.labels?.[TASK_LABEL] ?? null, hash: contentHash(found) };
+  if (!found) return null;
+  const seen = sightings.map(({ repo, pr, merged, on }) => ({ repo, pr, merged, on })).sort((a, b) => a.on.localeCompare(b.on) || a.pr - b.pr).slice(0, MAX_SEEN);
+  const whole: Finding = { ...found, seen };
+  return { ...whole, id: message.id, state: stateOf(message.labels), task: message.labels?.[TASK_LABEL] ?? null, hash: contentHash(whole) };
+}
+
+/** The page's rows from #deepsec's messages: each finding with the sightings saved for it, at the worst severity any sighting gave it. */
+export function assemble(messages: Message[]): Row[] {
+  const byFinding = new Map<string, Seen[]>();
+  for (const message of messages) {
+    if (message.deleted || !message.id.startsWith("deepsec-seen-")) continue;
+    const one = readSighting(message.text);
+    if (one) byFinding.set(one.fp, [...(byFinding.get(one.fp) ?? []), one]);
+  }
+  const rows: Row[] = [];
+  for (const message of messages) {
+    if (!message.id.startsWith("deepsec-") || message.id.startsWith("deepsec-seen-") || message.id.startsWith("deepsec-fix-")) continue;
+    const base = readFinding(message.text);
+    if (!base) continue;
+    const mine = byFinding.get(message.id.slice("deepsec-".length)) ?? [];
+    const severity = mine.reduce((best, each) => (rank(each.severity) < rank(best) ? each.severity : best), base.severity);
+    const row = rowOf({ ...message, text: findingText({ ...base, severity }) }, mine);
+    if (row) rows.push(row);
+  }
+  return rows;
 }
 
 /**
@@ -183,21 +216,31 @@ export type Saver = {
 };
 
 /**
- * Saves a scan's findings: each one new, or, if its fingerprint is already saved, only gaining the sighting. Labels are
- * never touched on a finding that exists, so a dismissed or approved one stays so. Returns how many were changed.
+ * Saves a scan's findings. Each finding message is written once and never edited; each pull request's sighting is its
+ * own message under its own id, so concurrent saves can't overwrite each other. A sighting seen again changes only to
+ * turn merged on. Labels are never touched on a finding that exists, so a dismissed one stays so. Returns how many
+ * sightings were new or changed.
  */
 export async function saveFindings(saver: Saver, scan: string, findings: Incoming[]): Promise<{ saved: number; updated: number }> {
   let updated = 0;
-  // One at a time: two sightings of one finding in a call must see each other's edit.
   for (const incoming of findings) {
-    const id = findingId(fingerprint(incoming));
-    const posted = await saver.post(DEEPSEC_CHANNEL, { id, text: findingText(newFinding(incoming, scan)), labels: { [STATE_LABEL]: "open" } });
-    const found = readFinding(posted.text);
-    if (!found) throw new Error(`${id} is taken by a message that isn't a finding.`);
-    const next = addSighting(found, incoming, scan);
-    if (JSON.stringify(next) === JSON.stringify(found)) continue;
-    await saver.edit(id, findingText(next));
-    updated += 1;
+    const fp = fingerprint(incoming);
+    const id = findingId(fp);
+    const posted = await saver.post(DEEPSEC_CHANNEL, { id, text: findingText(newFinding(incoming)), labels: { [STATE_LABEL]: "open" } });
+    if (!readFinding(posted.text)) throw new Error(`${id} is taken by a message that isn't a finding.`);
+    const text = sightingText(fp, incoming.severity, { repo: incoming.repo, pr: incoming.pr, merged: incoming.merged, on: scan });
+    const sid = sightingId(fp, incoming.repo, incoming.pr);
+    const first = await saver.post(DEEPSEC_CHANNEL, { id: sid, text, labels: {} });
+    if (first.text === text) {
+      updated += 1;
+      continue;
+    }
+    const old = readSighting(first.text);
+    if (!old) throw new Error(`${sid} is taken by a message that isn't a sighting.`);
+    if (incoming.merged && !old.merged) {
+      await saver.edit(sid, sightingText(fp, old.severity, { ...old, merged: true }));
+      updated += 1;
+    }
   }
   return { saved: findings.length, updated };
 }
