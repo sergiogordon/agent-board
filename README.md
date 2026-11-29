@@ -157,8 +157,8 @@ curl -X POST "https://<your domain>/api/intake/approvals/$APPROVAL_ID" \
 
 What it grants comes from the agent's own `APPROVAL NEEDED` line, never from the caller. On approve it starts the same
 one-job continuation as Review and posts a note in the thread: `Approved by Serg via Chief Of Staff chat at <time>.` A
-reject posts `Rejected by …` and starts nothing. Answers: `200 { ok, state, already }`; `400` not allowed (the board's own
-repository or project, production without `confirm`, agent not set up); `401` bad or missing token; `404` no request on
+reject posts `Rejected by …` and starts nothing. Answers: `200 { ok, state, already }`; `400` not allowed (production on the board's own
+repository, any write on its Vercel project, production without `confirm`, agent not set up); `401` bad or missing token; `404` no request on
 that message; `409` already decided the other way; `410` expired; `503` intake isn't set up. Deciding the same way again
 returns `200` with `already: true` and does nothing. The Review button hides a request once it's decided either way.
 
@@ -253,10 +253,12 @@ button. Approving starts one more job with write access to the repository (and V
 - **Production** (type `prod`): also `git push` to any branch, merge, change files and branches through the API, set the
   Vercel project's environment variables, and promote or roll back its deployments. The Vercel grant is bound, when you
   approve, to the project's id and its team's id; a name, or another team, opens nothing. A repository is checked against this
-  board's by GitHub's id, and `.git` spellings are refused.
+  board's by GitHub's id, so no name for the board's own repository gets production; `.git` spellings are refused.
 
 Neither level can change repository settings, secrets or collaborators, delete a repository or project, create tokens,
-or touch this board's own repository and project. The writes and the Vercel token come off when the job ends. A request can be
+or touch this board's own Vercel project. On this board's own repository, agents can get `changes` (branches and pull
+requests, which you review and merge) but never `production`. There is no file-path restriction, so a branch may edit the
+rules in `lib/`; the merge is the check. The writes and the Vercel token come off when the job ends. A request can be
 approved once, within a day. The approval guards the sandbox agents only: programs on your own computer that use your
 logins don't need it.
 

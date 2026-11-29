@@ -50,8 +50,8 @@ const REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.\.?$)[A-Za-z0-9_.-]{1,100}$/;
 const PROJECT = /^(?!\.)[A-Za-z0-9_.-]{1,100}$/;
 
 /**
- * Checks what the owner chose. `own` is this site's repository and project: nothing may be granted on them, so an
- * agent can never rewrite the rules that hold it.
+ * Checks what the owner chose. `own` is this site's repository and project. The repository may be given `changes`
+ * (feature branches and pull requests, which the owner still reviews and merges), never `production`; the project gets no write grant at all.
  */
 export function checkGrant(input: { level: unknown; plan: string; repo: unknown; project: unknown; confirm: unknown }, own: { repo: string; project: string }): { grant: Grant } | { problem: string } {
   const level = input.level === "production" ? "production" : input.level === "changes" ? "changes" : null;
@@ -65,7 +65,7 @@ export function checkGrant(input: { level: unknown; plan: string; repo: unknown;
   if (project && level !== "production") return { problem: "Changing a Vercel project needs production approval." };
   if (level === "production" && input.confirm !== "prod") return { problem: 'Type "prod" to approve production access.' };
   const same = (a: string, b: string) => Boolean(b) && a.toLowerCase() === b.toLowerCase();
-  if (repo && same(repo, own.repo.replace(/\.git$/i, ""))) return { problem: "Agents can't be given write access to this board's own code." };
+  if (level === "production" && repo && same(repo, own.repo.replace(/\.git$/i, ""))) return { problem: "Agents can't be given production access to this board's own code." };
   if (project && (same(project, own.project) || same(project, own.repo.split("/")[1] ?? ""))) return { problem: "Agents can't be given write access to this board's own project." };
   return { grant: { level, plan: input.plan, ...(repo ? { repo } : {}), ...(project ? { project } : {}) } };
 }
@@ -78,7 +78,7 @@ export type Lookup = {
 
 /**
  * Pins a checked grant to what the owner approved, by permanent id rather than name. The repository is compared with this
- * board's own by GitHub's id, so a renamed or redirected name for the board's repository is refused too, and the grant
+ * board's own by GitHub's id, so a renamed or redirected name for the board's repository can't get production either, and the grant
  * then carries the canonical name and id. The Vercel project is looked up once, here, and the grant carries its id and
  * team id; the firewall holds the job to those, so a rename or a different team can't redirect it. Fails closed:
  * what can't be looked up isn't granted.
@@ -89,7 +89,7 @@ export async function bindGrant(grant: Grant, own: { repo: string; project: stri
     const found = await lookup.repo(grant.repo);
     if (!found) return { problem: "The agents' GitHub access can't find that repository." };
     if (!own.repoId) return { problem: "The site can't tell its own repository's id, so it won't grant write access." };
-    if (found.id === own.repoId || found.name.toLowerCase() === own.repo.toLowerCase().replace(/\.git$/, "")) return { problem: "Agents can't be given write access to this board's own code." };
+    if (grant.level === "production" && (found.id === own.repoId || found.name.toLowerCase() === own.repo.toLowerCase().replace(/\.git$/, ""))) return { problem: "Agents can't be given production access to this board's own code." };
     bound = { ...bound, repo: found.name, repoId: found.id };
   }
   if (grant.project) {

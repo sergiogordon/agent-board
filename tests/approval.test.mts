@@ -35,15 +35,19 @@ test("reads the request an agent ends with, and nothing else", () => {
   assert.equal(approvalRequest("```\nAPPROVAL NEEDED: repo=me/app — x\n```"), null);
 });
 
-test("only valid grants, production typed out, never on the board itself", () => {
+test("only valid grants, production typed out, no production or Vercel write on the board itself", () => {
   const own = { repo: "me/agent-board", project: "prj_board" };
   const ask = (over: object) => checkGrant({ level: "changes", plan: "p", repo: "me/app", project: "", confirm: "", ...over }, own);
   assert.ok("grant" in ask({}));
   assert.ok("problem" in ask({ level: "admin" }));
   assert.ok("problem" in ask({ repo: "" }));
   assert.ok("problem" in ask({ repo: "me/.." }));
-  assert.ok("problem" in ask({ repo: "Me/Agent-Board" }));
   for (const repo of ["me/agent-board.git", "Me/Agent-Board.GIT", "me/app.git"]) assert.ok("problem" in ask({ repo }), repo);
+  // The board's own repository takes feature-branch work in any casing, never production.
+  for (const repo of ["me/agent-board", "Me/Agent-Board"]) {
+    assert.ok("grant" in ask({ repo }), repo);
+    assert.ok("problem" in ask({ repo, level: "production", confirm: "prod" }), repo);
+  }
   assert.ok("problem" in ask({ level: "production" }));
   assert.ok("grant" in ask({ level: "production", confirm: "prod" }));
   assert.ok("problem" in ask({ project: "app" }));

@@ -64,24 +64,31 @@ test("a request that names a Vercel project is production and needs confirm: pro
   assert.equal(allowed.body.level, "production");
 });
 
-test("never grants write access to the board's own repository or project", async () => {
-  const { store, calls } = fake();
-  const self = ask("APPROVAL NEEDED: repo=sergiogordon/agent-board — change the rules");
-  assert.equal((await run(self, "approve", store)).status, 400);
-  const ownProject = fake({ lookup: { repo: async (name) => ({ id: "1", name }), project: async () => ({ id: own.project, teamId: "team_1" }) } });
-  assert.equal((await run(production, "approve", ownProject.store, { confirm: "prod" })).status, 400);
-  const unknown = fake({ lookup: { repo: async (name) => ({ id: "1", name }), project: async () => null } });
-  assert.equal((await run(production, "approve", unknown.store, { confirm: "prod" })).status, 400);
-  assert.equal(calls.starts.length + ownProject.calls.starts.length + unknown.calls.starts.length, 0);
+test("a changes grant on the board's own repository is approved, so agents can open pull requests on it", async () => {
+  const { store, calls } = fake({ lookup: { repo: async () => ({ id: own.repoId, name: own.repo }), project: async () => null } });
+  const self = ask("APPROVAL NEEDED: repo=sergiogordon/agent-board — open a pull request");
+  assert.equal((await run(self, "approve", store)).status, 200);
+  assert.deepEqual((calls.starts[0] as { grant: unknown }).grant, { level: "changes", plan: "open a pull request", repo: own.repo, repoId: own.repoId });
 });
 
-test("the board's repository is refused by GitHub's id, however it is named", async () => {
+test("never grants any write on the board's own Vercel project, found by its id", async () => {
+  const ownProject = fake({ lookup: { repo: async (name) => ({ id: "1", name }), project: async () => ({ id: own.project, teamId: "team_1" }) } });
+  assert.equal((await run(production, "approve", ownProject.store, { confirm: "prod" })).status, 400);
+  assert.equal(ownProject.calls.starts.length, 0);
+});
+
+test("a Vercel project that can't be found is never granted", async () => {
+  const unknown = fake({ lookup: { repo: async (name) => ({ id: "1", name }), project: async () => null } });
+  assert.equal((await run(production, "approve", unknown.store, { confirm: "prod" })).status, 400);
+  assert.equal(unknown.calls.starts.length, 0);
+});
+
+test("production on the board's repository is refused by GitHub's id, however it is named", async () => {
   const lookups = (repo: Store["lookup"]["repo"]) => fake({ lookup: { repo, project: async () => ({ id: "prj_app", teamId: "team_1" }) } });
-  // A renamed or redirected name for the board's repository resolves to the board's id, or to its current name.
-  const redirected = lookups(async () => ({ id: own.repoId, name: "sergiogordon/agent-board" }));
-  assert.equal((await run(changes, "approve", redirected.store)).status, 400);
-  const renamedAway = lookups(async () => ({ id: "100", name: "sergiogordon/old-name" }));
-  assert.equal((await run(changes, "approve", renamedAway.store)).status, 400);
+  // A renamed or redirected name resolves to the board's id under another name, or to the board's name under another id.
+  const prod = (id: string, name: string) => run(ask("APPROVAL NEEDED: repo=acme/app project=app-web — ship"), "approve", lookups(async () => ({ id, name })).store, { confirm: "prod" });
+  assert.equal((await prod(own.repoId, "sergiogordon/old-name")).status, 400);
+  assert.equal((await prod("1", own.repo)).status, 400);
   // A name GitHub can't find isn't granted, and a .git spelling never reaches a lookup.
   const missing = lookups(async () => null);
   assert.equal((await run(changes, "approve", missing.store)).status, 400);
