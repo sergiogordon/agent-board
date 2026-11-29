@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { changeOf, foldSeen, frame, laterSeen, lastPosts, mapLimit, reconnectDelay } from "../lib/live.ts";
+import { changeOf, foldSeen, frame, laterSeen, lastPosts, mapLimit, readyFrame, reconnectDelay, retryingFrame } from "../lib/live.ts";
 
 const post = (actor: string, at: string, channel = "inbox") => ({ type: "message.posted", createdAt: at, message: { channel, by: { actor } } });
 
@@ -56,4 +56,9 @@ test("reconnecting waits a short random time after a planned end, and backs off 
   assert.ok(reconnectDelay(1, 0) >= 500 && reconnectDelay(1, 1) <= 1000);
   assert.ok(reconnectDelay(3, 0.5) > reconnectDelay(1, 0.5));
   for (const n of [6, 10, 50]) assert.ok(reconnectDelay(n, 1) <= 30_000 && reconnectDelay(n, 0) >= 15_000);
+});
+
+test("the feed's state frames are named events with no data of substance", () => {
+  assert.equal(readyFrame(), "event: ready\ndata: {}\n\n");
+  assert.equal(retryingFrame(), "event: retrying\ndata: {}\n\n");
 });

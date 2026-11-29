@@ -1,22 +1,48 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claimLost, claimTask, claimToken, closing, finishTask, keepTask, LEASE_SECONDS, openTask, RENEW_EVERY_MS, taskOutcome, taskTarget, wantsTask, within } from "../lib/tasks.ts";
+import { claimLost, claimTask, claimToken, closing, definitive, finishTask, keepTask, LEASE_SECONDS, ownTask, postIntake, RENEW_BEFORE_MS, renewDue, taskOutcome, within } from "../lib/tasks.ts";
 
+const never = () => new Promise<never>(() => {});
 const held = () => {
   const calls: string[] = [];
   return { calls, complete: async (r?: string) => void calls.push(`complete:${r}`), fail: async (r: string) => void calls.push(`fail:${r}`), renew: async () => void calls.push("renew") };
 };
 
-test("makes a task of the thread's root, a new one or the one continued", async () => {
-  assert.equal(taskTarget({ id: "7", re: null }), "7");
-  assert.equal(taskTarget({ id: "9", re: "7" }), "7");
-  const made: unknown[] = [];
-  assert.ok(await openTask({ create: async (t) => void made.push(t) }, { id: "9", re: "7" }));
-  assert.deepEqual(made, [{ re: "7" }]);
+const where = { channel: "work" };
+const input = { id: "intake-1", text: "@[x] do it", labels: { intake: "serg" } };
+const writer = (over: Record<string, unknown> = {}) => {
+  const calls: string[] = [];
+  const w = {
+    calls,
+    post: async (c: string) => (calls.push(`post:${c}`), { id: "1", re: null, channel: c }),
+    reply: async (t: string) => (calls.push(`reply:${t}`), { id: "9", re: t, channel: "work" }),
+    tasks: { create: async (c: string) => (calls.push(`create:${c}`), { task: { id: "1", re: null, channel: c } }) },
+    ...over,
+  };
+  return w;
+};
+
+test("a new intake thread is made a task in the same write as its message", async () => {
+  const w = writer();
+  const out = await postIntake(w, where, input);
+  assert.deepEqual(w.calls, ["create:work"]);
+  assert.equal(out.task, true);
+  assert.equal(out.posted.id, "1");
 });
 
-test("a task the board refuses never fails the intake call", async () => {
-  assert.equal(await openTask({ create: async () => Promise.reject(new Error("already a task")) }, { id: "7", re: null }), false);
+test("a reply never makes a task", async () => {
+  const w = writer();
+  const out = await postIntake(w, { thread: "7", channel: "work" }, input);
+  assert.deepEqual(w.calls, ["reply:7"]);
+  assert.equal(out.task, false);
+});
+
+test("a task the board refuses or is slow to make still posts the job, plainly", async () => {
+  const refused = writer({ tasks: { create: async () => Promise.reject(new Error("no_tasks")) } });
+  assert.deepEqual(await postIntake(refused, where, input), { posted: { id: "1", re: null, channel: "work" }, task: false });
+  const slow = writer({ tasks: { create: never } });
+  assert.equal((await postIntake(slow, where, input, 20)).task, false);
+  assert.deepEqual(slow.calls, ["post:work"]);
 });
 
 test("claims with the board's proof, and retries while the task is still being made", async () => {
@@ -58,7 +84,6 @@ test("settles the held task the way the job ended, and says if the claim was los
   assert.equal(await finishTask(lost, null, "x"), false);
 });
 
-const never = () => new Promise<never>(() => {});
 const lost = () => Object.assign(new Error("claim_lost"), { code: "claim_lost", status: 409 });
 
 test("renewing reports the new end of the lease, and a lapsed claim instead of throwing", async () => {
@@ -67,10 +92,20 @@ test("renewing reports the new end of the lease, and a lapsed claim instead of t
   assert.deepEqual(await keepTask({ ...held(), renew: async () => Promise.reject(new Error("503")) }), { ok: false, lost: false });
 });
 
-test("the lease is the hosted board's cap and is renewed by time, twice inside it", () => {
+test("renewal is scheduled from the end of the lease the board gave, and a failed try stays due", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const at = (ms: number) => new Date(now + ms).toISOString();
+  assert.ok(!renewDue(at(LEASE_SECONDS * 1000), now, now));
+  assert.ok(!renewDue(at(RENEW_BEFORE_MS + 1000), now, now));
+  assert.ok(renewDue(at(RENEW_BEFORE_MS), now, now));
+  assert.ok(renewDue(at(-5000), now, now));
+  // Without a usable end it counts from the claim.
+  assert.ok(!renewDue(undefined, now + 100_000, now) && renewDue(undefined, now + 150_000, now) && renewDue("junk", now + 150_000, now));
+});
+
+test("a lease is the hosted board's cap and is renewed with time to retry before it ends", () => {
   assert.equal(LEASE_SECONDS, 300);
-  assert.equal(RENEW_EVERY_MS, 120_000);
-  assert.ok(RENEW_EVERY_MS * 2 < LEASE_SECONDS * 1000);
+  assert.ok(RENEW_BEFORE_MS >= 60_000 && RENEW_BEFORE_MS < LEASE_SECONDS * 1000);
   const asked: (number | undefined)[] = [];
   return keepTask({ ...held(), renew: async (lease) => void asked.push(lease) }).then(() => assert.deepEqual(asked, [300]));
 });
@@ -82,7 +117,6 @@ test("only claim_lost counts as a lost claim", () => {
 });
 
 test("a task call that never answers times out instead of holding the job", async () => {
-  assert.equal(await openTask({ create: never }, { id: "1", re: null }, 20), false);
   assert.equal(await claimTask(never, 3, async () => {}, 20), null);
   assert.equal(await finishTask({ ...held(), complete: never }, null, "x", 20), false);
   assert.equal(await finishTask({ ...held(), fail: never }, "stopped", null, 20), false);
@@ -98,28 +132,51 @@ test("within gives a call a signal that is aborted at the deadline", async () =>
 
 test("a result post that fails still fails the task with a reason, and the error surfaces", async () => {
   const task = held();
-  await assert.rejects(closing(async () => Promise.reject(new Error("board down")), task, null, "answer"), /board down/);
+  await assert.rejects(closing(async () => Promise.reject(new Error("board down")), async () => {}, task, null, "answer"), /board down/);
   assert.deepEqual(task.calls, ["fail:The result couldn't be posted."]);
 });
 
 test("a closing that works settles the task once, after the posts", async () => {
   const task = held();
   const order: string[] = [];
-  const out = await closing(async () => (order.push("posted"), "id"), { ...task, complete: async (r) => void order.push(`complete:${r}`) }, null, "Done.");
+  const out = await closing(async () => (order.push("posted"), "id"), async () => void order.push("tidied"), { ...task, complete: async (r) => void order.push(`complete:${r}`) }, null, "Done.");
   assert.equal(out, "id");
-  assert.deepEqual(order, ["posted", "complete:Done."]);
+  assert.deepEqual(order, ["posted", "tidied", "complete:Done."]);
   assert.deepEqual(task.calls, []);
 });
 
 test("closing with no held task only runs the posts", async () => {
-  assert.equal(await closing(async () => 1, null, null, "x"), 1);
+  assert.equal(await closing(async () => 1, async () => {}, null, null, "x"), 1);
 });
 
-test("a task is claimed only for jobs intake started or asked for", () => {
-  assert.ok(wantsTask({ labels: { intake: "serg" } }, {}));
-  assert.ok(wantsTask({}, { labels: { intake: "serg" } }));
-  assert.ok(!wantsTask({ labels: {} }, { labels: {} }));
-  assert.ok(!wantsTask(undefined, undefined));
+test("a status line that can't be cleared doesn't fail a task whose result is out", async () => {
+  const task = held();
+  await assert.rejects(closing(async () => "id", async () => Promise.reject(new Error("edit failed")), task, null, "Answer."), /edit failed/);
+  assert.deepEqual(task.calls, ["complete:Answer."]);
+});
+
+const root = { id: "7", re: null, by: { actor: "vercel:project:p:production+serg" }, labels: { intake: "serg" }, task: { claim: null } };
+
+test("a job claims only the task made for its own intake request", () => {
+  assert.ok(ownTask(root, "7", "serg"));
+  assert.ok(!ownTask(root, "9", "serg"), "a reply or later tag in the thread");
+  assert.ok(!ownTask({ ...root, task: undefined }, "7", "serg"), "no task was made");
+  assert.ok(!ownTask({ ...root, task: { claim: { actor: "x" } } }, "7", "serg"), "someone holds it");
+  assert.ok(!ownTask({ ...root, labels: {} }, "7", "serg"), "not an intake post");
+  assert.ok(!ownTask({ ...root, by: { actor: "vercel:user:u_1+other" } }, "7", "serg"), "someone else's message with the label");
+  assert.ok(!ownTask({ ...root, by: { actor: "vercel:user:u_1" } }, "7", "serg"));
+  assert.ok(!ownTask({ ...root, re: "3" }, "7", "serg"));
+  assert.ok(!ownTask(root, "7", null));
+  assert.ok(!ownTask(undefined, "7", "serg"));
+});
+
+test("a definitive refusal ends the claim tries at once; a missing task or a stumble is retried", async () => {
+  assert.ok(definitive(Object.assign(new Error("x"), { code: "task_claimed", status: 409 })));
+  assert.ok(!definitive(Object.assign(new Error("x"), { code: "not_a_task", status: 404 })));
+  assert.ok(!definitive(new Error("503")));
+  let tries = 0;
+  assert.equal(await claimTask(async () => (tries += 1, Promise.reject(Object.assign(new Error("held"), { code: "task_claimed", status: 409 }))), 3, async () => {}), null);
+  assert.equal(tries, 1);
 });
 
 test("the claim token is a stable HMAC of the job, 43 characters, and none without a secret", () => {

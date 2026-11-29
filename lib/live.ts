@@ -37,6 +37,20 @@ export function frame(change: Change): string {
   return `event: change\ndata: ${JSON.stringify(change)}\n\n`;
 }
 
+/**
+ * Sent once the board's own feed is open and following (and again each time it resumes): the moment after which no
+ * change can be missed. The tab refreshes on it, not on its own connection opening, so a change between its first
+ * snapshot and the feed starting can't fall in a gap.
+ */
+export function readyFrame(): string {
+  return "event: ready\ndata: {}\n\n";
+}
+
+/** Sent when the board's feed is down and backing off: the tab catches up on a timer, hidden or not, until `ready`. */
+export function retryingFrame(): string {
+  return "event: retrying\ndata: {}\n\n";
+}
+
 /** When each actor last posted, from messages of any channels. */
 export function lastPosts(messages: { createdAt: string; by: { actor: string } }[]): Record<string, string> {
   const seen: Record<string, string> = {};

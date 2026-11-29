@@ -1,6 +1,6 @@
 import { connection } from "next/server";
 import { fail, team } from "@/lib/board";
-import { changeOf, frame, LIVE_SECONDS, PING_MS } from "@/lib/live";
+import { changeOf, frame, LIVE_SECONDS, PING_MS, readyFrame, retryingFrame } from "@/lib/live";
 
 export const maxDuration = 300;
 
@@ -52,7 +52,10 @@ export async function GET(request: Request) {
         limit = setTimeout(cleanup, LIVE_SECONDS * 1000);
         void (async () => {
           try {
-            for await (const event of team.events({}, { signal: stop.signal })) {
+            // `ready` goes out only once the board's feed is following from its head, so the tab's refresh on it
+            // sees everything up to there, and the feed carries everything after.
+            const onState = (state: "live" | "retrying") => send(state === "live" ? readyFrame() : retryingFrame());
+            for await (const event of team.events({}, { signal: stop.signal, onState })) {
               const change = changeOf(event);
               if (change) send(frame(change));
             }

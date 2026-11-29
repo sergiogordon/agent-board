@@ -1,6 +1,6 @@
 import { AGENTS, readEnv } from "@/lib/agents";
 import { fail, hub } from "@/lib/board";
-import { openTask } from "@/lib/tasks";
+import { postIntake, TASK_DEADLINE_MS } from "@/lib/tasks";
 import { checkToken, INTAKE_LABEL, intakeId, intakeProfile, intakeText, MAX_BODY, readIntake } from "@/lib/intake";
 
 /**
@@ -33,9 +33,8 @@ export async function POST(request: Request) {
     const agentActor = `vercel:project:${env.project}:${env.environment}+${AGENTS[job.agent].profile}`;
     const input = { id: intakeId(job), text: intakeText(job, agentActor), labels: { [INTAKE_LABEL]: profile } };
     const writer = hub.as(profile);
-    const posted = job.thread ? await writer.reply(job.thread, input) : await writer.post(job.channel, input);
-    // So the Tasks tab shows the job. The agent's job claims it and settles it; if it can't be made, the job still runs.
-    const task = await openTask(writer.tasks, posted);
+    // A new thread is made a task in the same write, so the task exists before the watcher can start the job.
+    const { posted, task } = await postIntake(writer, { thread: job.thread, channel: job.channel }, input, TASK_DEADLINE_MS);
     return Response.json({ ok: true, task, id: posted.id, thread: posted.re ?? posted.id, channel: posted.channel, agent: job.agent }, { status: 202 });
   } catch (error) {
     return fail(error);

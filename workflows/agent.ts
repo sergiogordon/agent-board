@@ -2,7 +2,7 @@ import { createHook, sleep } from "workflow";
 import { type AgentKey, LIMITS } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import * as job from "@/lib/agent-job";
-import { type Kept, type Proof, RENEW_EVERY_MS } from "@/lib/tasks";
+import { type Kept, type Proof, renewDue } from "@/lib/tasks";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
 export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
@@ -14,12 +14,20 @@ export async function agentJob(input: Job) {
   const opened = await begin(input);
   if (!opened.status) return { outcome: opened.reason };
   const status = opened.status;
-  // Set once the job holds its task, if it has one.
+  // Set once the job holds its task, if it has one; `settled` once the task has been given its end.
   let proof: Proof | null = null;
+  let settled = false;
+  // Every exit settles the job's own task: it claims it then, if it hasn't yet, and gives it its end.
+  const closeTask = async () => {
+    const held = proof ?? (settled ? null : await claim(input));
+    settled = true;
+    proof = null;
+    return held;
+  };
 
   try {
     if (!(await takeSlot(input.agent))) {
-      await end(input, status, `I've reached today's limit of ${LIMITS.perDay} jobs. Tag me again tomorrow (UTC).`, null);
+      await end(input, status, `I've reached today's limit of ${LIMITS.perDay} jobs. Tag me again tomorrow (UTC).`, null, undefined, await closeTask());
       return { outcome: "daily limit" };
     }
 
@@ -28,62 +36,64 @@ export async function agentJob(input: Job) {
       const lock = createHook({ token: `${input.agent}:lock` });
       if (!(await lock.getConflict())) break;
       if (waited >= LIMITS.queueSeconds) {
-        await end(input, status, "I waited an hour for another job to finish and gave up. Tag me again.", null);
+        await end(input, status, "I waited an hour for another job to finish and gave up. Tag me again.", null, undefined, await closeTask());
         return { outcome: "queue timeout" };
       }
       if (waited === 0) await note(input, status, "Queued behind another job.");
       if (await stopping(input)) {
-        await end(input, status, "Stopped before starting.", null);
+        await end(input, status, "Stopped before starting.", null, undefined, await closeTask());
         return { outcome: "stopped" };
       }
       await sleep("20s");
     }
 
-    // Held from here, not from the queue, so the lease covers only the time the job runs.
-    proof = await claim(input);
     try {
       // The ticket deadline comes from here, in the run, and is passed to every step: nothing in the sandbox can move it.
       const began = Math.floor(Date.now() / 1000);
       const memory = await recall(input);
       const launched = await launch(input, status, began, memory.notes);
+      // Held from here, once the job has started, so none of the lease goes on the queue, recall or launch.
+      proof = await claim(input);
+      let claimedAt = Date.now();
       if (!launched.ok) {
-        const settling = proof;
-        proof = null;
-        await end(input, status, launched.reason, null, undefined, settling);
+        await end(input, status, launched.reason, null, undefined, await closeTask());
         return { outcome: "not started" };
       }
       await note(input, status, memory.failed ? 'On it, without shared memory: Notion couldn\'t be read. Reply "stop" to end this.' : 'On it. Reply "stop" to end this.');
 
       let state = "running";
-      // Renewed by elapsed time, until the board says the claim is over.
-      let renewed = Date.now();
+      // Renewed from the end of the lease the board last gave, until the board says the claim is over. A try that failed
+      // in passing stays due, and is made again on the next pass while lease time remains.
       let stopped = false;
       // The agent is stopped from inside at the time limit; this is the backstop.
       for (let waited = 0; state === "running" && waited < LIMITS.jobSeconds + 120; ) {
         const pause = waited < 60 ? 5 : 15;
         await sleep(pause * 1000);
         waited += pause;
-        if (proof && Date.now() - renewed >= RENEW_EVERY_MS) {
-          renewed = Date.now();
+        if (proof && renewDue(proof.until, Date.now(), claimedAt)) {
           const kept = await renew(input, proof);
-          if (kept.ok) proof = { ...proof, until: kept.until ?? proof.until };
-          else if (kept.lost) proof = null; // the board ended the claim: stop renewing, and nothing is left to settle
+          if (kept.ok) {
+            proof = { ...proof, until: kept.until ?? proof.until };
+            claimedAt = Date.now();
+          } else if (kept.lost) {
+            // The board ended the claim: stop renewing, and leave nothing to settle or claim again.
+            proof = null;
+            settled = true;
+          }
         }
         if (!stopped && (await stopping(input))) stopped = await halt(input);
         state = await check(input, status, began);
       }
       const answer = await collect(input, state, stopped);
       // The task is settled once: a later failure in this run must not write a second terminal state.
-      const settling = proof;
-      proof = null;
-      await end(input, status, answer.note, answer.text, answer.full, settling);
+      await end(input, status, answer.note, answer.text, answer.full, await closeTask());
       if (answer.text) await remember(input, answer.text);
       return { outcome: answer.note ?? "answered" };
     } finally {
       await shutDown(input);
     }
   } catch (error) {
-    await end(input, status, "Something went wrong on the site's side and I couldn't finish. The run's log has the details.", null, undefined, proof);
+    await end(input, status, "Something went wrong on the site's side and I couldn't finish. The run's log has the details.", null, undefined, await closeTask().catch(() => null));
     throw error;
   }
 }
