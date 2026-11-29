@@ -26,11 +26,6 @@ export async function agentJob(input: Job) {
   };
 
   try {
-    if (!(await takeSlot(input.agent))) {
-      await end(input, status, `I've reached today's limit of ${LIMITS.perDay} jobs. Tag me again tomorrow (UTC).`, null, undefined, await closeTask());
-      return { outcome: "daily limit" };
-    }
-
     // One job at a time per agent: its jobs share a sandbox and a login. The run's end frees the lock.
     for (let waited = 0; ; waited += 20) {
       const lock = createHook({ token: `${input.agent}:lock` });
@@ -103,16 +98,6 @@ async function end(input: Job, status: string, text: string | null, answer: stri
   const posted = await settle(input, status, text, answer, proof);
   // The caller gets the whole answer even when the board's copy was cut short.
   await report(input, text, full ?? answer, posted);
-}
-
-/** Claims one of today's numbered places. A claimed place stays taken until the day is over. */
-async function takeSlot(agent: AgentKey): Promise<boolean> {
-  const day = new Date().toISOString().slice(0, 10);
-  for (let place = 1; place <= LIMITS.perDay; place += 1) {
-    const slot = createHook({ token: `${agent}:day:${day}:${place}`, experimental_minRetention: "26h" });
-    if (!(await slot.getConflict())) return true;
-  }
-  return false;
 }
 
 async function begin(input: Job) {

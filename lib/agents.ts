@@ -12,8 +12,6 @@ export const LIMITS = {
   jobSeconds: 30 * 60,
   /** How long a sandbox stays up with no job in it, such as after someone connects by hand. */
   idleSeconds: 5 * 60,
-  /** How many jobs each agent may start in one UTC day. */
-  perDay: 100,
   /** How long a job may wait for the one before it. */
   queueSeconds: 60 * 60,
   /** How often a gateway agent's sign-ins are renewed while its job runs. */
