@@ -191,7 +191,7 @@ export function Deepsec() {
               {rows.length === 0 && <p className="mt-1 text-sm text-muted-foreground">Findings appear after the nightly scan saves them.</p>}
             </div>
           )}
-          {full && <p className="mb-2 text-xs text-muted-foreground">Showing the newest 200 saved findings.</p>}
+          {full && <p className="mb-2 text-xs text-muted-foreground">Some older findings may not be shown.</p>}
           <ul className="space-y-2">
             {shown.map((row) => (
               <Finding key={row.id} row={row} onChanged={load} />

@@ -1,17 +1,14 @@
 import { fail, team } from "@/lib/board";
-import { assemble, DEEPSEC_CHANNEL } from "@/lib/deepsec";
-
-const LIMIT = 200;
+import { assemble, readAll } from "@/lib/deepsec";
 
 /**
  * The saved Deepsec findings for the page: every state, deduped (one row per distinct finding, with each pull request
- * it was seen on). The page filters and sorts. `full` is true when the channel may hold more than was read.
+ * it was seen on). The page filters and sorts. `full` is true only if the read hit its page cap.
  */
 export async function GET() {
   try {
-    const page = await team.channel(DEEPSEC_CHANNEL).messages({ limit: LIMIT });
-    const rows = assemble(page.messages.filter((message) => !message.re));
-    return Response.json({ rows, full: page.messages.length >= LIMIT }, { headers: { "cache-control": "no-store" } });
+    const all = await readAll((query) => team.threads(query));
+    return Response.json({ rows: assemble(all.messages), full: all.full }, { headers: { "cache-control": "no-store" } });
   } catch (error) {
     return fail(error);
   }

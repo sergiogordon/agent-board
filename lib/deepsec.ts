@@ -76,8 +76,8 @@ export function readFindings(body: unknown): { scan: string; findings: Incoming[
   return { scan, findings };
 }
 
-/** The id a sighting is saved under: one message per finding and pull request, so saves of different PRs never write the same message. */
-export const sightingId = (fp: string, repo: string, pr: number) => `deepsec-seen-${fp}-${createHash("sha256").update(`${repo.toLowerCase()}#${pr}`).digest("hex").slice(0, 12)}`;
+/** The id a sighting is saved under: one message per finding, pull request, severity and merged state, so no save ever edits a message and overlapping saves can't overwrite each other. */
+export const sightingId = (fp: string, repo: string, pr: number, severity: Severity, merged: boolean) => `deepsec-seen-${fp}-${createHash("sha256").update(`${repo.toLowerCase()}#${pr}:${severity}:${merged}`).digest("hex").slice(0, 12)}`;
 
 export function newFinding(incoming: Incoming): Finding {
   const { pr: _pr, merged: _merged, ...rest } = incoming;
@@ -161,23 +161,48 @@ export function rowOf(message: Message, sightings: Sighting[] = []): Row | null 
 
 /** The page's rows from #deepsec's messages: each finding with the sightings saved for it, at the worst severity any sighting gave it. */
 export function assemble(messages: Message[]): Row[] {
-  const byFinding = new Map<string, Seen[]>();
+  const byFinding = new Map<string, Map<string, Seen>>();
   for (const message of messages) {
     if (message.deleted || !message.id.startsWith("deepsec-seen-")) continue;
     const one = readSighting(message.text);
-    if (one) byFinding.set(one.fp, [...(byFinding.get(one.fp) ?? []), one]);
+    if (!one) continue;
+    // One entry per pull request: its worst severity, merged if any sighting of it was merged, first day seen.
+    const prs = byFinding.get(one.fp) ?? new Map<string, Seen>();
+    const key = `${one.repo.toLowerCase()}#${one.pr}`;
+    const had = prs.get(key);
+    prs.set(key, had ? { ...had, severity: rank(one.severity) < rank(had.severity) ? one.severity : had.severity, merged: had.merged || one.merged, on: one.on < had.on ? one.on : had.on } : one);
+    byFinding.set(one.fp, prs);
   }
   const rows: Row[] = [];
   for (const message of messages) {
     if (!message.id.startsWith("deepsec-") || message.id.startsWith("deepsec-seen-") || message.id.startsWith("deepsec-fix-")) continue;
     const base = readFinding(message.text);
     if (!base) continue;
-    const mine = byFinding.get(message.id.slice("deepsec-".length)) ?? [];
+    const mine = [...(byFinding.get(message.id.slice("deepsec-".length))?.values() ?? [])];
     const severity = mine.reduce((best, each) => (rank(each.severity) < rank(best) ? each.severity : best), base.severity);
     const row = rowOf({ ...message, text: findingText({ ...base, severity }) }, mine);
     if (row) rows.push(row);
   }
   return rows;
+}
+
+/** The most thread-list pages read, so a runaway channel can't make a request loop for long. */
+const MAX_PAGES = 40;
+
+/**
+ * Every root message in #deepsec, however many there are: the channel read only gives the newest page and can't page
+ * back, so this pages through threads (each finding and each sighting is its own root) newest first.
+ */
+export async function readAll(threads: (query: { channel: string; limit: number; before?: string }) => Promise<{ threads: { message: Message }[]; older?: string | null }>): Promise<{ messages: Message[]; full: boolean }> {
+  const messages: Message[] = [];
+  let before: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const got = await threads({ channel: DEEPSEC_CHANNEL, limit: 100, ...(before ? { before } : {}) });
+    messages.push(...got.threads.map((thread) => thread.message));
+    if (!got.older) return { messages, full: false };
+    before = got.older;
+  }
+  return { messages, full: true };
 }
 
 /**
@@ -212,13 +237,12 @@ export const purposeFor = (decision: "approve", id: string, hash: string) => `de
 /** The two board calls saving needs. `post` under an id already used returns the first post, as the board does. */
 export type Saver = {
   post(channel: string, input: { id: string; text: string; labels: Record<string, string> }): Promise<{ text: string }>;
-  edit(id: string, text: string): Promise<unknown>;
 };
 
 /**
- * Saves a scan's findings. Each finding message is written once and never edited; each pull request's sighting is its
- * own message under its own id, so concurrent saves can't overwrite each other. A sighting seen again changes only to
- * turn merged on. Labels are never touched on a finding that exists, so a dismissed one stays so. Returns how many
+ * Saves a scan's findings. Nothing is ever edited: each finding is one message, and each sighting (pull request, severity, merged state) is
+ * its own message under its own id, so concurrent saves can't overwrite each other and a rescan that raises severity or
+ * merges the PR adds a message that the page folds in. Labels are never touched on a finding that exists, so a dismissed one stays so. Returns how many
  * sightings were new or changed.
  */
 export async function saveFindings(saver: Saver, scan: string, findings: Incoming[]): Promise<{ saved: number; updated: number }> {
@@ -229,18 +253,10 @@ export async function saveFindings(saver: Saver, scan: string, findings: Incomin
     const posted = await saver.post(DEEPSEC_CHANNEL, { id, text: findingText(newFinding(incoming)), labels: { [STATE_LABEL]: "open" } });
     if (!readFinding(posted.text)) throw new Error(`${id} is taken by a message that isn't a finding.`);
     const text = sightingText(fp, incoming.severity, { repo: incoming.repo, pr: incoming.pr, merged: incoming.merged, on: scan });
-    const sid = sightingId(fp, incoming.repo, incoming.pr);
+    const sid = sightingId(fp, incoming.repo, incoming.pr, incoming.severity, incoming.merged);
     const first = await saver.post(DEEPSEC_CHANNEL, { id: sid, text, labels: {} });
-    if (first.text === text) {
-      updated += 1;
-      continue;
-    }
-    const old = readSighting(first.text);
-    if (!old) throw new Error(`${sid} is taken by a message that isn't a sighting.`);
-    if (incoming.merged && !old.merged) {
-      await saver.edit(sid, sightingText(fp, old.severity, { ...old, merged: true }));
-      updated += 1;
-    }
+    if (!readSighting(first.text)) throw new Error(`${sid} is taken by a message that isn't a sighting.`);
+    if (first.text === text) updated += 1;
   }
   return { saved: findings.length, updated };
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { arrange, assemble, contentHash, findingText, fingerprint, fixAsk, type Incoming, newFinding, NO_FILTER, passkeyMissing, readFinding, readFindings, rowOf, saveFindings, type Saver, STATE_LABEL } from "../lib/deepsec.ts";
+import { arrange, assemble, contentHash, findingText, fingerprint, fixAsk, type Incoming, newFinding, NO_FILTER, passkeyMissing, readFinding, readFindings, rowOf, readAll, saveFindings, type Saver, STATE_LABEL } from "../lib/deepsec.ts";
 
 const base: Incoming = { severity: "HIGH", title: "Shell injection in job runner", repo: "sergiogordon/agent-board", files: ["lib/agent-job.ts"], what: "w", why: "y", change: "c", limits: "l", pr: 12, merged: false };
 const incoming = (over: Partial<Incoming> = {}): Incoming => ({ ...base, ...over });
@@ -13,10 +13,6 @@ function board() {
       await new Promise((resolve) => setImmediate(resolve));
       if (!messages.has(input.id)) messages.set(input.id, { text: input.text, labels: input.labels });
       return { text: messages.get(input.id)!.text };
-    },
-    edit: async (id, text) => {
-      await new Promise((resolve) => setImmediate(resolve));
-      messages.get(id)!.text = text;
     },
   };
   return { messages, saver };
@@ -127,4 +123,35 @@ test("titles and paths with newlines and fences can't change what the saved reco
   assert.deepEqual(found.files, [evil + ".ts", "b```.ts"]);
   assert.equal(found.what, "a\nb```");
   assert.equal(found.severity, "HIGH");
+});
+
+test("a rescan of the same PR at a higher severity raises the finding's severity and its approval hash", async () => {
+  // Bug caught: a rescan marked the same PR CRITICAL but the row stayed MEDIUM with the same hash, so the owner approved a stale risk.
+  const { messages, saver } = board();
+  await saveFindings(saver, "2026-11-28", [incoming({ pr: 12, severity: "MEDIUM" })]);
+  const before = rowsOf(messages)[0];
+  await Promise.all([saveFindings(saver, "2026-11-29", [incoming({ pr: 12, severity: "CRITICAL", merged: true })]), saveFindings(saver, "2026-11-29", [incoming({ pr: 12, severity: "LOW" })])]);
+  const after = rowsOf(messages)[0];
+  assert.equal(before.severity, "MEDIUM");
+  assert.equal(after.severity, "CRITICAL");
+  assert.notEqual(after.hash, before.hash);
+  assert.deepEqual(after.seen.map((each) => [each.pr, each.merged]), [[12, true]]);
+});
+
+test("reading the channel follows every page, so an old finding is found beyond the newest page (the newest page alone drops the finding)", async () => {
+  // Bug caught: only the newest messages were read, so an old finding whose sightings kept coming vanished and couldn't be approved or dismissed.
+  const { messages, saver } = board();
+  await saveFindings(saver, "2026-11-01", [incoming({ title: "old finding", pr: 1 })]);
+  for (let pr = 2; pr < 40; pr += 1) await saveFindings(saver, "2026-11-02", [incoming({ title: "old finding", pr })]);
+  const roots = [...messages].map(([id, m]) => ({ id, ...m }));
+  const pages = (size: number) => async (query: { before?: string }) => {
+    const end = query.before ? Number(query.before) : roots.length;
+    const start = Math.max(0, end - size);
+    return { threads: roots.slice(start, end).map((message) => ({ message })), older: start > 0 ? String(start) : null };
+  };
+  const { messages: all, full } = await readAll(pages(15));
+  assert.equal(full, false);
+  const rows = assemble(all);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].seen.length, 39);
 });

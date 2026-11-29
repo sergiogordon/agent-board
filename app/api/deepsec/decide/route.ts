@@ -2,15 +2,15 @@ import { AGENTS, readEnv } from "@/lib/agents";
 import { readAssertion } from "@/lib/approval-link";
 import { checkPasskey, passkeyRequest, passkeyRequired } from "@/lib/approvals";
 import { fail, hub, sameOrigin, team } from "@/lib/board";
-import { assemble, DEEPSEC_CHANNEL, fixAsk, fixId, passkeyMissing, purposeFor, STATE_LABEL, TASK_LABEL } from "@/lib/deepsec";
+import { assemble, fixAsk, fixId, passkeyMissing, purposeFor, readAll, STATE_LABEL, TASK_LABEL } from "@/lib/deepsec";
 import { INTAKE_LABEL, intakeProfile } from "@/lib/intake";
 import { postIntake, TASK_DEADLINE_MS } from "@/lib/tasks";
 
 /** The finding a request names: a root message in #deepsec that reads as a finding. */
 async function load(id: unknown) {
   if (typeof id !== "string" || !id.startsWith("deepsec-") || id.length > 64) return null;
-  const page = await team.channel(DEEPSEC_CHANNEL).messages({ limit: 200 });
-  return assemble(page.messages.filter((message) => !message.re)).find((row) => row.id === id) ?? null;
+  const all = await readAll((query) => team.threads(query));
+  return assemble(all.messages).find((row) => row.id === id) ?? null;
 }
 
 /**
