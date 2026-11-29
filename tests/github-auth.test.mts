@@ -8,7 +8,7 @@ const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 const app = { GITHUB_APP_ID: "123", GITHUB_APP_PRIVATE_KEY: pem.replace(/\n/g, "\\n"), GITHUB_APP_INSTALLATION_ID: "9" };
 
 function mint() {
-  const seen: { url: string; auth: string; body: { permissions: Record<string, string>; repositories?: string[] } }[] = [];
+  const seen: { url: string; auth: string; body: { permissions: Record<string, string>; repositories?: string[]; repository_ids?: number[] } }[] = [];
   const fetcher = async (url: string, init?: RequestInit) => {
     seen.push({ url, auth: String((init?.headers as Record<string, string>).authorization), body: JSON.parse(String(init?.body)) });
     return new Response(JSON.stringify({ token: "ghs_minted" }), { status: 201 });
@@ -33,8 +33,9 @@ test("a plain job gets a read-only token, an approved one write on its one repos
   assert.ok(Object.values(read.seen[0].body.permissions).every((level) => level === "read"), "read only");
 
   const changes = mint();
-  await githubToken({ repos: ["o/r"], write: "changes" }, app, changes.fetcher);
-  assert.deepEqual(changes.seen[0].body.repositories, ["r"]);
+  await githubToken({ repos: ["o/r"], repoIds: ["77"], write: "changes" }, app, changes.fetcher);
+  assert.deepEqual(changes.seen[0].body.repository_ids, [77], "limited to the approved id, not a name");
+  assert.equal(changes.seen[0].body.repositories, undefined);
   assert.equal(changes.seen[0].body.permissions.contents, "write");
   assert.equal(changes.seen[0].body.permissions.actions, undefined, "no workflow control below production");
   assert.equal(permissionsFor("production").actions, "write");
@@ -54,9 +55,37 @@ test("when GitHub won't mint, there is no quiet fallback to something broader", 
   await assert.rejects(githubToken({}, { ...app, AGENT_GITHUB_TOKEN: "ghp_broad" }, refuse), /wouldn't mint/);
 });
 
-test("without an App, a token the site holds is used; without either, none", async () => {
+test("without an App, a token the site holds is used to read, never to write; without either, none", async () => {
   assert.equal(await githubToken({}, { AGENT_GITHUB_TOKEN: " ghp_a\n b " }), "ghp_ab");
   assert.equal(await githubToken({}, {}), undefined);
+  assert.equal(await githubToken({ repos: ["o/r"], repoIds: ["7"], write: "changes" }, { AGENT_GITHUB_TOKEN: "ghp_broad" }), undefined, "the broad token can't be narrowed, so it never writes");
+});
+
+test("half an App setup is refused, with the stopgap token never taking over", async () => {
+  const fetcher = mint().fetcher;
+  for (const missing of ["GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_INSTALLATION_ID"]) {
+    const partial = { ...app, AGENT_GITHUB_TOKEN: "ghp_broad", [missing]: undefined };
+    await assert.rejects(githubToken({}, partial, fetcher), new RegExp(`partly set up: ${missing}`));
+    await assert.rejects(githubToken({ repos: ["o/r"], repoIds: ["7"], write: "changes" }, { ...partial, [missing]: "  " }, fetcher), /partly set up/);
+  }
+});
+
+test("a write token needs the approved repository's id", async () => {
+  const sent = mint();
+  for (const need of [{ write: "changes" as const }, { repos: ["o/r"], write: "changes" as const }, { repos: ["o/r"], repoIds: ["r"], write: "production" as const }, { repoIds: [], write: "changes" as const }]) {
+    await assert.rejects(githubToken(need, app, sent.fetcher), /repository's id/);
+  }
+  assert.equal(sent.seen.length, 0, "nothing was minted");
+});
+
+test("the read allowlist fails closed: malformed or empty never means the whole installation", async () => {
+  for (const bad of [",", "a", "o/r, bad name", "o/", "/r", "o/r,,"]) {
+    await assert.rejects(githubToken({}, { ...app, AGENT_READ_REPOS: bad }, mint().fetcher), /malformed/, bad);
+  }
+  const unset = mint();
+  await githubToken({}, { ...app, AGENT_READ_REPOS: "  " }, unset.fetcher);
+  assert.equal(unset.seen[0].body.repositories, undefined, "unset or blank means the installation, as installed");
+  await assert.rejects(githubToken({ repos: [] }, app, mint().fetcher), /malformed/);
 });
 
 test("a repository is known by its permanent id and current name", async () => {

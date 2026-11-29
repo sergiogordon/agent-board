@@ -77,7 +77,7 @@ const grant = { level: "changes" as const, plan: "fix", repo: "o/r", push: false
 /** Whether the sandbox's firewall, for a change approved on o/r, lets this call through: GitHub's API, or the broker. */
 function firewallAllows({ method, path }: Call): boolean {
   const rules = accessRules({ github: "gh-token" }, grant);
-  const [host, url] = path.startsWith("/broker/") ? ["board.example", path.replace("/broker/", "/api/broker/tkt.sig/")] : ["api.github.com", `/repos/o/r${path}`];
+  const [host, url] = path.startsWith("/broker/") ? ["board.example", path.replace("/broker/", "/api/broker/")] : ["api.github.com", `/repos/o/r${path}`];
   const rule = rules[host].find(({ match }) => {
     const pattern = (match?.path as { regex: string } | undefined)?.regex;
     if (match?.method && !match.method.includes(method)) return false;

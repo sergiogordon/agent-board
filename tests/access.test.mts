@@ -94,8 +94,8 @@ test("an approved change sends commits through the API and moves refs only throu
 test("the broker is reachable for this job's ticket only, and only for the three ref operations", () => {
   const host = (grant: Parameters<typeof accessRules>[1]) => accessRules({ github: "gh-token" }, grant)["board.example"];
   const rules = host(approvedGrant);
-  for (const op of ["create", "update", "replace"]) assert.equal(decide(rules, "POST", `/api/broker/tkt.sig/${op}`), "signed", op);
-  for (const [method, url] of [["GET", "/api/broker/tkt.sig/create"], ["POST", "/api/broker/other.sig/create"], ["POST", "/api/broker/tkt.sig/delete"], ["POST", "/api/broker/tkt.sig/create/x"], ["POST", "/api/state"], ["POST", "/"]]) {
+  for (const op of ["create", "update", "replace"]) assert.equal(decide(rules, "POST", `/api/broker/${op}`), "signed", op);
+  for (const [method, url] of [["GET", "/api/broker/create"], ["POST", "/api/broker/tkt.sig/create"], ["POST", "/api/broker/delete"], ["POST", "/api/broker/create/x"], ["POST", "/api/state"], ["POST", "/"]]) {
     assert.equal(decide(rules, method, url), "blocked", `${method} ${url}`);
   }
   // No broker for a job without a changes grant on a repository, or for production, which has raw push.
@@ -128,4 +128,24 @@ test("a changes grant can't git push, whatever GitHub guards; the broker's setup
   assert.equal(decide(pushing["github.com"], "POST", "/o/r.git/git-receive-pack"), "blocked");
   const production = accessRules({ github: "gh-token" }, { level: "production", plan: "ship", repo: "o/r", push: true });
   assert.equal(decide(production["github.com"], "POST", "/o/r.git/git-receive-pack"), "signed");
+});
+
+test("blob, tree and commit writes carry the installation token, and the ticket travels as a header, not in a path", () => {
+  const rules = accessRules({ github: "ghs_secret" }, { ...approvedGrant, branches: { main: "main", broker: { host: "board.example", ticket: "tkt.sig", bypass: "byp" } } });
+  const headers = (host: string, method: string, url: string) => {
+    const rule = rules[host].find(({ match }) => !match || ((!match.method || match.method.includes(method)) && (!match.path || new RegExp((match.path as { regex: string }).regex.replace(/^\(\?i\)/, ""), "i").test(url))));
+    return rule?.transform?.[0]?.headers;
+  };
+  for (const kind of ["blobs", "trees", "commits"]) assert.equal(headers("api.github.com", "POST", `/repos/o/r/git/${kind}`)?.authorization, "Bearer ghs_secret", kind);
+  const sent = headers("board.example", "POST", "/api/broker/replace");
+  assert.equal(sent?.["x-agent-board-ticket"], "tkt.sig");
+  assert.equal(sent?.["x-vercel-protection-bypass"], "byp");
+  assert.equal(sent?.authorization, undefined, "no GitHub token goes to the broker's host");
+  assert.doesNotMatch(JSON.stringify(rules["board.example"].map(({ match }) => match)), /tkt/);
+});
+
+test("the Vercel examples keep the team id, for rollback as for the others", () => {
+  const note = accessNote({ vercel: "v" }, { level: "production", plan: "x", project: "p", projectId: "prj_1", teamId: "team_9", push: false });
+  assert.match(note, /rollback\/\{deploymentId\}\?teamId=team_9/);
+  assert.match(note, /promote\/\{deploymentId\}\?teamId=team_9/);
 });

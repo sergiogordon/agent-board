@@ -13,8 +13,11 @@ import { createHmac, createSign } from "node:crypto";
 
 export type Level = "changes" | "production";
 
-/** What a job needs: the repositories (`owner/name`), and write access at a level, or reading only. */
-export type Need = { repos?: string[]; write?: Level };
+/**
+ * What a job needs: the repositories (`owner/name`), and write access at a level, or reading only. A write token is
+ * always limited to repository ids (`repoIds`, GitHub's permanent ids), never to names, which can be renamed or reused.
+ */
+export type Need = { repos?: string[]; repoIds?: string[]; write?: Level };
 
 type Env = Record<string, string | undefined>;
 type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
@@ -37,23 +40,48 @@ export function appJwt(appId: string, privateKey: string, now = Date.now()): str
   return `${head}.${createSign("RSA-SHA256").update(head).sign(privateKey, "base64url")}`;
 }
 
-/** Whether the site has a GitHub App set up for minting. */
+const APP_VARS = ["GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_INSTALLATION_ID"] as const;
+
+/** Whether the site has a GitHub App set up for minting. Half a setup isn't one: see `githubToken`. */
 export function hasApp(env: Env): boolean {
-  return Boolean(env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY && env.GITHUB_APP_INSTALLATION_ID);
+  return APP_VARS.every((name) => Boolean(env[name]?.trim()));
+}
+
+/** Throws when only some of the App's settings exist, so a typo or a missing variable can't quietly drop to a broader token. */
+export function checkApp(env: Env): void {
+  const missing = APP_VARS.filter((name) => !env[name]?.trim());
+  if (missing.length > 0 && missing.length < APP_VARS.length) throw new Error(`The GitHub App is only partly set up: ${missing.join(", ")} missing`);
+}
+
+const READ_REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.\.?$)[A-Za-z0-9_.-]{1,100}$/;
+
+/**
+ * The repository names a read token is limited to, from the job or from `AGENT_READ_REPOS`. Unset means the whole
+ * installation, which is what it is installed for. Set but malformed or empty throws: it never widens by being wrong.
+ */
+export function readNames(repos: string[] | undefined, env: Env): string[] {
+  const listed = repos ?? (env.AGENT_READ_REPOS === undefined || env.AGENT_READ_REPOS.trim() === "" ? undefined : env.AGENT_READ_REPOS.split(",").map((each) => each.trim()));
+  if (!listed) return [];
+  if (listed.length === 0 || listed.some((each) => !READ_REPO.test(each))) throw new Error("The list of repositories agents may read is malformed; each must be owner/name");
+  return [...new Set(listed.map((each) => each.split("/")[1]))];
 }
 
 /**
- * A token for one job. Undefined when the site has no GitHub credential for agents. Throws if the App is set up and
- * GitHub refuses to mint: a job must never quietly fall back to something broader.
+ * A token for one job. Undefined when the site has no GitHub credential for agents. Throws if the App is partly set up,
+ * or set up and GitHub refuses to mint: a job must never quietly fall back to something broader. The stopgap
+ * `AGENT_GITHUB_TOKEN` is used only when no App setting exists at all, and only for reading: it can't be narrowed to
+ * one repository, so it is never used for a write. A write needs `repoIds`.
  */
 export async function githubToken(need: Need, env: Env = process.env, fetcher: Fetch = fetch): Promise<string | undefined> {
-  if (!hasApp(env)) return env.AGENT_GITHUB_TOKEN?.replace(/\s+/g, "") || undefined;
+  checkApp(env);
+  if (!hasApp(env)) return need.write ? undefined : env.AGENT_GITHUB_TOKEN?.replace(/\s+/g, "") || undefined;
+  if (need.write && !(need.repoIds?.length && need.repoIds.every((id) => /^[1-9][0-9]*$/.test(id)))) throw new Error("A write token needs the approved repository's id");
   const key = env.GITHUB_APP_PRIVATE_KEY!.replace(/\\n/g, "\n");
-  const names = [...new Set((need.repos ?? env.AGENT_READ_REPOS?.split(",") ?? []).map((repo) => repo.trim().split("/").pop() ?? "").filter(Boolean))];
-  const response = await fetcher(`https://api.github.com/app/installations/${encodeURIComponent(env.GITHUB_APP_INSTALLATION_ID!)}/access_tokens`, {
+  const scope = need.write ? { repository_ids: need.repoIds!.map(Number) } : readNames(need.repos, env).length ? { repositories: readNames(need.repos, env) } : {};
+  const response = await fetcher(`https://api.github.com/app/installations/${encodeURIComponent(env.GITHUB_APP_INSTALLATION_ID!.trim())}/access_tokens`, {
     method: "POST",
-    headers: { authorization: `Bearer ${appJwt(env.GITHUB_APP_ID!, key)}`, accept: "application/vnd.github+json", "content-type": "application/json" },
-    body: JSON.stringify({ permissions: permissionsFor(need.write), ...(names.length ? { repositories: names } : {}) }),
+    headers: { authorization: `Bearer ${appJwt(env.GITHUB_APP_ID!.trim(), key)}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+    body: JSON.stringify({ permissions: permissionsFor(need.write), ...scope }),
   });
   if (!response.ok) throw new Error(`GitHub wouldn't mint a token (${response.status})`);
   const token = (await response.json()).token;

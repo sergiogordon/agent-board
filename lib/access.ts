@@ -71,9 +71,10 @@ const disguised: NetworkPolicyRule = { match: { method: WRITES, path: { regex: "
  * or a tag, and whether a move is forced, which this firewall can't see. Refs go through the site's broker instead,
  * which does look (see `brokerRules`). Nothing can be deleted.
  */
-function branchRules(repo: string): NetworkPolicyRule[] {
+function branchRules(repo: string, token: string | undefined): NetworkPolicyRule[] {
   const base = `(?i)^/repos/${escape(repo)}/git`;
-  const allow = (method: string[], path: string): NetworkPolicyRule => ({ match: { method, path: { regex: `${base}${path}$` } }, transform: through });
+  // Signed like every other write to GitHub: the sandbox holds no token, so an unsigned request would be anonymous.
+  const allow = (method: string[], path: string): NetworkPolicyRule => ({ match: { method, path: { regex: `${base}${path}$` } }, transform: signedFor(token, false) });
   return [
     { match: { method: WRITES, path: { regex: `${base}/refs.*` } }, ...refuse },
     { match: { method: ["DELETE"], path: { regex: `${base}/` } }, ...refuse },
@@ -81,10 +82,13 @@ function branchRules(repo: string): NetworkPolicyRule[] {
   ];
 }
 
-/** The one route to the site's broker, which the job's ticket opens: ref writes for this repository, and nothing else. */
+/**
+ * The routes to the site's broker: ref writes for this job's repository, and nothing else. The job's ticket is added
+ * here as a header, so the sandbox never holds it and it appears in no URL.
+ */
 function brokerRules(broker: { ticket: string; bypass?: string }): NetworkPolicyRule[] {
-  const headers: Record<string, string> = broker.bypass ? { "x-vercel-protection-bypass": broker.bypass } : { "x-agent-board": "allowed" };
-  return [{ match: { method: ["POST"], path: { regex: `^/api/broker/${escape(broker.ticket)}/(create|update|replace)$` } }, transform: [{ headers }] }, refuse];
+  const headers: Record<string, string> = { "x-agent-board-ticket": broker.ticket, ...(broker.bypass ? { "x-vercel-protection-bypass": broker.bypass } : {}) };
+  return [{ match: { method: ["POST"], path: { regex: "^/api/broker/(create|update|replace)$" } }, transform: [{ headers }] }, refuse];
 }
 
 /** Writes on one repository: talking about code, and for production, changing what's on its branches. */
@@ -132,7 +136,7 @@ export function accessRules(access: Access, grant?: Allowed): Record<string, Net
   for (const host of DOWNLOAD_ONLY) rules[host] = [{ match: { method: WRITES }, ...refuse }];
 
   const allow = (match: NetworkPolicyMatch, basic = false): NetworkPolicyRule => ({ match, transform: signedFor(access.github, basic) });
-  const branches = grant?.repo && grant.branches && grant.level === "changes" ? branchRules(grant.repo) : [];
+  const branches = grant?.repo && grant.branches && grant.level === "changes" ? branchRules(grant.repo, access.github) : [];
   rules["api.github.com"] = [disguised, ...branches, ...(grant ? githubWrites(grant).map((match) => allow(match)) : []), allow({ method: READS }), refuse];
   if (grant?.repo && grant.level === "changes" && grant.branches?.broker) rules[grant.branches.broker.host] = brokerRules(grant.branches.broker);
   rules["github.com"] = [
@@ -174,7 +178,7 @@ function grantNote(grant: Allowed): string[] {
   }
   if (grant.project && grant.projectId && grant.teamId) {
     const team = grant.teamId.startsWith("team_") ? `&teamId=${grant.teamId}` : "";
-    lines.push(`  - Vercel project ${grant.project} (id ${grant.projectId}): you may set environment variables (POST https://api.vercel.com/v10/projects/${grant.projectId}/env?upsert=true${team}) and move production (POST /v10/projects/${grant.projectId}/promote/{deploymentId}${team ? `?${team.slice(1)}` : ""}, or /v1/projects/${grant.projectId}/rollback/{deploymentId}). Use the project id exactly, not its name${team ? ", and keep the teamId parameter" : ""}.`);
+    lines.push(`  - Vercel project ${grant.project} (id ${grant.projectId}): you may set environment variables (POST https://api.vercel.com/v10/projects/${grant.projectId}/env?upsert=true${team}) and move production (POST /v10/projects/${grant.projectId}/promote/{deploymentId}${team ? `?${team.slice(1)}` : ""}, or POST /v1/projects/${grant.projectId}/rollback/{deploymentId}${team ? `?${team.slice(1)}` : ""}). Use the project id exactly, not its name${team ? ", and keep the teamId parameter" : ""}.`);
   }
   lines.push("  - Everything else stays read-only.");
   return lines;

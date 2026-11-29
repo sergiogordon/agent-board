@@ -4,7 +4,7 @@ import { type Access, accessRules, type Allowed, mayAccess, PUSH_BRANCH } from "
 import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
 import { signTicket } from "@/lib/broker";
-import { githubToken, hasApp } from "@/lib/github-auth";
+import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
@@ -53,7 +53,7 @@ async function gatewayToken() {
 
 /** What a job's GitHub token may do: read only, or write on the approved repository. Minted here, never inside the sandbox. */
 function githubNeed(grant: Grant | undefined) {
-  return grant?.repo ? { repos: [grant.repo], write: grant.level } : {};
+  return grant?.repo ? { repos: [grant.repo], ...(grant.repoId ? { repoIds: [grant.repoId] } : {}), write: grant.level } : {};
 }
 
 /** The owner's Vercel token, for agents allowed it. It stays outside the sandbox. */
@@ -61,8 +61,20 @@ function vercelToken(agent: Agent) {
   return mayAccess(agent.key, process.env) ? process.env.AGENT_VERCEL_TOKEN?.replace(/\s+/g, "") || undefined : undefined;
 }
 
-async function accessFor(agent: Agent, grant?: Grant): Promise<Access> {
-  return { github: await githubToken(githubNeed(grant)), vercel: vercelToken(agent) };
+/**
+ * The job's logins and its grant held to the repository the owner approved. A write token is limited to that
+ * repository's id, and what its name resolves to now must be that same id: after a rename, transfer or name reuse the job
+ * gets no write access to anything. Throws, with the reason, when that can't be shown.
+ */
+async function accessFor(agent: Agent, grant?: Grant): Promise<{ access: Access; grant: Grant | undefined }> {
+  const github = await githubToken(githubNeed(grant));
+  const access = { github, vercel: vercelToken(agent) };
+  if (!grant?.repo) return { access, grant };
+  if (!grant.repoId) throw new Error("The approval has no repository id, so it can't be used. Ask for approval again.");
+  if (!github) return { access, grant };
+  const found = await canonicalRepo(grant.repo, github);
+  if (!found || found.id !== grant.repoId) throw new Error(`${grant.repo} is no longer the repository that was approved (renamed, moved or reused), so the approval was not used. Ask for approval again.`);
+  return { access, grant: { ...grant, repo: found.name } };
 }
 
 /** The repository's default branch, which an approved job may never change. Undefined if it can't be read. */
@@ -76,8 +88,8 @@ async function mainBranch(token: string, repo: string): Promise<string | undefin
   }
 }
 
-/** How long a job's broker ticket lasts after it began, which is also what lets a renewal rebuild the same ticket. */
-const TICKET_SECONDS = 2 * 3600;
+/** How long a job's broker ticket lasts after it began: the job's own limit and a short margin, which is also what lets a renewal rebuild the same ticket. The ticket also ends with the job (see lib/job-live.ts). */
+const TICKET_SECONDS = LIMITS.jobSeconds + 5 * 60;
 
 /** The site's broker address, which the firewall opens for one job's ticket. Undefined if the site has none set up. */
 function brokerHost(): string | undefined {
@@ -89,10 +101,10 @@ function brokerHost(): string | undefined {
   }
 }
 
-/** The address a job's push tool sends ref changes to, ticket included. */
+/** The address a job's push tool sends ref changes to. The ticket isn't in it: the firewall adds it as a header. */
 function brokerUrl(allow: Allowed | undefined): string {
   const broker = allow?.branches?.broker;
-  return broker ? `https://${broker.host}/api/broker/${broker.ticket}` : "";
+  return broker ? `https://${broker.host}/api/broker` : "";
 }
 
 /**
@@ -100,7 +112,7 @@ function brokerUrl(allow: Allowed | undefined): string {
  * branch. A `changes` job sends commits through the API, and moves branches through the site's broker, which allows
  * branches other than main and never tags. Without a repository, a credential, or the broker's setup, it can't send code.
  */
-async function allowed(token: string | undefined, grant: Grant | undefined, began: number): Promise<Allowed | undefined> {
+async function allowed(input: Job, token: string | undefined, grant: Grant | undefined, began: number): Promise<Allowed | undefined> {
   if (!grant) return undefined;
   if (!grant.repo || !token) return { ...grant, push: false };
   if (grant.level === "production") return { ...grant, push: true };
@@ -108,7 +120,8 @@ async function allowed(token: string | undefined, grant: Grant | undefined, bega
   const secret = process.env.BROKER_SECRET?.trim();
   const host = brokerHost();
   if (!main || !secret || !host) return { ...grant, push: false };
-  const ticket = signTicket({ repo: grant.repo, main, exp: began + TICKET_SECONDS }, secret);
+  if (!grant.repoId) return { ...grant, push: false };
+  const ticket = signTicket({ repo: grant.repo, repoId: grant.repoId, agent: input.agent, thread: input.thread, job: input.id, exp: began + TICKET_SECONDS }, secret);
   return { ...grant, push: false, branches: { main, broker: { host, ticket, bypass: process.env.VERCEL_AUTOMATION_BYPASS_SECRET?.trim() || undefined } } };
 }
 
@@ -247,8 +260,14 @@ export async function launch(input: Job, memory: { notes: string } | null = null
 
   // Brings the firewall and timeout up to date, including a sign-in replaced since the last job.
   const began = Math.floor(Date.now() / 1000);
-  const access = await accessFor(agent, input.grant);
-  const grant = await allowed(access.github, input.grant, began);
+  let bound: Awaited<ReturnType<typeof accessFor>>;
+  try {
+    bound = await accessFor(agent, input.grant);
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : "I couldn't set up GitHub access, so I can't start." };
+  }
+  const access = bound.access;
+  const grant = await allowed(input, access.github, bound.grant, began);
   await sandbox.update({ networkPolicy: await network(agent, access, grant), timeout: LIMITS.idleSeconds * 1000 });
   await keepUp(sandbox);
   if (agent.key === "codex") {
@@ -287,10 +306,10 @@ export async function check(input: Job): Promise<string> {
   const sandbox = await open(agent);
   // A gateway agent's Vercel identity and a GitHub App token last about an hour, so a long job renews them every few minutes.
   if ((agent.gateway || hasApp(process.env)) && (await shell(sandbox, renewalDue(dir))).out === "due") {
-    const access = await accessFor(agent, input.grant);
     const began = Number((await shell(sandbox, `cat ${dir}/began`)).out) || Math.floor(Date.now() / 1000);
-    await sandbox
-      .update({ networkPolicy: await network(agent, access, await allowed(access.github, input.grant, began)) })
+    // If the approved repository can't be shown to be the same any more, nothing is renewed and the tokens run out.
+    await accessFor(agent, input.grant)
+      .then(async ({ access, grant }) => sandbox.update({ networkPolicy: await network(agent, access, await allowed(input, access.github, grant, began)) }))
       .then(() => shell(sandbox, `date +%s > ${dir}/renewed`))
       .catch(() => {});
   }
