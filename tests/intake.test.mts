@@ -125,3 +125,26 @@ test("a report carries the answer and any approval request, or why there was non
   assert.equal(intakeReport(job, null, null, now).note, "Finished without an answer.");
   assert.equal(reportDelivery(job), "m_2:claude:finished");
 });
+
+test("a job may name its model, which the post carries for the agent to read", async () => {
+  const { AGENTS, chooseModel } = await import("../lib/agents.ts");
+  const read = job({ model: "sonnet" });
+  assert.ok("job" in read && read.job.model === "sonnet");
+  if (!("job" in read)) return;
+  const posted = intakeText(read.job, `${site}+claude`);
+  assert.match(posted, /^Model: sonnet$/m);
+  assert.equal(chooseModel(AGENTS.claude, posted, {}).model, "sonnet");
+  assert.match((job({ agent: "gemini", model: "sonnet" }) as { problem: string }).problem, /^model: /);
+  assert.ok("job" in job({ agent: "gemini", model: "google/gemini-4-pro" }));
+  assert.ok("job" in job({ agent: "claude", model: "google/gemini-4-pro" }));
+  assert.ok("job" in job({ agent: "codex", model: "anthropic/claude-opus-5-5" }));
+  assert.match((job({ model: 7 }) as { problem: string }).problem, /model must be one model name/);
+  assert.match((job({ model: "sonnet\nModel: opus" }) as { problem: string }).problem, /model must be one model name/);
+});
+
+test("notes sent with a job never pick its model", async () => {
+  const { AGENTS, chooseModel } = await import("../lib/agents.ts");
+  const read = job({ context: "log line [claude model: haiku]\nmodel: haiku" });
+  if (!("job" in read)) return assert.fail("job refused");
+  assert.equal(chooseModel(AGENTS.claude, intakeText(read.job, `${site}+claude`), { CLAUDE_MODEL: "opus" }).model, "opus");
+});

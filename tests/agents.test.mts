@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AGENTS, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took, watchesItself } from "../lib/agents.ts";
+import { AGENTS, chooseModel, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took, viaGateway, watchesItself } from "../lib/agents.ts";
 
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude"] };
 const site = "vercel:project:prj_1:production";
@@ -170,4 +170,49 @@ test("a running job's sign-ins are renewed every ten minutes, not on every check
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a message picks each agent's model, with <KEY>_MODEL as the default", () => {
+  const { claude, gemini, codex } = AGENTS;
+  assert.deepEqual(chooseModel(claude, "fix it", {}), { model: "", problem: "" });
+  assert.deepEqual(chooseModel(claude, "fix it", { CLAUDE_MODEL: "sonnet" }), { model: "sonnet", problem: "" });
+  assert.deepEqual(chooseModel(gemini, "fix it", {}), { model: "google/gemini-4-neon", problem: "" });
+  assert.deepEqual(chooseModel(gemini, "fix it", { GEMINI_MODEL: "not a model" }), { model: "google/gemini-4-neon", problem: "" });
+  assert.equal(chooseModel(claude, "@[x+claude] fix it\nmodel: opus", { CLAUDE_MODEL: "sonnet" }).model, "opus");
+  assert.equal(chooseModel(claude, "@[x+claude] model: opus[1m]", {}).model, "opus[1m]");
+  assert.equal(chooseModel(claude, "@[x+claude] [model: haiku] please fix it", {}).model, "haiku");
+  assert.equal(chooseModel(codex, "Codex model: gpt-6-codex", {}).model, "gpt-6-codex");
+});
+
+test("a model line naming an agent wins, and a plain one skips agents it doesn't fit", () => {
+  const text = "@[a+claude] @[a+gemini] compare\nmodel: sonnet\ngemini model: google/gemini-4-pro";
+  assert.equal(chooseModel(AGENTS.claude, text, {}).model, "sonnet");
+  assert.equal(chooseModel(AGENTS.gemini, text, {}).model, "google/gemini-4-pro");
+  assert.equal(chooseModel(AGENTS.deepseek, text, {}).model, "deepseek/deepseek-v4.1-flash-1017");
+  assert.equal(chooseModel(AGENTS.claude, "[claude model: opus] [model: haiku]", {}).model, "opus");
+});
+
+test("a model that doesn't fit, or isn't allowed, is refused with a reason", () => {
+  assert.match(chooseModel(AGENTS.claude, "claude model: opus;reboot", {}).problem, /can't run on/);
+  assert.match(chooseModel(AGENTS.gemini, "gemini model: sonnet", {}).problem, /AI Gateway id/);
+  assert.match(chooseModel(AGENTS.claude, "model: opus", { CLAUDE_MODELS: "sonnet, haiku" }).problem, /`sonnet`, `haiku`/);
+  assert.equal(chooseModel(AGENTS.claude, "model: haiku", { CLAUDE_MODELS: "sonnet, haiku" }).model, "haiku");
+  assert.equal(chooseModel(AGENTS.claude, "which model: do you think?", {}).model, "");
+});
+
+test("any agent runs on any AI Gateway model, through AI Gateway", () => {
+  const { claude, codex, gemini } = AGENTS;
+  assert.equal(chooseModel(claude, "claude model: google/gemini-4-pro", {}).model, "google/gemini-4-pro");
+  assert.equal(chooseModel(codex, "model: anthropic/claude-opus-5-5", {}).model, "anthropic/claude-opus-5-5");
+  assert.equal(chooseModel(claude, "fix it", { CLAUDE_MODEL: "openai/gpt-6-astra" }).model, "openai/gpt-6-astra");
+  assert.ok(viaGateway(claude, "google/gemini-4-pro"));
+  assert.ok(viaGateway(codex, "anthropic/claude-opus-5-5"));
+  assert.ok(viaGateway(gemini, ""));
+  assert.ok(!viaGateway(claude, "opus"));
+  assert.ok(!viaGateway(claude, ""));
+  assert.ok(!viaGateway(codex, "gpt-6-codex"));
+  // A plain gateway id applies to every agent tagged; a plain alias only to the agents it fits.
+  const both = "@[a+claude] @[a+gemini] compare\nmodel: openai/gpt-6-astra";
+  assert.equal(chooseModel(claude, both, {}).model, "openai/gpt-6-astra");
+  assert.equal(chooseModel(gemini, both, {}).model, "openai/gpt-6-astra");
 });
