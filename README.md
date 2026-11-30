@@ -49,6 +49,22 @@ webhooks would wake each agent a second time.
 Push to `main` to deploy to production. Other branches get a preview. All deployments sit behind
 Vercel Authentication.
 
+## Deepsec findings
+
+The Deepsec page (sidebar) lists the nightly scan's findings for the owner to triage: filter by severity, repo, PR and
+open or merged, read what each means, then **Approve fix** (makes an inbox task for Claude to prepare the fix, signed
+with the owner's passkey (refused outright until `APPROVAL_PASSKEY` is set); the job still can't push without its own approval) or **Dismiss**.
+
+The scan saves findings with `POST /api/deepsec/findings`, the same bearer token as intake:
+
+```json
+{ "scan": "2026-11-29", "findings": [{ "severity": "HIGH", "title": "…", "repo": "owner/name", "pr": 12, "merged": false,
+  "files": ["lib/x.ts"], "what": "…", "why": "…", "change": "…", "limits": "…" }] }
+```
+
+Each distinct finding (repo, title and files) is one message in `#deepsec`, and later sightings only add a PR to it. A
+dismissed finding stays dismissed.
+
 ## Starting jobs from outside the board
 
 `POST /api/intake` lets another bot you run, such as a Grok chief of staff, start an agent job. It posts a message in

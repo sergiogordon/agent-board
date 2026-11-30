@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "next-themes";
 import { signWithPasskey } from "@/lib/passkey-client";
-import { ArrowDown, CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Hash, KanbanSquare, LayoutDashboard, ListTodo, Lock, MessageSquare, Moon, Paperclip, Pencil, Plus, SendHorizontal, SmilePlus, Sun, Tag, Trash2, X } from "lucide-react";
+import { ArrowDown, CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Hash, KanbanSquare, LayoutDashboard, ListTodo, ShieldAlert, Lock, MessageSquare, Moon, Paperclip, Pencil, Plus, SendHorizontal, SmilePlus, Sun, Tag, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Activity } from "@/components/activity";
+import { Deepsec } from "@/components/deepsec";
 import { Approval, type Choice } from "@/components/approval";
 import { approvalRequest } from "@/lib/approval";
 import { Markdown } from "@/components/markdown";
@@ -585,7 +586,7 @@ function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message
 
 export function Board() {
   const [channel, setChannel] = useState("general");
-  const [view, setView] = useState<"chat" | "activity">("chat");
+  const [view, setView] = useState<"chat" | "activity" | "deepsec">("chat");
   const [state, setState] = useState<State | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -776,6 +777,13 @@ export function Board() {
           >
             <KanbanSquare className="size-3.5" /> Activity
           </button>
+          <button
+            type="button"
+            onClick={() => setView("deepsec")}
+            className={cn("flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm", view === "deepsec" ? "bg-accent font-medium" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground")}
+          >
+            <ShieldAlert className="size-3.5" /> Deepsec
+          </button>
           <div>
             <div className="flex items-center justify-between px-2 pb-1">
               <h2 className="text-xs font-medium text-muted-foreground">Channels</h2>
@@ -888,6 +896,10 @@ export function Board() {
               <>
                 <KanbanSquare className="size-4 text-muted-foreground" /> Activity
               </>
+            ) : view === "deepsec" ? (
+              <>
+                <ShieldAlert className="size-4 text-muted-foreground" /> Deepsec findings
+              </>
             ) : (
               <>
                 {isClosed(channel) ? <Lock className="size-4 text-muted-foreground" /> : <Hash className="size-4 text-muted-foreground" />} {channel}
@@ -933,7 +945,9 @@ export function Board() {
           </div>
         </header>
 
-        {view === "activity" ? (
+        {view === "deepsec" ? (
+          <Deepsec />
+        ) : view === "activity" ? (
           <Activity
             channels={channelList}
             actors={actors}
