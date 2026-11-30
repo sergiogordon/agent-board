@@ -3,6 +3,7 @@ import { type AgentKey, LIMITS } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import * as job from "@/lib/agent-job";
 import { type Kept, type Proof, renewDue } from "@/lib/tasks";
+import type { Attached } from "@/lib/attach";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
 export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
@@ -81,7 +82,7 @@ export async function agentJob(input: Job) {
       }
       const answer = await collect(input, state, stopped);
       // The task is settled once: a later failure in this run must not write a second terminal state.
-      await end(input, status, answer.note, answer.text, answer.full, await closeTask());
+      await end(input, status, answer.note, answer.text, answer.full, await closeTask(), answer.attached);
       if (answer.text) await remember(input, answer.text);
       return { outcome: answer.note ?? "answered" };
     } finally {
@@ -94,10 +95,10 @@ export async function agentJob(input: Job) {
 }
 
 /** Posts how the job ended, then tells an outside caller that started it, if any. */
-async function end(input: Job, status: string, text: string | null, answer: string | null, full?: string, proof: Proof | null = null) {
-  const posted = await settle(input, status, text, answer, proof);
+async function end(input: Job, status: string, text: string | null, answer: string | null, full?: string, proof: Proof | null = null, attached?: Attached) {
+  const posted = await settle(input, status, text, answer, proof, attached);
   // The caller gets the whole answer even when the board's copy was cut short.
-  await report(input, text, full ?? answer, posted);
+  await report(input, text, full ?? answer, posted, attached);
 }
 
 async function begin(input: Job) {
@@ -168,16 +169,16 @@ async function collect(input: Job, state: string, stopped: boolean) {
   return job.collect(input, state, stopped);
 }
 
-async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null) {
+async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null, attached?: Attached) {
   "use step";
-  return job.settle(input, status, text, answer, proof);
+  return job.settle(input, status, text, answer, proof, attached);
 }
 
 /** Never fails the job: the answer is already on the board, which is the record. */
-async function report(input: Job, text: string | null, answer: string | null, answerId: string | null) {
+async function report(input: Job, text: string | null, answer: string | null, answerId: string | null, attached?: Attached) {
   "use step";
   try {
-    await job.report(input, text, answer, answerId);
+    await job.report(input, text, answer, answerId, attached);
   } catch (error) {
     console.error("The intake report couldn't be sent:", error instanceof Error ? error.message : "unknown error");
   }

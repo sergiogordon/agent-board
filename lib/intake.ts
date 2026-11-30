@@ -9,6 +9,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { type AgentKey, KEYS } from "./agents.ts";
 import { type ApprovalRequest, approvalRequest, defaultLevel, expiresAt, type Level, targetOf } from "./approval.ts";
+import { type Attached, metadata } from "./attach.ts";
 import type { Hook } from "./wake.ts";
 
 /** A token shorter than this is a mistake, not a choice: the route stays off. */
@@ -193,6 +194,10 @@ export type IntakeReport = {
   note: string | null;
   /** Set when the answer asks the owner to approve a change. Only the owner can decide it; see `decide`. */
   approval: ApprovalDetails | null;
+  /** Files the job left in ./out/, attached to the answer: metadata only. Fetch one with `GET /api/intake/files/:id?thread=`. */
+  files: Attached["files"];
+  /** Files left out, and why. */
+  skipped: Attached["skipped"];
   finishedAt: string;
 };
 
@@ -204,6 +209,7 @@ export function intakeReport(
   now = new Date(),
   answerId: string | null = null,
   link: (request: ApprovalRequest & { id: string; thread: string; expiresAt: string }) => string | null = () => null,
+  attached?: Attached,
 ): IntakeReport {
   const request = answer ? approvalRequest(answer) : null;
   return {
@@ -224,6 +230,7 @@ export function intakeReport(
       decide: answerId && `/api/intake/approvals/${encodeURIComponent(answerId)}`,
       link: answerId ? link({ ...request, id: answerId, thread: job.thread, expiresAt: expiresAt(now) }) : null,
     },
+    ...metadata(attached),
     finishedAt: now.toISOString(),
   };
 }
