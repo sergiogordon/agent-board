@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { challengeFor } from "../lib/approval-link.ts";
-import { batchPurpose, type Candidate, contentHash, type Item, MAX_BATCH, prepare, readItems, runBatch } from "../lib/batch.ts";
+import { batchPurpose, type Candidate, contentHash, type Item, keepBound, liveOps, MAX_BATCH, prepare, readItems, readWindow, runBatch } from "../lib/batch.ts";
 import { decide, type Store } from "../lib/decision.ts";
 
 const SECRET = "s".repeat(40);
@@ -139,4 +139,130 @@ test("batch approvals page: approving twice is safe", async () => {
   const outcome = await decide(a.asked, "approve", { who: { by: "S", via: "b" }, own, agent: "Claude", now }, board(log, "a"));
   assert.equal(outcome.body.already, true);
   assert.deepEqual(log, []);
+});
+
+const approveWith = (log: string[]) => (each: Item, c: Candidate) => decide(c.asked, "approve", { who: { by: "S", via: "b" }, own, agent: c.agent, now }, board(log, each.id));
+
+test("batch approvals page: a later request edited while the first one runs is refused, not approved from the old snapshot", async () => {
+  const log: string[] = [];
+  const first = candidate("a", PUSH);
+  const second = candidate("b", PUSH);
+  const checked = await prepare([item(first), item(second)], loader([first, second]), now);
+  assert.ok("ready" in checked);
+  const live = new Map<string, Candidate>([["a", first], ["b", second]]);
+  const results = await runBatch(
+    checked.ready,
+    (each, c) => {
+      // While "a" is being approved, the agent edits "b" on the board.
+      if (each.id === "a") live.set("b", candidate("b", "repo=o/app — push branch claude/other"));
+      return approveWith(log)(each, c);
+    },
+    async (each) => live.get(each.id) ?? null,
+    () => now,
+  );
+  assert.deepEqual(results.map((each) => [each.id, each.ok, each.status]), [["a", true, 200], ["b", false, 409]]);
+  assert.match(results[1].error ?? "", /changed/);
+  assert.equal(log.some((line) => line.includes(" b")), false, "the edited request never reached decide");
+});
+
+test("batch approvals page: a later request rejected or deleted while the first one runs is not approved", async () => {
+  const log: string[] = [];
+  const all = [candidate("a", PUSH), candidate("b", PUSH), candidate("c", PUSH)];
+  const checked = await prepare(all.map((each) => item(each)), loader(all), now);
+  assert.ok("ready" in checked);
+  const live = new Map(all.map((each) => [each.asked.id, each]));
+  const results = await runBatch(
+    checked.ready,
+    (each, c) => {
+      if (each.id === "a") {
+        live.set("b", candidate("b", PUSH, { labels: { approval: "rejected" } }));
+        live.set("c", { ...candidate("c", PUSH), deleted: true });
+      }
+      return approveWith(log)(each, c);
+    },
+    async (each) => live.get(each.id) ?? null,
+    () => now,
+  );
+  assert.deepEqual(results.map((each) => [each.id, each.status]), [["a", 200], ["b", 409], ["c", 404]]);
+  assert.deepEqual(log.filter((line) => line.startsWith("start")), ["start a changes"]);
+});
+
+test("batch approvals page: a deleted request is refused up front", async () => {
+  const gone = { ...candidate("a", PUSH), deleted: true };
+  const checked = await prepare([item(gone)], loader([gone]), now);
+  assert.ok("refused" in checked);
+  assert.equal(checked.refused[0].status, 404);
+});
+
+test("batch approvals page: an edited request under the same id loses its tick and its production acknowledgement", () => {
+  const read = candidate("a", PROD);
+  const ticked = new Map([["a", contentHash(read.agent, read.request)], ["gone", "h"]]);
+  const edited = candidate("a", "repo=o/app project=app — merge and deploy something else");
+  const same = keepBound(ticked, [{ id: "a", hash: contentHash(read.agent, read.request) }]);
+  assert.deepEqual([...same.keys()], ["a"]);
+  assert.equal(keepBound(ticked, [{ id: "a", hash: contentHash(edited.agent, edited.request) }]).size, 0);
+});
+
+type Msg = { id: string; createdAt: string; re?: string };
+const hoursAgo = (hours: number) => new Date(now.getTime() - hours * 3_600_000).toISOString();
+
+test("batch approvals page: the list reaches every channel, thread and reply in the approval window, not one capped page", async () => {
+  const thread = (id: string, hours: number, replies: Msg[] = []) => ({ message: { id, createdAt: hoursAgo(hours) } as Msg, replies: replies.length, last: replies.at(-1) ?? null });
+  const asks: Msg[] = [{ id: "ask1", createdAt: hoursAgo(2), re: "t1" }, { id: "ask2", createdAt: hoursAgo(3), re: "t3" }];
+  const pages: Record<string, ReturnType<typeof thread>[][]> = {
+    one: [[thread("t1", 2, [asks[0]]), thread("t2", 5)], [thread("t3", 30, [asks[1]])]],
+    two: [[thread("t4", 100)]],
+  };
+  const threadsRead: string[] = [];
+  const got = await readWindow<Msg>(
+    {
+      channels: async (after) => (after ? { channels: [{ path: "two" }], next: null } : { channels: [{ path: "one" }], next: "p2" }),
+      threads: async ({ channel, before }) => {
+        const index = before ? Number(before) : 0;
+        return { threads: pages[channel][index], older: pages[channel][index + 1] ? String(index + 1) : null };
+      },
+      thread: async (id) => (threadsRead.push(id), { message: { id, createdAt: hoursAgo(2) }, replies: id === "t1" ? [asks[0]] : [asks[1]] }),
+    },
+    24,
+    now,
+  );
+  // t3's root is 30h old but its newest reply is 3h old, so it is in the window. t4 is out of it.
+  assert.deepEqual(got.messages.filter((each) => each.re).map((each) => each.id).sort(), ["ask1", "ask2"]);
+  assert.deepEqual(threadsRead.sort(), ["t1", "t3"]);
+  assert.deepEqual(got.incomplete, []);
+});
+
+test("batch approvals page: a channel or thread that can't be read, or a cursor that never ends, is reported rather than silently dropped", async () => {
+  const root = (id: string): Msg => ({ id, createdAt: hoursAgo(1) });
+  const got = await readWindow<Msg>(
+    {
+      channels: async () => ({ channels: [{ path: "bad" }, { path: "loop" }, { path: "half" }], next: null }),
+      threads: async ({ channel }) => {
+        if (channel === "bad") throw new Error("down");
+        if (channel === "loop") return { threads: [{ message: root("x"), last: null }], older: "same" };
+        return { threads: [{ message: root("y"), replies: 1, last: root("z") }], older: null };
+      },
+      thread: async () => {
+        throw new Error("down");
+      },
+    },
+    24,
+    now,
+  );
+  assert.equal(got.incomplete.length, 3);
+  assert.ok(got.incomplete.some((each) => each.includes("#bad")));
+  assert.ok(got.incomplete.some((each) => each.includes("#loop")));
+  assert.ok(got.incomplete.some((each) => each.includes("#half")));
+  const failed = await readWindow<Msg>({ channels: async () => Promise.reject(new Error("no")), threads: async () => ({ threads: [] }), thread: async () => Promise.reject(new Error("no")) }, 24, now);
+  assert.equal(failed.incomplete.length, 1);
+});
+
+test("batch approvals page: a repo-only plan to merge or push to main is flagged, and says it only gets changes access", () => {
+  const merge = liveOps({ plan: "merge PR #4 into main", repo: "o/app", project: "" });
+  assert.match(merge ?? "", /only grants changes/);
+  assert.match(liveOps({ plan: "push the fix to main", repo: "o/app", project: "" }) ?? "", /only grants changes/);
+  assert.match(liveOps({ plan: "deploy to production", repo: "o/app", project: "" }) ?? "", /only grants changes/);
+  assert.match(liveOps({ plan: "merge and deploy", repo: "o/app", project: "app" }) ?? "", /production access/);
+  assert.equal(liveOps({ plan: "push branch claude/fix", repo: "o/app", project: "" }), null);
+  assert.equal(liveOps({ plan: "open a pull request from claude/fix", repo: "o/app", project: "" }), null);
 });

@@ -1,9 +1,9 @@
 import { readEnv } from "@/lib/agents";
 import { readAssertion } from "@/lib/approval-link";
 import { defaultLevel, expiresAt, targetOf } from "@/lib/approval";
-import { checkPasskey, pending, passkeyRequired } from "@/lib/approvals";
+import { checkPasskey, pendingAll, passkeyRequired } from "@/lib/approvals";
 import { approveOne, loadCandidate } from "@/lib/batch-board";
-import { batchPurpose, contentHash, prepare, readItems, runBatch } from "@/lib/batch";
+import { batchPurpose, contentHash, liveOps, prepare, readItems, runBatch } from "@/lib/batch";
 import { AGENTS } from "@/lib/agents";
 import { fail, sameOrigin } from "@/lib/board";
 import { passkeyMissing } from "@/lib/deepsec";
@@ -17,7 +17,7 @@ const noStore = { "cache-control": "no-store" };
 export async function GET() {
   try {
     const env = readEnv(process.env);
-    const found = await pending();
+    const { found, incomplete } = await pendingAll();
     const approvals = found.map(({ message, request, agent }) => ({
       id: message.id,
       thread: message.re ?? message.id,
@@ -31,8 +31,9 @@ export async function GET() {
       askedAt: message.createdAt,
       expiresAt: expiresAt(message.createdAt),
       hash: contentHash(AGENTS[agent].name, request),
+      liveOps: liveOps(request),
     }));
-    return Response.json({ approvals, passkey: passkeyRequired(), on: env.on.length }, { headers: noStore });
+    return Response.json({ approvals, incomplete, passkey: passkeyRequired(), on: env.on.length }, { headers: noStore });
   } catch (error) {
     return fail(error);
   }
@@ -57,7 +58,7 @@ export async function POST(request: Request) {
     if ("refused" in checked) return Response.json({ error: "Nothing was approved: some of these can't be approved as ticked.", refused: checked.refused }, { status: 409 });
     const problem = checkPasskey(readAssertion(body?.passkey), batchPurpose(read.items));
     if (problem) return fail(new Error(problem), 403);
-    const results = await runBatch(checked.ready, approveOne);
+    const results = await runBatch(checked.ready, approveOne, loadCandidate);
     return Response.json({ ok: results.every((each) => each.ok), results });
   } catch (error) {
     return fail(error);

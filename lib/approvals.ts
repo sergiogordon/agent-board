@@ -1,6 +1,7 @@
 import { mayAccess } from "@/lib/access";
 import { AGENTS, type AgentKey, KEYS, label, readEnv } from "@/lib/agents";
-import { approvalRequest, approvalState, type Lookup } from "@/lib/approval";
+import { APPROVAL_HOURS, approvalRequest, approvalState, type Lookup } from "@/lib/approval";
+import { readWindow } from "@/lib/batch";
 import { canonicalRepo, githubToken } from "@/lib/github-auth";
 import { type Assertion, challengeFor, linkSetup, linkUrl, signLink, verifyAssertion } from "@/lib/approval-link";
 import { fail, team } from "@/lib/board";
@@ -61,6 +62,34 @@ export async function pending(channel?: string) {
     found.push({ message, request, agent });
   }
   return found.sort((a, b) => Date.parse(b.message.createdAt) - Date.parse(a.message.createdAt));
+}
+
+/**
+ * Every request waiting for a decision across all channels, however many channels, threads or messages there are in the
+ * approval window, plus what couldn't be read (`incomplete`), so the dashboard never silently shows a short list.
+ */
+export async function pendingAll() {
+  const env = readEnv(process.env);
+  const { messages, incomplete } = await readWindow(
+    {
+      channels: (after) => team.channels({ limit: 200, ...(after ? { after } : {}) }),
+      threads: (query) => team.threads({ ...query, limit: 100 }),
+      thread: (id) => team.thread(id),
+    },
+    APPROVAL_HOURS,
+  );
+  const found = [];
+  const seen = new Set<string>();
+  for (const message of messages) {
+    if (seen.has(message.id)) continue;
+    seen.add(message.id);
+    const request = approvalRequest(message.text);
+    if (message.deleted || !request || !message.re) continue;
+    const agent = agentOf(message, env);
+    if (!agent || !approvable(agent, env) || approvalState(message) !== "pending") continue;
+    found.push({ message, request, agent });
+  }
+  return { found: found.sort((a, b) => Date.parse(b.message.createdAt) - Date.parse(a.message.createdAt)), incomplete };
 }
 
 /** The thread a request was asked in, and the request itself, by the answer's id. */

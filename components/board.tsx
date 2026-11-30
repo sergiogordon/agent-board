@@ -760,7 +760,22 @@ export function Board() {
   const me = state?.me.actor ?? "";
   const agents = offered.filter((actor) => actor.kind === "agent");
   const people = actors.filter((actor) => actor.kind === "person");
-  const root = open ? roots.find((message) => message.id === open) : undefined;
+  const inFeed = open ? roots.some((message) => message.id === open) : false;
+  // A thread opened from the Approvals page may be older than the channel feed reaches: read it by its id.
+  const [pinned, setPinned] = useState<{ message: Message; replies: Message[] } | null>(null);
+  useEffect(() => {
+    if (!open || inFeed) return;
+    let current = true;
+    fetch(`/api/approve/batch/thread?id=${encodeURIComponent(open)}`, { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => current && setPinned(data))
+      .catch(() => current && setPinned(null));
+    return () => {
+      current = false;
+    };
+  }, [open, inFeed]);
+  const root = open ? (roots.find((message) => message.id === open) ?? (pinned?.message.id === open ? pinned.message : undefined)) : undefined;
+  const threadReplies = root ? (inFeed ? (replies[root.id] ?? []) : (pinned?.message.id === open ? pinned.replies : []).filter((message) => !message.deleted)) : [];
   const pending = state?.schedules.filter((each) => each.next) ?? [];
   const isClosed = (path: string) => state?.closed.includes(path) ?? false;
 
@@ -1013,9 +1028,9 @@ export function Board() {
           <Scroller key={root.id} jump={sent.thread}>
             <Row message={root} actors={actors} wakes={state?.wakes} me={me} actions={actions} />
             <p className="flex items-center gap-3 px-3 py-1 text-xs text-muted-foreground after:h-px after:flex-1 after:bg-border">
-              {replies[root.id]?.length ?? 0} {replies[root.id]?.length === 1 ? "reply" : "replies"}
+              {threadReplies.length} {threadReplies.length === 1 ? "reply" : "replies"}
             </p>
-            {(replies[root.id] ?? []).map((message) => (
+            {threadReplies.map((message) => (
               <Row key={message.id} message={message} actors={actors} wakes={state?.wakes} me={me} actions={actions} />
             ))}
           </Scroller>

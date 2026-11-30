@@ -15,7 +15,7 @@ export async function loadCandidate(item: Item): Promise<Candidate<Context> | nu
   const key = asked && agentOf(asked, env);
   const request = asked && approvalRequest(asked.text);
   if (!asked || !key || !request) return null;
-  return { asked, request, agent: AGENTS[key].name, approvable: approvable(key, env), context: { root: message, key } };
+  return { asked, request, agent: AGENTS[key].name, approvable: approvable(key, env), deleted: Boolean(asked.deleted), context: { root: message, key } };
 }
 
 /** Approves one prepared request exactly as the one-tap link does: `decide`, with the board as its store. */

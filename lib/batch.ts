@@ -48,7 +48,7 @@ export function batchPurpose(items: Item[]): string {
 }
 
 /** A request the board holds, as loaded by id: what `prepare` checks a ticked item against. */
-export type Candidate<Context = unknown> = { asked: Asked; request: ApprovalRequest; agent: string; approvable: boolean; context: Context };
+export type Candidate<Context = unknown> = { asked: Asked; request: ApprovalRequest; agent: string; approvable: boolean; deleted?: boolean; context: Context };
 
 export type Refusal = { id: string; error: string; status: number };
 
@@ -57,19 +57,25 @@ export type Refusal = { id: string; error: string; status: number };
  * decided, not approvable, or a production item without its acknowledgement, nothing is approved, so the signature
  * only ever covers a list that is whole and current.
  */
+export function refusalFor(item: Item, candidate: Candidate | null, now = new Date()): { status: number; error: string } | null {
+  if (!candidate || candidate.deleted) return { status: 404, error: "There's nothing to approve on that message." };
+  const state = approvalState(candidate.asked, now.getTime());
+  if (!candidate.approvable) return { status: 400, error: `${candidate.agent} isn't set up for access here.` };
+  if (state === "expired") return { status: 410, error: "That request is more than a day old. Ask the agent again." };
+  if (state !== "pending") return { status: 409, error: `That request was already ${state}.` };
+  if (contentHash(candidate.agent, candidate.request) !== item.hash) return { status: 409, error: "The request changed since you read it. Review it again." };
+  if (defaultLevel(candidate.request) === "production" && !item.prod) return { status: 400, error: "Production access needs its own acknowledgement." };
+  return null;
+}
+
 export async function prepare<Context>(items: Item[], load: (item: Item) => Promise<Candidate<Context> | null>, now = new Date()): Promise<{ ready: { item: Item; candidate: Candidate<Context> }[] } | { refused: Refusal[] }> {
   const ready: { item: Item; candidate: Candidate<Context> }[] = [];
   const refused: Refusal[] = [];
   for (const item of items) {
     const candidate = await load(item).catch(() => null);
-    const no = (status: number, error: string) => void refused.push({ id: item.id, status, error });
-    if (!candidate) no(404, "There's nothing to approve on that message.");
-    else if (!candidate.approvable) no(400, `${candidate.agent} isn't set up for access here.`);
-    else if (approvalState(candidate.asked, now.getTime()) === "expired") no(410, "That request is more than a day old. Ask the agent again.");
-    else if (approvalState(candidate.asked, now.getTime()) !== "pending") no(409, `That request was already ${approvalState(candidate.asked, now.getTime())}.`);
-    else if (contentHash(candidate.agent, candidate.request) !== item.hash) no(409, "The request changed since you read it. Review it again.");
-    else if (defaultLevel(candidate.request) === "production" && !item.prod) no(400, "Production access needs its own acknowledgement.");
-    else ready.push({ item, candidate });
+    const no = refusalFor(item, candidate, now);
+    if (no) refused.push({ id: item.id, ...no });
+    else ready.push({ item, candidate: candidate as Candidate<Context> });
   }
   return refused.length ? { refused } : { ready };
 }
@@ -78,12 +84,25 @@ export type Result = { id: string; ok: boolean; status: number; state?: string; 
 
 /**
  * Approves each prepared request through `approve`, one after another. One failing doesn't stop or undo the others:
- * each is reported on its own, as it would have been had it been approved alone.
+ * each is reported on its own, as it would have been had it been approved alone. With `reload`, each request is loaded
+ * again and rechecked against what the owner signed immediately before it is decided, so an earlier item running
+ * can't leave a later one approved from an old snapshot: if it was edited, rejected, decided or deleted meanwhile, it
+ * is refused on its own and the rest carry on.
  */
-export async function runBatch<Context>(ready: { item: Item; candidate: Candidate<Context> }[], approve: (item: Item, candidate: Candidate<Context>) => Promise<Outcome>): Promise<Result[]> {
+export async function runBatch<Context>(ready: { item: Item; candidate: Candidate<Context> }[], approve: (item: Item, candidate: Candidate<Context>) => Promise<Outcome>, reload?: (item: Item) => Promise<Candidate<Context> | null>, now?: () => Date): Promise<Result[]> {
   const results: Result[] = [];
-  for (const { item, candidate } of ready) {
+  for (const { item, candidate: first } of ready) {
     try {
+      let candidate = first;
+      if (reload) {
+        const fresh = await reload(item).catch(() => null);
+        const no = refusalFor(item, fresh, now?.());
+        if (no) {
+          results.push({ id: item.id, ok: false, ...no });
+          continue;
+        }
+        candidate = fresh as Candidate<Context>;
+      }
       const outcome = await approve(item, candidate);
       const body = outcome.body;
       results.push({ id: item.id, ok: outcome.status >= 200 && outcome.status < 300, status: outcome.status, ...(typeof body.state === "string" ? { state: body.state } : {}), ...(body.already === true ? { already: true } : {}), ...(typeof body.error === "string" ? { error: body.error } : {}) });
@@ -92,4 +111,111 @@ export async function runBatch<Context>(ready: { item: Item; candidate: Candidat
     }
   }
   return results;
+}
+
+/** Words in a plan that mean it reaches the live site or the main branch. */
+const LIVE_WORDS = /\b(merge[sd]?|merging|deploy(?:s|ed|ing|ment)?|production|prod|(?:push(?:es|ed|ing)?|commit(?:s|ted|ting)?)\s+(?:\w+\s+){0,3}?(?:to\s+)?(?:main|master|trunk)|(?:to|on|into)\s+(?:main|master|trunk))\b/i;
+
+/**
+ * The live-site operations a plan names (merge, deploy, push to main, production), or null. This is for display only:
+ * what an approval grants is still set by `defaultLevel` and `checkGrant`, never by these words. A repository-only plan
+ * is granted `changes` (feature branches and pull requests), which can't merge to main or deploy, so the page says so.
+ */
+export function liveOps(request: ApprovalRequest): string | null {
+  if (!LIVE_WORDS.test(request.plan)) return null;
+  return defaultLevel(request) === "production"
+    ? "This plan names a merge, deploy or push to main, and approving it grants production access."
+    : "This plan names a merge, deploy or push to main, but approving it only grants changes access: feature branches and pull requests. It can't merge to main or deploy; you'd merge or deploy it yourself, or the agent must ask again with a Vercel project.";
+}
+
+/** The messages a window read could reach, and why it may not have reached them all. */
+export type Window<M> = { messages: M[]; incomplete: string[] };
+
+type Stamped = { id: string; createdAt: string; deleted?: boolean };
+type Summary<M> = { message: M; replies?: number; last: M | null };
+
+/** Pages to read at most per channel and channels to list, so a stuck cursor can't loop forever. */
+export const MAX_PAGES = 50;
+
+/**
+ * Every message that could still be an approvable request: all channels (paged), and in each, every thread active in the
+ * last `hours` (paged back by `older`), with its replies read by thread id. A request is an agent's reply, so the
+ * channel feed alone, which is capped, can miss it. Whatever couldn't be read (a channel, a thread, a stuck or
+ * over-long cursor) is named in `incomplete` rather than silently left out.
+ */
+export async function readWindow<M extends Stamped>(
+  read: {
+    channels: (after?: string) => Promise<{ channels: { path: string }[]; next: string | null }>;
+    threads: (query: { channel: string; before?: string }) => Promise<{ threads: Summary<M>[]; older?: string | null }>;
+    thread: (id: string) => Promise<{ message: M; replies: M[] }>;
+  },
+  hours: number,
+  now = new Date(),
+  scope?: string,
+): Promise<Window<M>> {
+  const incomplete: string[] = [];
+  const cutoff = now.getTime() - (hours + 1) * 3_600_000;
+  const names: string[] = [];
+  if (scope) names.push(scope);
+  else {
+    const seen = new Set<string>();
+    let after: string | undefined;
+    for (let page = 0; ; page++) {
+      if (page >= MAX_PAGES) {
+        incomplete.push("The channel list is too long to read in full.");
+        break;
+      }
+      const got = await read.channels(after).catch(() => null);
+      if (!got) {
+        incomplete.push("The channel list couldn't be read in full.");
+        break;
+      }
+      names.push(...got.channels.map((each) => each.path));
+      if (!got.next) break;
+      if (seen.has(got.next)) {
+        incomplete.push("The channel list didn't end.");
+        break;
+      }
+      seen.add(got.next);
+      after = got.next;
+    }
+  }
+  const messages: M[] = [];
+  await Promise.all(
+    names.map(async (channel) => {
+      const seen = new Set<string>();
+      let before: string | undefined;
+      for (let page = 0; ; page++) {
+        if (page >= MAX_PAGES) return void incomplete.push(`#${channel} has too many recent threads to read in full.`);
+        const got = await read.threads({ channel, ...(before ? { before } : {}) }).catch(() => null);
+        if (!got) return void incomplete.push(`#${channel} couldn't be read.`);
+        let reachedOld = false;
+        for (const summary of got.threads) {
+          const active = Math.max(Date.parse(summary.message.createdAt), summary.last ? Date.parse(summary.last.createdAt) : 0);
+          if (active < cutoff) {
+            reachedOld = true;
+            continue;
+          }
+          if (!summary.replies) {
+            messages.push(summary.message);
+            continue;
+          }
+          const full = await read.thread(summary.message.id).catch(() => null);
+          if (!full) incomplete.push(`A thread in #${channel} couldn't be read.`);
+          else messages.push(full.message, ...full.replies);
+        }
+        if (reachedOld || !got.older) return;
+        if (seen.has(got.older)) return void incomplete.push(`#${channel}'s threads didn't end.`);
+        seen.add(got.older);
+        before = got.older;
+      }
+    }),
+  );
+  return { messages, incomplete };
+}
+
+/** The ticks (id -> reviewed hash) that still match a freshly loaded list: a request edited under the same id loses its tick. */
+export function keepBound(current: Map<string, string>, live: { id: string; hash: string }[]): Map<string, string> {
+  const hashes = new Map(live.map((each) => [each.id, each.hash]));
+  return new Map([...current].filter(([id, hash]) => hashes.get(id) === hash));
 }

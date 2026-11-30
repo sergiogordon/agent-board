@@ -3,10 +3,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { keepBound } from "@/lib/batch";
 import { signWithPasskey } from "@/lib/passkey-client";
 import { cn } from "@/lib/utils";
 
-type Row = { id: string; thread: string; channel: string; agent: string; plan: string; repo: string; project: string; level: "changes" | "production"; target: string; askedAt: string; expiresAt: string; hash: string };
+type Row = { id: string; thread: string; channel: string; agent: string; plan: string; repo: string; project: string; level: "changes" | "production"; target: string; askedAt: string; expiresAt: string; hash: string; liveOps: string | null };
 type Result = { id: string; ok: boolean; state?: string; already?: boolean; error?: string };
 
 async function call(url: string, init?: RequestInit) {
@@ -25,8 +26,10 @@ const post = (url: string, body: unknown) => call(url, { method: "POST", headers
 export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: string) => void }) {
   const [rows, setRows] = useState<Row[] | null>(null);
   const [passkey, setPasskey] = useState(true);
-  const [ticked, setTicked] = useState<Set<string>>(new Set());
-  const [prod, setProd] = useState<Set<string>>(new Set());
+  // Each tick and acknowledgement is bound to the request id and the content hash the owner reviewed (id -> hash).
+  const [ticked, setTicked] = useState<Map<string, string>>(new Map());
+  const [prod, setProd] = useState<Map<string, string>>(new Map());
+  const [incomplete, setIncomplete] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [results, setResults] = useState<Result[]>([]);
@@ -36,33 +39,36 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
       .then((data) => {
         setRows(data.approvals);
         setPasskey(data.passkey);
-        // Drop ticks for requests that are gone or changed, so a stale tick never rides along.
-        const live = new Map<string, string>((data.approvals as Row[]).map((each) => [each.id, each.hash]));
-        setTicked((current) => new Set([...current].filter((id) => live.has(id))));
-        setProd((current) => new Set([...current].filter((id) => live.has(id))));
+        setIncomplete(Array.isArray(data.incomplete) ? data.incomplete : []);
+        // Drop ticks for requests that are gone or whose content changed, so a stale tick or acknowledgement never rides along.
+        const keep = (current: Map<string, string>) => keepBound(current, data.approvals as Row[]);
+        setTicked(keep);
+        setProd(keep);
       })
       .catch((failure) => setProblem(failure instanceof Error ? failure.message : "Couldn't load the requests."));
   }, []);
   useEffect(load, [load]);
 
-  const toggle = (set: (update: (current: Set<string>) => Set<string>) => void, id: string) =>
+  const flip = (set: (update: (current: Map<string, string>) => Map<string, string>) => void, row: Row) =>
     set((current) => {
-      const next = new Set(current);
-      if (!next.delete(id)) next.add(id);
+      const next = new Map(current);
+      if (!next.delete(row.id)) next.set(row.id, row.hash);
       return next;
     });
   const tick = (row: Row) => {
-    toggle(setTicked, row.id);
+    flip(setTicked, row);
     // Unticking also withdraws the production acknowledgement.
     setProd((current) => {
-      const next = new Set(current);
+      const next = new Map(current);
       next.delete(row.id);
       return next;
     });
   };
+  const ticks = (row: Row) => ticked.get(row.id) === row.hash;
+  const acknowledged = (row: Row) => prod.get(row.id) === row.hash;
 
-  const chosen = (rows ?? []).filter((each) => ticked.has(each.id));
-  const ready = chosen.length > 0 && chosen.every((each) => each.level === "changes" || prod.has(each.id));
+  const chosen = (rows ?? []).filter(ticks);
+  const ready = chosen.length > 0 && chosen.every((each) => each.level === "changes" || acknowledged(each));
   const production = chosen.filter((each) => each.level === "production").length;
 
   async function approve() {
@@ -71,13 +77,13 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
     setProblem("");
     setResults([]);
     try {
-      const items = chosen.map((each) => ({ id: each.id, thread: each.thread, hash: each.hash, prod: each.level === "production" && prod.has(each.id) }));
+      const items = chosen.map((each) => ({ id: each.id, thread: each.thread, hash: each.hash, prod: each.level === "production" && acknowledged(each) }));
       const ask = await post("/api/approve/batch/challenge", { items });
       const signed = ask.passkey ? await signWithPasskey(ask.passkey) : undefined;
       const done = await post("/api/approve/batch", { items, passkey: signed });
       setResults(done.results);
-      setTicked(new Set());
-      setProd(new Set());
+      setTicked(new Map());
+      setProd(new Map());
       load();
     } catch (failure) {
       setProblem(failure instanceof Error ? failure.message : "Couldn't approve. Try again.");
@@ -95,6 +101,11 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
           don&apos;t tick stays pending.
         </p>
         {!passkey && <p className="text-sm font-medium text-destructive">Approving here needs your passkey, and none is set up: set APPROVAL_LINK_SECRET and APPROVAL_PASSKEY first.</p>}
+        {incomplete.length > 0 && (
+          <p className="text-sm font-medium text-destructive" role="alert">
+            This list may be missing requests: {incomplete.join(" ")} Reload to try again.
+          </p>
+        )}
         {rows === null ? (
           <p className="text-sm text-muted-foreground">{problem || "Loading…"}</p>
         ) : rows.length === 0 ? (
@@ -103,7 +114,7 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
           <ul className="space-y-2">
             {rows.map((row) => {
               const live = row.level === "production";
-              const on = ticked.has(row.id);
+              const on = ticks(row);
               return (
                 <li key={row.id} className={cn("rounded-xl border p-3 text-sm", live ? "border-red-400 bg-red-50 dark:border-red-900 dark:bg-red-950/40" : "border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/40")}>
                   <label className="flex gap-3">
@@ -121,9 +132,10 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
                     </span>
                   </label>
                   {live && <p className="mt-2 pl-7 text-xs font-medium text-destructive">This can change your live site: push to main, merge, or change the Vercel project.</p>}
+                  {row.liveOps && <p className={cn("mt-2 pl-7 text-xs font-medium", live ? "text-destructive" : "text-amber-800 dark:text-amber-300")}>{row.liveOps}</p>}
                   {live && on && (
                     <label className="mt-2 flex gap-2 pl-7 text-xs">
-                      <input type="checkbox" checked={prod.has(row.id)} disabled={busy} onChange={() => toggle(setProd, row.id)} />
+                      <input type="checkbox" checked={acknowledged(row)} disabled={busy} onChange={() => flip(setProd, row)} />
                       <span>I&apos;m approving production access for this one.</span>
                     </label>
                   )}
