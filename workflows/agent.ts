@@ -54,7 +54,8 @@ export async function agentJob(input: Job) {
         await end(input, status, launched.reason, null, undefined, await closeTask());
         return { outcome: "not started" };
       }
-      await note(input, status, memory.failed ? 'On it, without shared memory: Notion couldn\'t be read. Reply "stop" to end this.' : 'On it. Reply "stop" to end this.');
+      const on = launched.model ? `, on \`${launched.model}\`` : "";
+      await note(input, status, memory.failed ? `On it${on}, without shared memory: Notion couldn't be read. Reply "stop" to end this.` : `On it${on}. Reply "stop" to end this.`);
 
       let state = "running";
       // Renewed from the end of the lease the board last gave, until the board says the claim is over. A try that failed

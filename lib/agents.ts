@@ -196,6 +196,66 @@ export function shouldRun(message: { text: string; by: { actor: string } }, env:
   return env.on.filter((key) => !isAgent(message.by.actor, AGENTS[key], env) && tagged.some((id) => isAgent(id, AGENTS[key], env)));
 }
 
+/**
+ * What a model name may look like for each agent. Gateway agents take any AI Gateway id (`provider/model`); Claude
+ * takes Claude Code's aliases (`opus`, `sonnet`, `haiku`) or a full id (`claude-sonnet-5-5`, `opus[1m]`); Codex takes
+ * an OpenAI model id. Unknown names that fit the shape reach the CLI, which says so in the job's answer.
+ */
+function modelShape(agent: Agent): RegExp {
+  if (agent.gateway) return /^[\w.-]+\/[\w.:-]+$/;
+  return agent.harness === "claude-code" ? /^[a-z][\w.:-]*(\[1m\])?$/i : /^[a-z][\w.:-]*$/i;
+}
+
+/** The env vars for an agent's model: `<KEY>_MODEL` is its default, `<KEY>_MODELS` (comma-separated) limits what a tag may pick. */
+export function modelEnv(agent: Agent) {
+  const upper = agent.key.toUpperCase();
+  return { fallback: `${upper}_MODEL`, allowed: `${upper}_MODELS` };
+}
+
+/**
+ * The model a message asks for, for this agent: a line of its own such as `model: sonnet` or `claude model: opus`,
+ * or the same in square brackets anywhere, `[claude model: opus]`. A line naming the agent wins over a plain one,
+ * and a plain one is skipped for agents whose names it doesn't fit, so one message can tag Claude and Gemini.
+ */
+export function requestedModel(text: string, agent: Agent): { model: string; named: boolean } | null {
+  const found: { who: string; model: string }[] = [];
+  const add = (who: string | undefined, model: string) => found.push({ who: (who ?? "").toLowerCase(), model });
+  for (const raw of text.split("\n")) {
+    // Quoted lines are someone else's words, such as notes sent with an intake job: they never pick a model.
+    if (raw.trimStart().startsWith(">")) continue;
+    for (const [, who, model] of raw.matchAll(/\[\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*([^\s\]]+)\s*\]/gi)) add(who, model);
+    const match = raw.replace(/@\[[^\]\n]+\]/g, "").match(/^\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*(\S+)\s*$/i);
+    if (match) add(match[1], match[2]);
+  }
+  const names = [agent.key, agent.profile];
+  const named = found.find((each) => names.includes(each.who as AgentKey));
+  if (named) return { model: named.model, named: true };
+  const plain = found.find((each) => each.who === "" && modelShape(agent).test(each.model));
+  return plain ? { model: plain.model, named: false } : null;
+}
+
+/**
+ * The model this job runs on: the one the message asks for, else `<KEY>_MODEL`, else the agent's built-in default
+ * (empty for Claude and Codex, which then use their CLI's own default). A name that doesn't fit, or isn't in
+ * `<KEY>_MODELS` when that is set, is refused with a reason rather than quietly swapped.
+ */
+export function chooseModel(agent: Agent, text: string, env: Record<string, string | undefined>): { model: string; problem: string } {
+  const shape = modelShape(agent);
+  const vars = modelEnv(agent);
+  const builtIn = agent.gateway?.model ?? "";
+  const set = (env[vars.fallback] ?? "").trim();
+  const fallback = shape.test(set) ? set : builtIn;
+  const asked = requestedModel(text, agent);
+  if (!asked) return { model: fallback, problem: "" };
+  if (!shape.test(asked.model)) {
+    const like = agent.gateway ? "an AI Gateway id such as `anthropic/claude-sonnet-5-5`" : agent.harness === "claude-code" ? "`opus`, `sonnet`, `haiku` or a full id such as `claude-sonnet-5-5`" : "an OpenAI model id";
+    return { model: "", problem: `I can't run on \`${asked.model}\`: I take ${like}.` };
+  }
+  const allowed = (env[vars.allowed] ?? "").split(",").map((each) => each.trim()).filter(Boolean);
+  if (allowed.length && !allowed.includes(asked.model)) return { model: "", problem: `I can't run on \`${asked.model}\` here. I can use: ${allowed.map((each) => `\`${each}\``).join(", ")}.` };
+  return { model: asked.model, problem: "" };
+}
+
 /** Whether a person asked this job to stop after it was requested. */
 export function stopRequested(thread: Line[], after: string, env: Env, siteProfile?: string): boolean {
   const at = thread.findIndex((line) => line.id === after);

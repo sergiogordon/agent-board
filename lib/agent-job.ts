@@ -6,7 +6,7 @@ import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
 import { signTicket } from "@/lib/broker";
 import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
-import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
+import { type Agent, AGENTS, chooseModel, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
 import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
@@ -201,10 +201,13 @@ export async function stopping(input: Job): Promise<boolean> {
   return stopRequested(await lines(agentOf(input), input.thread), input.id, readEnv(process.env), siteProfile());
 }
 
-function command(agent: Agent, dir: string, work: string): string {
+function command(agent: Agent, dir: string, work: string, model: string): string {
   const limit = `timeout --kill-after=15 ${LIMITS.jobSeconds}`;
+  // `chooseModel` allows only letters, digits and `._:/-` (and Claude's `[1m]`), so quoting is enough here.
+  // Gateway agents get theirs through ANTHROPIC_MODEL below.
+  const pick = model && !agent.gateway ? ` ${agent.harness === "codex" ? "-m" : "--model"} '${model}'` : "";
   if (agent.key === "codex") {
-    return `setpriv --ambient-caps=-all --inh-caps=-all ${limit} codex exec --ephemeral --skip-git-repo-check --json -C ${work} -o ${dir}/answer.md - < ${dir}/prompt.md > ${dir}/events.jsonl 2> ${dir}/errors.log`;
+    return `setpriv --ambient-caps=-all --inh-caps=-all ${limit} codex exec --ephemeral --skip-git-repo-check --json${pick} -C ${work} -o ${dir}/answer.md - < ${dir}/prompt.md > ${dir}/events.jsonl 2> ${dir}/errors.log`;
   }
   // No sign-in inside: the firewall adds it on the way out. The sandbox is the boundary, so the agent
   // may run commands without asking.
@@ -212,15 +215,9 @@ function command(agent: Agent, dir: string, work: string): string {
   const signIn =
     agent.key === "claude"
       ? `CLAUDE_CODE_OAUTH_TOKEN=${PLACEHOLDER}`
-      : `ANTHROPIC_BASE_URL=https://${GATEWAY}/claude-code ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN=placeholder-the-firewall-adds-the-real-one ANTHROPIC_MODEL=${model(agent)} ANTHROPIC_DEFAULT_HAIKU_MODEL=${model(agent)} ANTHROPIC_SMALL_FAST_MODEL=${model(agent)}`;
+      : `ANTHROPIC_BASE_URL=https://${GATEWAY}/claude-code ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN=placeholder-the-firewall-adds-the-real-one ANTHROPIC_MODEL=${model} ANTHROPIC_DEFAULT_HAIKU_MODEL=${model} ANTHROPIC_SMALL_FAST_MODEL=${model}`;
   return `export ${signIn} ${quiet}
-${limit} claude -p --output-format json --permission-mode bypassPermissions < ${dir}/prompt.md > ${dir}/result.json 2> ${dir}/errors.log`;
-}
-
-/** A gateway agent's model: its default, unless its `<KEY>_MODEL` env var names another AI Gateway model. */
-function model(agent: Agent) {
-  const named = (agent.gateway ? process.env[agent.gateway.env] : "")?.trim() ?? "";
-  return /^[\w.-]+\/[\w.:-]+$/.test(named) ? named : (agent.gateway?.model ?? "");
+${limit} claude -p --output-format json --permission-mode bypassPermissions${pick} < ${dir}/prompt.md > ${dir}/result.json 2> ${dir}/errors.log`;
 }
 
 /** The job's project, from a `Project:` line in the message that asked or the thread's first message. */
@@ -262,7 +259,7 @@ export async function remember(input: Job, answer: string): Promise<void> {
   }
 }
 
-export async function launch(input: Job, status: string, began: number, memory: { notes: string } | null = null): Promise<{ ok: true } | { ok: false; reason: string }> {
+export async function launch(input: Job, status: string, began: number, memory: { notes: string } | null = null): Promise<{ ok: true; model: string } | { ok: false; reason: string }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
   if (agent.gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
@@ -271,12 +268,15 @@ export async function launch(input: Job, status: string, began: number, memory: 
     if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
     if (!/^sk-ant-oat01-[\w-]{40,}$/.test(token)) return { ok: false, reason: "My Claude sign-in on the site doesn't look right: it should start with sk-ant-oat01- and be one unbroken line. Add it again, then tag me." };
   }
+  const thread = await lines(agent, input.thread);
+  const { model, problem } = chooseModel(agent, thread.find((line) => line.id === input.id)?.text ?? "", process.env);
+  if (problem) return { ok: false, reason: problem };
   const sandbox = await open(agent);
   const dir = folder(input);
   const work = `${HOME}/work/${slug(input.thread)}`;
 
   // A retried step must not start the job twice.
-  if ((await shell(sandbox, `test -e ${dir}/boot && echo started`)).out === "started") return { ok: true };
+  if ((await shell(sandbox, `test -e ${dir}/boot && echo started`)).out === "started") return { ok: true, model };
 
   // Brings the firewall and timeout up to date, including a sign-in replaced since the last job.
   let bound: Awaited<ReturnType<typeof accessFor>>;
@@ -297,14 +297,14 @@ export async function launch(input: Job, status: string, began: number, memory: 
   // GitHub sign-ins the owner once made inside this sandbox are removed: a job may only use what the firewall adds.
   await shell(sandbox, `rm -f ~/.config/gh/hosts.yml ~/.git-credentials; git config --global --get-regexp '^credential\\.' | cut -d' ' -f1 | sort -u | xargs -r -n1 git config --global --unset-all; true`);
 
-  const text = prompt({ agent, channel: input.channel, thread: await lines(agent, input.thread), asked: input.id, actors: await me(agent).actors(), env, access, grant, memory: memory ?? undefined });
+  const text = prompt({ agent, channel: input.channel, thread, asked: input.id, actors: await me(agent).actors(), env, access, grant, memory: memory ?? undefined });
   const run = `#!/bin/bash
 cat /proc/sys/kernel/random/boot_id > ${dir}/boot
 echo $$ > ${dir}/pid
 cd ${work} || exit 1
 ${access.github ? "export GH_TOKEN=placeholder-the-firewall-adds-the-real-one" : ""}
 ${brokerUrl(grant) ? `export PUSH_BRANCH_BROKER=${brokerUrl(grant)}` : ""}
-${command(agent, dir, work)}
+${command(agent, dir, work, model)}
 echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 `;
   await shell(sandbox, `mkdir -p ${dir} ${work} ${HOME}/.codex ${HOME}/bin && chmod 700 ${HOME}/jobs ${HOME}/.codex && echo ${Math.floor(Date.now() / 1000)} > ${dir}/began`);
@@ -315,7 +315,7 @@ echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
     { path: `${dir}/run.sh`, content: Buffer.from(run), mode: 0o700 },
   ]);
   await sandbox.runCommand({ cmd: "bash", args: [`${dir}/run.sh`], detached: true });
-  return { ok: true };
+  return { ok: true, model };
 }
 
 /** `running`, `done`, or `lost` when the VM restarted under it. */
