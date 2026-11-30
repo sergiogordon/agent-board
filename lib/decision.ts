@@ -8,6 +8,7 @@
  */
 import { type ApprovalRequest, approvalRequest, approvalState, bindGrant, checkGrant, defaultLevel, expiresAt, type Grant, type Lookup, targetOf } from "./approval.ts";
 import { untag } from "./intake.ts";
+import { STANDING_LABEL, standingFor, standingLabel, standingText } from "./standing.ts";
 
 export type Decision = "approve" | "reject";
 
@@ -16,7 +17,8 @@ export type Asked = { id: string; text: string; createdAt: string; labels?: Reco
 
 /** What a decision does to the board and the job. `note` posts in the thread without tagging anyone. */
 export type Store = {
-  note(id: string, text: string): Promise<string>;
+  /** `labels` are set on the note when it is first posted. */
+  note(id: string, text: string, labels?: Record<string, string>): Promise<string>;
   label(state: "given" | "rejected"): Promise<void>;
   /** Starts the one job the grant allows: the same continuation the Review button starts. False if already started. */
   start(grant: Grant, noteId: string): Promise<boolean>;
@@ -84,10 +86,12 @@ export async function decide(
   if ("problem" in bound) return problem(400, bound.problem);
   const { grant } = bound;
   const where = [grant.repo && `repository ${grant.repo}`, grant.project && `Vercel project ${grant.project}`].filter(Boolean).join(" and ");
-  const note = `Approved **${grant.level}** access for ${untag(input.agent)}, for one job, on ${where}:\n\n> ${untag(grant.plan)}\n\n${stamp}`;
+  // A push to one feature branch also stands for later fast-forward pushes to it; the note records that (see standing.ts).
+  const standing = await standingFor(grant, request, input.agent, store.lookup, now.getTime());
+  const note = `Approved **${grant.level}** access for ${untag(input.agent)}, for one job, on ${where}:\n\n> ${untag(grant.plan)}${standing ? `\n\n${untag(standingText(standing))}` : ""}\n\n${stamp}`;
   // The note is posted under a fixed id, so a retry after a failure part-way posts it once.
-  const noteId = await store.note(`approval-${asked.id}`, note);
+  const noteId = await store.note(`approval-${asked.id}`, note, standing ? { [STANDING_LABEL]: standingLabel(standing) } : undefined);
   const started = await store.start(grant, noteId);
   await store.label("given");
-  return say(200, { ok: true, state: "approved", already: !started, level: grant.level, target: where, by });
+  return say(200, { ok: true, state: "approved", already: !started, level: grant.level, target: where, by, standing: standing ? { branch: standing.branch, until: new Date(standing.until).toISOString() } : null });
 }

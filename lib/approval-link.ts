@@ -20,7 +20,7 @@ const MIN_SECRET = 32;
 export type LinkPayload = { id: string; thread: string; scope: string; exp: number };
 
 /** What an approval would grant: the plan, where, and how far. */
-export type Scope = { plan: string; repo: string; project: string; level?: Level };
+export type Scope = { plan: string; repo: string; project: string; level?: Level; branch?: string };
 
 const b64url = (data: Buffer | string) => Buffer.from(data).toString("base64url");
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest();
@@ -32,7 +32,9 @@ const hmac = (secret: string, text: string) => createHmac("sha256", secret).upda
  */
 export function scopeHash(scope: Scope): string {
   const level = scope.level ?? defaultLevel(scope);
-  return b64url(sha256(JSON.stringify([scope.plan, scope.repo, scope.project, level]))).slice(0, 22);
+  // The branch joins the fingerprint only when named, so links made for requests without one keep working.
+  const parts = scope.branch ? [scope.plan, scope.repo, scope.project, level, scope.branch] : [scope.plan, scope.repo, scope.project, level];
+  return b64url(sha256(JSON.stringify(parts))).slice(0, 22);
 }
 
 export function usableSecret(secret: string | undefined): string | null {

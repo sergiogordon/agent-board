@@ -121,11 +121,11 @@ export async function githubToken(need: Need, env: Env = process.env, fetcher: F
 }
 
 /** The repository as GitHub knows it: its permanent id and current full name. Null if it can't be found. */
-export async function canonicalRepo(repo: string, token: string, fetcher: Fetch = fetch): Promise<{ id: string; name: string } | null> {
+export async function canonicalRepo(repo: string, token: string, fetcher: Fetch = fetch): Promise<{ id: string; name: string; main?: string } | null> {
   const response = await fetcher(`https://api.github.com/repos/${repo}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } });
   if (!response.ok) return null;
   const found = await response.json();
-  return found?.id && typeof found.full_name === "string" ? { id: String(found.id), name: found.full_name } : null;
+  return found?.id && typeof found.full_name === "string" ? { id: String(found.id), name: found.full_name, ...(typeof found.default_branch === "string" ? { main: found.default_branch } : {}) } : null;
 }
 
 /** Signs `text` for a broker ticket. */

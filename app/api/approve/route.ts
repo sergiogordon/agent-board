@@ -4,20 +4,21 @@ import { APPROVAL_HOURS, approvalRequest, bindGrant, checkGrant } from "@/lib/ap
 import { readAssertion, reviewPurpose, type Scope } from "@/lib/approval-link";
 import { checkPasskey, lookup, passkeyRequest, passkeyRequired } from "@/lib/approvals";
 import { fail, sameOrigin, team } from "@/lib/board";
+import { STANDING_LABEL, standingFor, standingLabel, standingText } from "@/lib/standing";
 
-type Body = { id?: unknown; thread?: unknown; plan?: unknown; level?: unknown; repo?: unknown; project?: unknown; confirm?: unknown; passkey?: unknown };
+type Body = { id?: unknown; thread?: unknown; plan?: unknown; level?: unknown; repo?: unknown; project?: unknown; branch?: unknown; confirm?: unknown; passkey?: unknown };
 
 /** What the owner chose in the Review form, as the passkey signs it. Whitespace is trimmed as the grant trims it. */
-function choiceOf(input: { plan?: unknown; level?: unknown; repo?: unknown; project?: unknown }): Scope | null {
+function choiceOf(input: { plan?: unknown; level?: unknown; repo?: unknown; project?: unknown; branch?: unknown }): Scope | null {
   const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
   if (typeof input.plan !== "string") return null;
   const level = input.level === "production" ? "production" : input.level === "changes" ? "changes" : null;
-  return level ? { plan: input.plan, level, repo: text(input.repo), project: text(input.project) } : null;
+  return level ? { plan: input.plan, level, repo: text(input.repo), project: text(input.project), ...(text(input.branch) ? { branch: text(input.branch) } : {}) } : null;
 }
 
 /**
  * What the Review button needs before approving: `{ passkey: null }` when no passkey is set up, otherwise the challenge
- * for the owner's passkey to sign: `?id=` the agent's answer, and `plan`, `level`, `repo` and `project` as chosen.
+ * for the owner's passkey to sign: `?id=` the agent's answer, and `plan`, `level`, `repo`, `project` and `branch` as chosen.
  */
 export async function GET(request: Request) {
   const url = new URL(request.url);
@@ -48,7 +49,7 @@ export async function POST(request: Request) {
     const wanted = asked && approvalRequest(asked.text);
     if (!asked || !key || !wanted) return fail(new Error("There's nothing to approve on that message."), 400);
     if (asked.labels?.approval === "rejected") return fail(new Error("That request was rejected."), 409);
-    if (wanted.plan !== body.plan) return fail(new Error("The request changed since you read it. Review it again."), 409);
+    if (wanted.plan !== body.plan || (wanted.branch ?? "") !== (typeof body.branch === "string" ? body.branch : "")) return fail(new Error("The request changed since you read it. Review it again."), 409);
     if (Date.now() - Date.parse(asked.createdAt) > APPROVAL_HOURS * 3_600_000) return fail(new Error("That request is more than a day old. Ask the agent again."), 400);
     if (!env.on.includes(key) || !mayAccess(key, process.env)) return fail(new Error(`${AGENTS[key].name} isn't set up for access here.`), 400);
     if (passkeyRequired()) {
@@ -68,17 +69,20 @@ export async function POST(request: Request) {
     const { grant } = bound;
 
     const where = [grant.repo && `repository ${grant.repo}`, grant.project && `Vercel project ${grant.project}`].filter(Boolean).join(" and ");
+    // A push to one feature branch also stands for later fast-forward pushes to it (see lib/standing.ts). The owner's passkey, if set, was checked above.
+    const standing = await standingFor(grant, wanted, AGENTS[key].name, lookup, Date.now());
     // No tags in this note: the approved job is started here, not by the board's watcher.
     const posted = await team.reply(asked.id, {
       id: `approval-${asked.id}`,
-      text: `Approved **${grant.level}** access for ${AGENTS[key].name}, for one job, on ${where}:\n\n> ${grant.plan.replace(/@/g, "(at)")}`,
+      text: `Approved **${grant.level}** access for ${AGENTS[key].name}, for one job, on ${where}:\n\n> ${grant.plan.replace(/@/g, "(at)")}${standing ? `\n\n${standingText(standing)}` : ""}`,
+      ...(standing ? { labels: { [STANDING_LABEL]: standingLabel(standing) } } : {}),
     });
     // Loaded here because the job itself uses the board.
     const { startApproved } = await import("@/lib/agent-start");
     const started = await startApproved({ agent: key, id: posted.id, thread: message.id, channel: message.channel, grant }, asked.id);
     if (!started) return fail(new Error("That request was already approved."), 409);
     await team.label(asked.id, { set: { approval: "given" } });
-    return Response.json({ ok: true });
+    return Response.json({ ok: true, standing: standing ? { branch: standing.branch, until: new Date(standing.until).toISOString() } : null });
   } catch (error) {
     return fail(error);
   }

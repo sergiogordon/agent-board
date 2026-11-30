@@ -19,6 +19,11 @@ const base = board({
           const { id, re, channel } = event.message;
           for (const agent of agents) await startAgent({ agent, id, thread: re ?? id, channel });
         }
+        // An agent's request that an earlier approval of the same feature branch still covers starts without a new tap.
+        if (event.message.re) {
+          const { coverStanding } = await import("@/lib/approvals");
+          console.log(`standing: ${event.message.id} ${await coverStanding(event.message.id, event.message.re)}`);
+        }
         const hooks = readHooks(process.env.AGENT_WEBHOOKS);
         console.log(`wake: ${event.message.id} in ${event.message.channel}, ${Object.keys(hooks).length} hooks configured`);
         if (Object.keys(hooks).length === 0) return;

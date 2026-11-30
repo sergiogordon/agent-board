@@ -1,6 +1,7 @@
 import { mayAccess } from "@/lib/access";
-import { AGENTS, type AgentKey, KEYS, label, readEnv } from "@/lib/agents";
+import { AGENTS, type AgentKey, isPerson, KEYS, label, readEnv } from "@/lib/agents";
 import { approvalRequest, approvalState, type Lookup } from "@/lib/approval";
+import { autoApprove } from "@/lib/standing";
 import { canonicalRepo, githubToken } from "@/lib/github-auth";
 import { type Assertion, challengeFor, linkSetup, linkUrl, signLink, verifyAssertion } from "@/lib/approval-link";
 import { fail, team } from "@/lib/board";
@@ -74,7 +75,7 @@ export async function loadAsked(id: string, thread: string | undefined) {
 export function boardStore(asked: { id: string }, root: { id: string; channel: string }, agent: AgentKey): Store {
   return {
     // No tags in these notes: the approved job is started here, not by the board's watcher.
-    note: async (noteId, text) => (await team.reply(asked.id, { id: noteId, text })).id,
+    note: async (noteId, text, labels) => (await team.reply(asked.id, { id: noteId, text, ...(labels ? { labels } : {}) })).id,
     label: async (state) => void (await team.label(asked.id, { set: { approval: state } })),
     start: async (grant, noteId) => {
       // Loaded here because the job itself uses the board.
@@ -124,4 +125,45 @@ export function checkPasskey(assertion: Assertion | null, purpose: string): stri
 export function passkeyRequest(purpose: string): { challenge: string; host: string; credentials: string[] } | null {
   const setup = linkSetup(process.env);
   return setup ? { challenge: challengeFor(setup.secret, purpose).toString("base64url"), host: setup.host, credentials: setup.passkeys.map((each) => each.id) } : null;
+}
+
+/** A read-only GitHub call as the agents' read token sees it, for judging whether a branch is still open. */
+async function readGithub(repo: string, path: string): Promise<{ status: number; json: unknown } | null> {
+  const token = await githubToken({ repos: [repo] }).catch(() => undefined);
+  if (!token) return null;
+  const response = await fetch(`https://api.github.com${path}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } });
+  return { status: response.status, json: await response.json().catch(() => null) };
+}
+
+/**
+ * Called for each message the board posts. If it is a sandbox agent's answer asking for approval and the owner's earlier
+ * passkey approval of that same branch still stands (see lib/standing.ts), starts the follow-up job at once, with a grant
+ * held to fast-forwarding that branch. Anything else, such as main, a new branch, a force push or a Vercel change, is left
+ * waiting for the owner exactly as before. Never throws: a failure just leaves the request waiting.
+ */
+export async function coverStanding(messageId: string, thread: string | undefined): Promise<string> {
+  try {
+    const env = readEnv(process.env);
+    const { message, replies } = await team.thread(thread ?? messageId);
+    const asked = [message, ...replies].find((each) => each.id === messageId);
+    const key = asked && agentOf(asked, env);
+    if (!asked || !key || !approvalRequest(asked.text) || !approvable(key, env) || approvalState(asked) !== "pending") return "not a pending request";
+    const request = approvalRequest(asked.text)!;
+    const profile = process.env.BOARD_PROFILE ?? "serg";
+    const outcome = await autoApprove(
+      asked,
+      AGENTS[key].name,
+      {
+        thread: [message, ...replies],
+        trusted: (actor) => isPerson(actor, env, profile),
+        lookup,
+        read: (path) => readGithub(request.repo, path),
+        now: Date.now(),
+      },
+      boardStore(asked, message, key),
+    );
+    return typeof outcome === "string" ? outcome : outcome.reason;
+  } catch {
+    return "failed";
+  }
 }

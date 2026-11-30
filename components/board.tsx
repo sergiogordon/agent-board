@@ -715,7 +715,7 @@ export function Board() {
     },
     approve: async (id, thread, choice) => {
       // Once a passkey is set up, approving also needs it, so only the owner's own device can grant access.
-      const ask = await fetch(`/api/approve?${new URLSearchParams({ id, plan: choice.plan, level: choice.level, repo: choice.repo, project: choice.project })}`).then((response) => response.json());
+      const ask = await fetch(`/api/approve?${new URLSearchParams({ id, plan: choice.plan, level: choice.level, repo: choice.repo, project: choice.project, branch: choice.branch })}`).then((response) => response.json());
       if (ask.error) throw new Error(ask.error);
       const passkey = ask.passkey ? await signWithPasskey(ask.passkey) : undefined;
       await call("/api/approve", "POST", { id, thread, ...choice, passkey });

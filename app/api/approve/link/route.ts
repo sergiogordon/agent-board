@@ -1,7 +1,8 @@
 import { AGENTS, readEnv } from "@/lib/agents";
-import { approvalRequest, approvalState, defaultLevel, expiresAt, targetOf } from "@/lib/approval";
+import { approvalRequest, approvalState, defaultLevel, expiresAt, STANDING_DAYS, targetOf } from "@/lib/approval";
 import { linkSetup, readAssertion, readLink, scopeHash } from "@/lib/approval-link";
-import { agentOf, approvable, boardStore, checkPasskey, loadAsked, ownerName, ownTargets, passkeyRequest } from "@/lib/approvals";
+import { agentOf, approvable, boardStore, checkPasskey, loadAsked, lookup, ownerName, ownTargets, passkeyRequest } from "@/lib/approvals";
+import { standingFor } from "@/lib/standing";
 import { fail } from "@/lib/board";
 import { type Decision, decide } from "@/lib/decision";
 
@@ -32,6 +33,9 @@ export async function GET(request: Request) {
     const found = await open(new URL(request.url).searchParams.get("token"));
     if ("problem" in found) return Response.json({ error: found.problem }, { status: found.status, headers: noStore });
     const { asked, key, request: wanted, message } = found;
+    // What the one tap also covers, only if approving would really record it (a feature branch, not the default branch).
+    const named = wanted.branch && wanted.repo && !wanted.project ? await lookup.repo(wanted.repo).catch(() => null) : null;
+    const stands = named && (await standingFor({ level: "changes", plan: wanted.plan, repo: named.name, repoId: named.id }, wanted, AGENTS[key].name, lookup, Date.now()));
     return Response.json(
       {
         agent: AGENTS[key].name,
@@ -39,6 +43,7 @@ export async function GET(request: Request) {
         plan: wanted.plan,
         target: targetOf(wanted),
         level: defaultLevel(wanted),
+        standing: stands ? { branch: stands.branch, days: STANDING_DAYS } : null,
         expiresAt: expiresAt(asked.createdAt),
         state: approvalState(asked),
         passkey: passkeyRequest(`link:${found.token}`),

@@ -3,9 +3,9 @@
 import { useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { ApprovalRequest, Level } from "@/lib/approval";
+import { type ApprovalRequest, type Level, STANDING_DAYS } from "@/lib/approval";
 
-export type Choice = { plan: string; level: Level; repo: string; project: string; confirm: string };
+export type Choice = { plan: string; level: Level; repo: string; project: string; branch: string; confirm: string };
 
 const field = "h-8 w-full rounded-lg border bg-background px-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring/40";
 
@@ -18,6 +18,8 @@ export function Approval({ request, onApprove }: { request: ApprovalRequest; onA
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
+  // The one passkey approval also covers later fast-forward pushes to the named branch, when this is a plain repository grant.
+  const standing = Boolean(request.branch) && level === "changes" && !project.trim() && repo.trim().toLowerCase() === request.repo.toLowerCase();
   const ready = (repo.trim() || project.trim()) && (level === "changes" || confirm === "prod");
 
   return (
@@ -38,7 +40,7 @@ export function Approval({ request, onApprove }: { request: ApprovalRequest; onA
             if (!ready || busy) return;
             setBusy(true);
             setProblem("");
-            onApprove({ plan: request.plan, level, repo: repo.trim(), project: project.trim(), confirm })
+            onApprove({ plan: request.plan, level, repo: repo.trim(), project: project.trim(), branch: request.branch ?? "", confirm })
               .catch((failure) => setProblem(failure instanceof Error ? failure.message : "Couldn't approve. Try again."))
               .finally(() => setBusy(false));
           }}
@@ -62,6 +64,11 @@ export function Approval({ request, onApprove }: { request: ApprovalRequest; onA
               <span>Production: can push to main, merge, and change the Vercel project.</span>
             </label>
           </fieldset>
+          {standing && (
+            <p className="text-xs text-muted-foreground">
+              This approval also covers later fast-forward pushes to <code>{request.branch}</code> by this agent in this thread, until the branch is merged or closed, or {STANDING_DAYS} days. Main, new branches, force pushes, merges and deploys still need a fresh approval.
+            </p>
+          )}
           {level === "production" && (
             <label className="block">
               <span className="text-xs font-medium text-destructive">This can change your live site. Type prod to confirm.</span>

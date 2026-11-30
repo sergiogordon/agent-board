@@ -15,7 +15,7 @@ import { sign } from "./github-auth.ts";
  * ticket: `job` is the id of the message that asked, `status` the board's own id for the job's status line (not the key
  * it was posted under), and `run` the workflow run that owns the job.
  */
-export type Ticket = { repo: string; repoId: string; agent: string; thread: string; job: string; status: string; run: string; exp: number };
+export type Ticket = { repo: string; repoId: string; agent: string; thread: string; job: string; status: string; run: string; exp: number; branch?: string };
 
 /** One branch name: plain segments, nothing that could be decoded into another name. Same shape as the firewall's. */
 export const BRANCH = /^[A-Za-z0-9_-][A-Za-z0-9._-]*(\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/;
@@ -34,6 +34,8 @@ export function readTicket(text: string, secret: string, now = Date.now()): Tick
   try {
     const ticket = JSON.parse(Buffer.from(body, "base64url").toString());
     const str = (value: unknown) => typeof value === "string" && value !== "";
+    // A branch ticket (a follow-up job under a standing approval) must name its branch.
+    if (ticket?.branch !== undefined && (typeof ticket.branch !== "string" || !BRANCH.test(ticket.branch))) return null;
     const valid = [ticket?.repo, ticket?.agent, ticket?.thread, ticket?.job, ticket?.status, ticket?.run].every(str) && /^[1-9][0-9]*$/.test(String(ticket.repoId)) && typeof ticket.exp === "number";
     return valid && ticket.exp * 1000 > now ? ticket : null;
   } catch {
@@ -88,6 +90,7 @@ async function recheck(ticket: Ticket, github: Github, active: (ticket: Ticket) 
 
 /**
  * `create` makes a new branch: `{ ref: "refs/heads/<branch>", sha }`, and nothing else, so never a tag.
+ * A ticket with a `branch` (a job under a standing approval) allows only `update` of that one branch.
  * `update` moves a branch forward: `{ branch, sha }`, refused by GitHub unless it is a fast-forward.
  * `replace` swaps a branch after a rebase: `{ branch, sha, expected }`, applied by GitHub only if the branch is still
  * at `expected`, in one step. If anyone moved it, nothing changes.
@@ -97,6 +100,7 @@ export async function broker(op: string, ticket: Ticket, body: Record<string, an
   if (!["create", "update", "replace"].includes(op)) return no(404, "Unknown operation.");
   if (!SHA.test(String(body.sha))) return no(400, "sha must be a full, nonzero commit id.");
   if (op === "replace" && !SHA.test(String(body.expected))) return no(400, "expected must be the full, nonzero commit the branch is at now.");
+  if (ticket.branch && (op !== "update" || body.branch !== ticket.branch)) return no(403, `This job's approval only covers moving ${ticket.branch} forward. Creating branches, replacing a branch or touching another one needs a fresh approval.`);
   if (!(await active(ticket))) return no(403, "This job has ended, so its branch access is over.");
   // The repository as it is now: still the approved one (by id, whatever its name), and which branch is its default now.
   const first = await current(ticket, github);

@@ -16,9 +16,18 @@ export type Grant = {
   repoId?: string;
   projectId?: string;
   teamId?: string;
+  /**
+   * Set only on a follow-up job covered by a standing approval (see standing.ts): it may fast-forward this one branch
+   * of `repo` and nothing else. The first approval of a branch never carries it.
+   */
+  branch?: string;
 };
 
-export type ApprovalRequest = { plan: string; repo: string; project: string };
+/** `branch` is the feature branch a push request names (`branch=` in the line). Only a push to one branch can stand for later pushes. */
+export type ApprovalRequest = { plan: string; repo: string; project: string; branch?: string };
+
+/** How long one passkey approval of a feature branch keeps covering later fast-forward pushes to it. */
+export const STANDING_DAYS = 7;
 
 /** How long after an agent asks that its request can still be approved. */
 export const APPROVAL_HOURS = 24;
@@ -36,14 +45,16 @@ export function approvalRequest(text: string): ApprovalRequest | null {
   if (!line) return null;
   const repo = /\brepo=`?([\w.-]+\/[\w.-]+)`?/.exec(line);
   const project = /\bproject=`?([\w.-]+)`?/.exec(line);
+  const branch = /\bbranch=`?([\w./-]+)`?/.exec(line);
   const plan = line
     .replace(repo?.[0] ?? "", "")
     .replace(project?.[0] ?? "", "")
+    .replace(branch?.[0] ?? "", "")
     .replace(/^[\s—–:,-]+/, "")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 600);
-  return plan ? { plan, repo: repo?.[1] ?? "", project: project?.[1] ?? "" } : null;
+  return plan ? { plan, repo: repo?.[1] ?? "", project: project?.[1] ?? "", ...(branch ? { branch: branch[1] } : {}) } : null;
 }
 
 const REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.\.?$)[A-Za-z0-9_.-]{1,100}$/;
@@ -72,7 +83,8 @@ export function checkGrant(input: { level: unknown; plan: string; repo: unknown;
 
 /** Where a grant's repository and project are looked up: by their names, as GitHub and Vercel know them. Null if not found. */
 export type Lookup = {
-  repo(name: string): Promise<{ id: string; name: string } | null>;
+  /** `main` is the repository's default branch, when known. */
+  repo(name: string): Promise<{ id: string; name: string; main?: string } | null>;
   project(name: string): Promise<{ id: string; teamId: string } | null>;
 };
 
