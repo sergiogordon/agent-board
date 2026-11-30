@@ -1,7 +1,8 @@
 /**
- * Standing approval of a feature branch. One passkey approval of a `changes` push to a branch also covers later
- * fast-forward pushes to that same branch by the same agent in the same thread, until the branch is merged or closed,
- * or `STANDING_DAYS` pass. Nothing else is covered: not main, not another or a new branch, not a force push, not a
+ * Standing approval of a feature branch. One passkey approval of an explicit fast-forward push (`op=fast-forward`) to a
+ * branch also covers later fast-forward pushes to that same branch by the same agent in the same thread, until the branch
+ * is merged or closed, or `STANDING_DAYS` pass. Every approval that names a branch and an operation is also held to that
+ * operation on that branch, so the job can do no more than the owner was shown. Nothing else is covered: not main, not another or a new branch, not a force push, not a
  * merge, a deploy, production access or any Vercel change. Those keep needing a fresh approval each time.
  *
  * The record is a label on the approval note the site posts in the thread when the owner approves, so it needs no
@@ -9,15 +10,21 @@
  * GitHub (is the branch still open?), and only then started, with a grant held to that branch (see `Grant.branch`,
  * the broker and the firewall). Dependency-free: GitHub and the board come in as arguments, so tests run in plain Node.
  */
-import { type ApprovalRequest, approvalRequest, defaultLevel, type Grant, type Lookup, STANDING_DAYS } from "./approval.ts";
+import { type ApprovalRequest, approvalRequest, type Grant, type Lookup, STANDING_DAYS } from "./approval.ts";
 import { BRANCH } from "./broker.ts";
+import { branchOpen, type Read } from "./branch-open.ts";
+
+export { branchOpen, type Read };
 
 export const STANDING_LABEL = "standing";
 
 const DAY = 86_400_000;
 
-/** What an approval note remembers: who may push, where, until when. `repoId` is GitHub's permanent id. */
-export type Standing = { agent: string; repoId: string; repo: string; branch: string; until: number };
+/**
+ * What an approval remembers: who may push, where, until when, and the branch as it stood (`since`, `tip`) so a deleted,
+ * recreated or rewritten branch of the same name can't inherit it. `repoId` is GitHub's permanent id.
+ */
+export type Standing = { agent: string; repoId: string; repo: string; branch: string; until: number; since: number; tip: string };
 
 /** The branch if a standing approval may name it: a plain feature-branch name, never the default branch. */
 function featureBranch(branch: unknown, main: string | undefined): string | null {
@@ -26,16 +33,35 @@ function featureBranch(branch: unknown, main: string | undefined): string | null
 }
 
 /**
- * The standing approval an approved grant creates, or null when it can't stand for anything: only a `changes` grant on a
- * repository (no Vercel project) for a request that names a feature branch. Fails closed if the default branch is unknown.
+ * Holds an approved job to what the owner was shown. A `changes` grant on the very repository the request names (by id), for
+ * a request that names a feature branch and one operation on it (`branch=` and `op=`), is held to that operation on that
+ * branch: no other branch, no pull requests, issues or merges. Anything else keeps the repository-wide grant it always had.
+ * Fails closed to that, never wider.
  */
-export async function standingFor(grant: Grant, request: ApprovalRequest, agent: string, lookup: Lookup, now: number): Promise<Standing | null> {
-  if (grant.level !== "changes" || !grant.repo || !grant.repoId || grant.project || !request.branch) return null;
-  if (defaultLevel(request) !== "changes") return null;
-  const found = await lookup.repo(grant.repo).catch(() => null);
-  if (!found || found.id !== grant.repoId) return null;
+export async function scopeGrant(grant: Grant, request: ApprovalRequest, lookup: Lookup): Promise<Grant> {
+  if (grant.level !== "changes" || !grant.repo || !grant.repoId || grant.project || request.project || !request.branch || !request.op || !request.repo) return grant;
+  const found = await lookup.repo(request.repo).catch(() => null);
+  if (!found || found.id !== grant.repoId) return grant;
   const branch = featureBranch(request.branch, found.main);
-  return branch ? { agent, repoId: found.id, repo: found.name, branch, until: now + STANDING_DAYS * DAY } : null;
+  return branch ? { ...grant, branch, op: request.op } : grant;
+}
+
+/**
+ * The standing approval an approval of this grant creates, or null when it can't stand for anything. Only an explicit
+ * fast-forward of one feature branch, approved with a verified passkey, on a branch that is open and exists now (its tip is
+ * what later pushes must descend from). A new branch, a replacement, main, production and anything with a Vercel project
+ * never stand. This one check serves the server and both approval screens, so what they promise is what gets recorded.
+ */
+export async function standingFor(grant: Grant, request: ApprovalRequest, agent: string, lookup: Lookup, read: Read, now: number, passkey: boolean): Promise<Standing | null> {
+  if (!passkey) return null;
+  const scoped = await scopeGrant(grant, request, lookup);
+  if (!scoped.branch || scoped.op !== "fast-forward" || !scoped.repo || !scoped.repoId) return null;
+  const found = await lookup.repo(scoped.repo).catch(() => null);
+  if (!found?.main || found.id !== scoped.repoId) return null;
+  const tip = await read(`/repos/${found.name}/git/ref/heads/${scoped.branch}`).catch(() => null);
+  const sha = tip?.status === 200 ? tip.json?.object?.sha : undefined;
+  if (typeof sha !== "string" || !(await branchOpen(found.name, scoped.branch, found.main, { since: now, tip: sha }, read))) return null;
+  return { agent, repoId: found.id, repo: found.name, branch: scoped.branch, until: now + STANDING_DAYS * DAY, since: now, tip: sha };
 }
 
 export function standingLabel(standing: Standing): string {
@@ -46,7 +72,7 @@ export function readStanding(value: unknown): Standing | null {
   try {
     const found = JSON.parse(String(value));
     const text = (each: unknown) => typeof each === "string" && each !== "";
-    return text(found?.agent) && text(found.repoId) && text(found.repo) && text(found.branch) && typeof found.until === "number" ? found : null;
+    return text(found?.agent) && text(found.repoId) && text(found.repo) && text(found.branch) && text(found.tip) && typeof found.until === "number" && typeof found.since === "number" ? found : null;
   } catch {
     return null;
   }
@@ -60,33 +86,11 @@ export function standingText(standing: Standing): string {
 /** The board lines this reads: who wrote each, and its labels. */
 type Line = { by: { actor: string }; labels?: Record<string, string> };
 
-/** What GitHub is asked: a read, as the agents' read-only token. */
-export type Read = (path: string) => Promise<{ status: number; json: any } | null>; // eslint-disable-line @typescript-eslint/no-explicit-any
-
-/**
- * Whether the branch is still open for work: it exists, and no pull request from it has been merged, nor has it been
- * closed without one open. A branch already folded into the default branch with no pull request counts as merged.
- * Fails closed: anything GitHub doesn't answer clearly ends the standing approval.
- */
-export async function branchOpen(repo: string, branch: string, main: string, read: Read): Promise<boolean> {
-  const ref = await read(`/repos/${repo}/git/ref/heads/${branch}`);
-  if (ref?.status !== 200) return false;
-  const owner = repo.split("/")[0];
-  const pulls = await read(`/repos/${repo}/pulls?state=all&per_page=100&head=${encodeURIComponent(`${owner}:${branch}`)}`);
-  if (pulls?.status !== 200 || !Array.isArray(pulls.json)) return false;
-  if (pulls.json.some((each: { merged_at?: unknown }) => each?.merged_at)) return false;
-  if (pulls.json.some((each: { state?: unknown }) => each?.state === "open")) return true;
-  if (pulls.json.length) return false;
-  // No pull request yet: open as long as the branch holds something the default branch doesn't.
-  const compared = await read(`/repos/${repo}/compare/${encodeURIComponent(main)}...${encodeURIComponent(branch)}`);
-  return compared?.status === 200 && Number(compared.json?.ahead_by) > 0;
-}
-
 export type Cover = { grant: Grant; standing: Standing } | { reason: string };
 
 /**
  * Whether an agent's new request is covered by a standing approval in its thread, and the grant to start it with. The
- * request must be a plain `changes` push to the very branch, from the very agent and repository (by id) the owner
+ * request must be an explicit `op=fast-forward` push to the very branch, from the very agent and repository (by id) the owner
  * approved; the record must be the site's or the owner's own note, unexpired; and the branch must still be open.
  */
 export async function cover(input: {
@@ -101,7 +105,7 @@ export async function cover(input: {
 }): Promise<Cover> {
   const { request, agent, now } = input;
   if (!request.branch || !request.repo) return { reason: "no branch named" };
-  if (request.project || defaultLevel(request) !== "changes") return { reason: "not a plain repository push" };
+  if (request.project || request.op !== "fast-forward") return { reason: "not an explicit fast-forward push to one branch" };
   const found = await input.lookup.repo(request.repo).catch(() => null);
   if (!found?.main) return { reason: "repository can't be looked up" };
   const branch = featureBranch(request.branch, found.main);
@@ -111,8 +115,8 @@ export async function cover(input: {
     .map((line) => readStanding(line.labels?.[STANDING_LABEL]))
     .find((each) => each && each.agent === agent && each.repoId === found.id && each.branch === branch && each.until > now);
   if (!standing) return { reason: "no standing approval for this agent and branch" };
-  if (!(await branchOpen(found.name, branch, found.main, input.read).catch(() => false))) return { reason: "branch is merged, closed or gone" };
-  return { standing, grant: { level: "changes", plan: request.plan, repo: found.name, repoId: found.id, branch } };
+  if (!(await branchOpen(found.name, branch, found.main, standing, input.read))) return { reason: "branch is merged, closed, gone or no longer the approved one" };
+  return { standing, grant: { level: "changes", plan: request.plan, repo: found.name, repoId: found.id, branch, op: "fast-forward", standing: { until: standing.until, since: standing.since, tip: standing.tip } } };
 }
 
 /** What a covered request does to the board and the job. */

@@ -21,10 +21,18 @@ export type Grant = {
    * of `repo` and nothing else. The first approval of a branch never carries it.
    */
   branch?: string;
+  /** With `branch`: the one thing the job may do to it (see `BranchOp`). Without it the job may only fast-forward `branch`. */
+  op?: BranchOp;
+  /** Only on a follow-up job covered by a standing approval: when it ends, and the branch as it stood when the owner approved. */
+  standing?: { until: number; since: number; tip: string };
 };
 
-/** `branch` is the feature branch a push request names (`branch=` in the line). Only a push to one branch can stand for later pushes. */
-export type ApprovalRequest = { plan: string; repo: string; project: string; branch?: string };
+/** What a push request asks to do to its branch: make it, move it forward, or replace it after a rebase. Only a fast-forward can stand for later pushes. */
+export type BranchOp = "create" | "fast-forward" | "replace";
+export const BRANCH_OPS: BranchOp[] = ["create", "fast-forward", "replace"];
+
+/** `branch` and `op` are the feature branch a push request names and what it does to it (`branch=` and `op=` in the line). */
+export type ApprovalRequest = { plan: string; repo: string; project: string; branch?: string; op?: BranchOp };
 
 /** How long one passkey approval of a feature branch keeps covering later fast-forward pushes to it. */
 export const STANDING_DAYS = 7;
@@ -46,15 +54,17 @@ export function approvalRequest(text: string): ApprovalRequest | null {
   const repo = /\brepo=`?([\w.-]+\/[\w.-]+)`?/.exec(line);
   const project = /\bproject=`?([\w.-]+)`?/.exec(line);
   const branch = /\bbranch=`?([\w./-]+)`?/.exec(line);
+  const op = /\bop=`?(create|fast-forward|replace)`?(?![\w-])/.exec(line);
   const plan = line
     .replace(repo?.[0] ?? "", "")
     .replace(project?.[0] ?? "", "")
     .replace(branch?.[0] ?? "", "")
+    .replace(op?.[0] ?? "", "")
     .replace(/^[\s—–:,-]+/, "")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 600);
-  return plan ? { plan, repo: repo?.[1] ?? "", project: project?.[1] ?? "", ...(branch ? { branch: branch[1] } : {}) } : null;
+  return plan ? { plan, repo: repo?.[1] ?? "", project: project?.[1] ?? "", ...(branch ? { branch: branch[1] } : {}), ...(branch && op ? { op: op[1] as BranchOp } : {}) } : null;
 }
 
 const REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.\.?$)[A-Za-z0-9_.-]{1,100}$/;

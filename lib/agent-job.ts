@@ -123,7 +123,7 @@ async function allowed(input: Job, status: string, token: string | undefined, gr
   const host = brokerHost();
   if (!main || !secret || !host) return { ...grant, push: false };
   if (!grant.repoId) return { ...grant, push: false };
-  const ticket = signTicket({ repo: grant.repo, repoId: grant.repoId, agent: input.agent, thread: input.thread, job: input.id, status, run: getWorkflowMetadata().workflowRunId, exp: began + TICKET_SECONDS, ...(grant.branch ? { branch: grant.branch } : {}) }, secret);
+  const ticket = signTicket({ repo: grant.repo, repoId: grant.repoId, agent: input.agent, thread: input.thread, job: input.id, status, run: getWorkflowMetadata().workflowRunId, exp: Math.min(began + TICKET_SECONDS, ...(grant.standing ? [Math.floor(grant.standing.until / 1000)] : [])), ...(grant.branch ? { branch: grant.branch, op: grant.op ?? "fast-forward" } : {}), ...(grant.branch && grant.standing ? { since: grant.standing.since, tip: grant.standing.tip } : {}) }, secret);
   return { ...grant, push: false, branches: { main, broker: { host, ticket, bypass: process.env.VERCEL_AUTOMATION_BYPASS_SECRET?.trim() || undefined } } };
 }
 

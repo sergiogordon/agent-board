@@ -9,7 +9,7 @@
  * without the passkey, as Chief Of Staff already can.
  */
 import { createHash, createHmac, createPublicKey, timingSafeEqual, verify } from "node:crypto";
-import { defaultLevel, type Level } from "./approval.ts";
+import { type BranchOp, defaultLevel, type Level } from "./approval.ts";
 
 /** How long a link works. Chief Of Staff can ask for a fresh one any time the request is still open. */
 export const LINK_HOURS = 2;
@@ -20,7 +20,7 @@ const MIN_SECRET = 32;
 export type LinkPayload = { id: string; thread: string; scope: string; exp: number };
 
 /** What an approval would grant: the plan, where, and how far. */
-export type Scope = { plan: string; repo: string; project: string; level?: Level; branch?: string };
+export type Scope = { plan: string; repo: string; project: string; level?: Level; branch?: string; op?: BranchOp };
 
 const b64url = (data: Buffer | string) => Buffer.from(data).toString("base64url");
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest();
@@ -33,7 +33,7 @@ const hmac = (secret: string, text: string) => createHmac("sha256", secret).upda
 export function scopeHash(scope: Scope): string {
   const level = scope.level ?? defaultLevel(scope);
   // The branch joins the fingerprint only when named, so links made for requests without one keep working.
-  const parts = scope.branch ? [scope.plan, scope.repo, scope.project, level, scope.branch] : [scope.plan, scope.repo, scope.project, level];
+  const parts = scope.branch ? [scope.plan, scope.repo, scope.project, level, scope.branch, ...(scope.op ? [scope.op] : [])] : [scope.plan, scope.repo, scope.project, level];
   return b64url(sha256(JSON.stringify(parts))).slice(0, 22);
 }
 

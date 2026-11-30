@@ -1,8 +1,8 @@
 import { AGENTS, readEnv } from "@/lib/agents";
 import { approvalRequest, approvalState, defaultLevel, expiresAt, STANDING_DAYS, targetOf } from "@/lib/approval";
 import { linkSetup, readAssertion, readLink, scopeHash } from "@/lib/approval-link";
-import { agentOf, approvable, boardStore, checkPasskey, loadAsked, lookup, ownerName, ownTargets, passkeyRequest } from "@/lib/approvals";
-import { standingFor } from "@/lib/standing";
+import { agentOf, approvable, boardStore, checkPasskey, loadAsked, lookup, readGithub, ownerName, ownTargets, passkeyRequest } from "@/lib/approvals";
+import { scopeGrant, standingFor } from "@/lib/standing";
 import { fail } from "@/lib/board";
 import { type Decision, decide } from "@/lib/decision";
 
@@ -35,7 +35,8 @@ export async function GET(request: Request) {
     const { asked, key, request: wanted, message } = found;
     // What the one tap also covers, only if approving would really record it (a feature branch, not the default branch).
     const named = wanted.branch && wanted.repo && !wanted.project ? await lookup.repo(wanted.repo).catch(() => null) : null;
-    const stands = named && (await standingFor({ level: "changes", plan: wanted.plan, repo: named.name, repoId: named.id }, wanted, AGENTS[key].name, lookup, Date.now()));
+    const stands = named && (await standingFor({ level: "changes", plan: wanted.plan, repo: named.name, repoId: named.id }, wanted, AGENTS[key].name, lookup, (path) => readGithub(wanted.repo, path), Date.now(), true));
+    const scoped = named && defaultLevel(wanted) === "changes" ? await scopeGrant({ level: "changes", plan: wanted.plan, repo: named.name, repoId: named.id }, wanted, lookup) : null;
     return Response.json(
       {
         agent: AGENTS[key].name,
@@ -43,6 +44,7 @@ export async function GET(request: Request) {
         plan: wanted.plan,
         target: targetOf(wanted),
         level: defaultLevel(wanted),
+        limited: scoped?.branch ? { branch: scoped.branch, op: scoped.op } : null,
         standing: stands ? { branch: stands.branch, days: STANDING_DAYS } : null,
         expiresAt: expiresAt(asked.createdAt),
         state: approvalState(asked),
@@ -73,7 +75,7 @@ export async function POST(request: Request) {
       if (problem) return fail(new Error(problem), 403);
     }
     const via = body.decision === "approve" ? "approval link, with passkey" : "approval link";
-    const outcome = await decide(asked, body.decision as Decision, { confirm: body.confirm, who: { by: ownerName(), via }, own, agent: AGENTS[key].name }, boardStore(asked, message, key));
+    const outcome = await decide(asked, body.decision as Decision, { confirm: body.confirm, who: { by: ownerName(), via }, own, agent: AGENTS[key].name, passkey: body.decision === "approve" }, boardStore(asked, message, key));
     return Response.json(outcome.body, { status: outcome.status });
   } catch (error) {
     return fail(error);

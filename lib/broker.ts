@@ -8,6 +8,8 @@
  * branch, then sends the write to GitHub with a token that never entered the sandbox. Dependency-free: the route supplies GitHub as `Github`, so tests run in plain Node.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any -- request bodies and GitHub answers are untrusted JSON, checked field by field */
+import { BRANCH_OPS, type BranchOp } from "./approval.ts";
+import { openTip } from "./branch-open.ts";
 import { sign } from "./github-auth.ts";
 
 /**
@@ -15,7 +17,10 @@ import { sign } from "./github-auth.ts";
  * ticket: `job` is the id of the message that asked, `status` the board's own id for the job's status line (not the key
  * it was posted under), and `run` the workflow run that owns the job.
  */
-export type Ticket = { repo: string; repoId: string; agent: string; thread: string; job: string; status: string; run: string; exp: number; branch?: string };
+export type Ticket = { repo: string; repoId: string; agent: string; thread: string; job: string; status: string; run: string; exp: number; branch?: string; op?: BranchOp; since?: number; tip?: string };
+
+/** The broker routes each operation a branch ticket may use: a new branch may also be pushed to after it is made. */
+export const TICKET_ROUTES: Record<BranchOp, string[]> = { create: ["create", "update"], "fast-forward": ["update"], replace: ["replace"] };
 
 /** One branch name: plain segments, nothing that could be decoded into another name. Same shape as the firewall's. */
 export const BRANCH = /^[A-Za-z0-9_-][A-Za-z0-9._-]*(\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/;
@@ -36,6 +41,9 @@ export function readTicket(text: string, secret: string, now = Date.now()): Tick
     const str = (value: unknown) => typeof value === "string" && value !== "";
     // A branch ticket (a follow-up job under a standing approval) must name its branch.
     if (ticket?.branch !== undefined && (typeof ticket.branch !== "string" || !BRANCH.test(ticket.branch))) return null;
+    // `op` belongs to a branch ticket. `since` and `tip` come together: the branch as the owner approved it (a standing approval).
+    if (ticket?.op !== undefined && (ticket.branch === undefined || !BRANCH_OPS.includes(ticket.op))) return null;
+    if ((ticket?.since === undefined) !== (ticket?.tip === undefined) || (ticket?.tip !== undefined && (ticket.branch === undefined || typeof ticket.since !== "number" || !/^[0-9a-f]{40}$/.test(String(ticket.tip))))) return null;
     const valid = [ticket?.repo, ticket?.agent, ticket?.thread, ticket?.job, ticket?.status, ticket?.run].every(str) && /^[1-9][0-9]*$/.test(String(ticket.repoId)) && typeof ticket.exp === "number";
     return valid && ticket.exp * 1000 > now ? ticket : null;
   } catch {
@@ -83,6 +91,11 @@ async function recheck(ticket: Ticket, github: Github, active: (ticket: Ticket) 
   const now = await current(ticket, github);
   if ("status" in now) return now;
   if (now.main !== seen.main || now.repo !== seen.repo) return no(409, "The repository changed while this was being checked. Try again.");
+  // A job under a standing approval: the branch must still be the approved one and still open, as of this write.
+  if (ticket.branch && ticket.tip && ticket.since !== undefined) {
+    const read = async (path: string) => github.rest("GET", path).catch(() => null);
+    if (!(await openTip(ticket.repo, ticket.branch, now.main, { since: ticket.since, tip: ticket.tip }, read).catch(() => null))) return no(403, "This branch was merged, closed, rewritten or deleted, so its standing approval is over. Ask for a fresh approval.");
+  }
   // The lookups above can be slow: the clock is read again after them, as the last thing before the write is sent.
   if (over()) return no(403, "This job's time is up, so its branch access is over.");
   return null;
@@ -90,7 +103,7 @@ async function recheck(ticket: Ticket, github: Github, active: (ticket: Ticket) 
 
 /**
  * `create` makes a new branch: `{ ref: "refs/heads/<branch>", sha }`, and nothing else, so never a tag.
- * A ticket with a `branch` (a job under a standing approval) allows only `update` of that one branch.
+ * A ticket with a `branch` allows only its one operation (`op`, by default `update`) on that one branch.
  * `update` moves a branch forward: `{ branch, sha }`, refused by GitHub unless it is a fast-forward.
  * `replace` swaps a branch after a rebase: `{ branch, sha, expected }`, applied by GitHub only if the branch is still
  * at `expected`, in one step. If anyone moved it, nothing changes.
@@ -100,7 +113,10 @@ export async function broker(op: string, ticket: Ticket, body: Record<string, an
   if (!["create", "update", "replace"].includes(op)) return no(404, "Unknown operation.");
   if (!SHA.test(String(body.sha))) return no(400, "sha must be a full, nonzero commit id.");
   if (op === "replace" && !SHA.test(String(body.expected))) return no(400, "expected must be the full, nonzero commit the branch is at now.");
-  if (ticket.branch && (op !== "update" || body.branch !== ticket.branch)) return no(403, `This job's approval only covers moving ${ticket.branch} forward. Creating branches, replacing a branch or touching another one needs a fresh approval.`);
+  if (ticket.branch) {
+    const named = op === "create" ? (typeof body.ref === "string" ? body.ref : "") === `refs/heads/${ticket.branch}` : body.branch === ticket.branch;
+    if (!TICKET_ROUTES[ticket.op ?? "fast-forward"].includes(op) || !named) return no(403, `This job's approval only covers ${ticket.op === "create" ? "creating and pushing to" : ticket.op === "replace" ? "replacing" : "moving forward"} ${ticket.branch}. Anything else, or another branch, needs a fresh approval.`);
+  }
   if (!(await active(ticket))) return no(403, "This job has ended, so its branch access is over.");
   // The repository as it is now: still the approved one (by id, whatever its name), and which branch is its default now.
   const first = await current(ticket, github);

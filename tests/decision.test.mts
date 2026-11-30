@@ -26,6 +26,7 @@ function fake(over: Partial<Store> = {}) {
       return first;
     },
     lookup: { repo: async (name) => ({ id: "1", name }), project: async () => ({ id: "prj_app", teamId: "team_1" }) },
+    read: async () => null,
     ...over,
   };
   return { store, calls };

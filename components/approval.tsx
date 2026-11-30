@@ -1,11 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { type ApprovalRequest, type Level, STANDING_DAYS } from "@/lib/approval";
 
-export type Choice = { plan: string; level: Level; repo: string; project: string; branch: string; confirm: string };
+export type Choice = { plan: string; level: Level; repo: string; project: string; branch: string; op: string; confirm: string };
 
 const field = "h-8 w-full rounded-lg border bg-background px-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring/40";
 
@@ -18,8 +18,24 @@ export function Approval({ request, onApprove }: { request: ApprovalRequest; onA
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
-  // The one passkey approval also covers later fast-forward pushes to the named branch, when this is a plain repository grant.
-  const standing = Boolean(request.branch) && level === "changes" && !project.trim() && repo.trim().toLowerCase() === request.repo.toLowerCase();
+  // What approving this would also cover, asked of the server: it makes the same check as the approval itself, so this only
+  // promises what will be recorded (a verified passkey, an explicit fast-forward of an open feature branch, never main).
+  const [found, setFound] = useState<{ key: string; branch: string | null } | null>(null);
+  const key = `${repo.trim().toLowerCase()}|${level}|${project.trim()}`;
+  const standing = found?.key === key ? found.branch : null;
+  const sameRepo = repo.trim().toLowerCase() === request.repo.toLowerCase();
+  useEffect(() => {
+    if (!open || !request.branch || !request.op || level !== "changes" || project.trim() || !sameRepo) return;
+    let current = true;
+    const query = new URLSearchParams({ id: "preview", preview: "1", plan: request.plan, level, repo: repo.trim(), project: "", branch: request.branch, op: request.op });
+    fetch(`/api/approve?${query}`)
+      .then((response) => response.json())
+      .then((answer) => current && setFound({ key, branch: answer?.standing?.branch ?? null }))
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [open, level, project, repo, sameRepo, key, request.branch, request.op, request.plan]);
   const ready = (repo.trim() || project.trim()) && (level === "changes" || confirm === "prod");
 
   return (
@@ -40,7 +56,7 @@ export function Approval({ request, onApprove }: { request: ApprovalRequest; onA
             if (!ready || busy) return;
             setBusy(true);
             setProblem("");
-            onApprove({ plan: request.plan, level, repo: repo.trim(), project: project.trim(), branch: request.branch ?? "", confirm })
+            onApprove({ plan: request.plan, level, repo: repo.trim(), project: project.trim(), branch: request.branch ?? "", op: request.op ?? "", confirm })
               .catch((failure) => setProblem(failure instanceof Error ? failure.message : "Couldn't approve. Try again."))
               .finally(() => setBusy(false));
           }}
@@ -64,9 +80,14 @@ export function Approval({ request, onApprove }: { request: ApprovalRequest; onA
               <span>Production: can push to main, merge, and change the Vercel project.</span>
             </label>
           </fieldset>
+          {level === "changes" && request.branch && request.op && !project.trim() && sameRepo && (
+            <p className="text-xs text-muted-foreground">
+              Limited to {request.op === "fast-forward" ? "fast-forwarding" : request.op === "create" ? "creating and pushing to" : "replacing"} <code>{request.branch}</code>: no other branch, pull request, issue or merge.
+            </p>
+          )}
           {standing && (
             <p className="text-xs text-muted-foreground">
-              This approval also covers later fast-forward pushes to <code>{request.branch}</code> by this agent in this thread, until the branch is merged or closed, or {STANDING_DAYS} days. Main, new branches, force pushes, merges and deploys still need a fresh approval.
+              This approval also covers later fast-forward pushes to <code>{standing}</code> by this agent in this thread, until the branch is merged or closed, or {STANDING_DAYS} days. Main, new branches, force pushes, merges and deploys still need a fresh approval.
             </p>
           )}
           {level === "production" && (

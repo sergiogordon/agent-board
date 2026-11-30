@@ -72,7 +72,7 @@ export async function loadAsked(id: string, thread: string | undefined) {
 }
 
 /** What a decision does here: notes in the thread, the label, and starting the approved job. */
-export function boardStore(asked: { id: string }, root: { id: string; channel: string }, agent: AgentKey): Store {
+export function boardStore(asked: { id: string; text?: string }, root: { id: string; channel: string }, agent: AgentKey): Store {
   return {
     // No tags in these notes: the approved job is started here, not by the board's watcher.
     note: async (noteId, text, labels) => (await team.reply(asked.id, { id: noteId, text, ...(labels ? { labels } : {}) })).id,
@@ -83,6 +83,7 @@ export function boardStore(asked: { id: string }, root: { id: string; channel: s
       return startApproved({ agent, id: noteId, thread: root.id, channel: root.channel, grant }, asked.id);
     },
     lookup,
+    read: (path) => readGithub(approvalRequest(asked.text ?? "")?.repo ?? "", path),
   };
 }
 
@@ -128,7 +129,8 @@ export function passkeyRequest(purpose: string): { challenge: string; host: stri
 }
 
 /** A read-only GitHub call as the agents' read token sees it, for judging whether a branch is still open. */
-async function readGithub(repo: string, path: string): Promise<{ status: number; json: unknown } | null> {
+export async function readGithub(repo: string, path: string): Promise<{ status: number; json: any } | null> { // eslint-disable-line @typescript-eslint/no-explicit-any
+  if (!repo) return null;
   const token = await githubToken({ repos: [repo] }).catch(() => undefined);
   if (!token) return null;
   const response = await fetch(`https://api.github.com${path}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } });

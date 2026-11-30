@@ -8,7 +8,7 @@
  */
 import { type ApprovalRequest, approvalRequest, approvalState, bindGrant, checkGrant, defaultLevel, expiresAt, type Grant, type Lookup, targetOf } from "./approval.ts";
 import { untag } from "./intake.ts";
-import { STANDING_LABEL, standingFor, standingLabel, standingText } from "./standing.ts";
+import { type Read, scopeGrant, STANDING_LABEL, standingFor, standingLabel, standingText } from "./standing.ts";
 
 export type Decision = "approve" | "reject";
 
@@ -24,6 +24,8 @@ export type Store = {
   start(grant: Grant, noteId: string): Promise<boolean>;
   /** Looks up the repository and Vercel project by name, for the ids a grant is held to. */
   lookup: Lookup;
+  /** A read of GitHub for the request's repository, for the state of the branch a standing approval would cover. */
+  read: Read;
 };
 
 export type Who = { by: string; via: string };
@@ -57,7 +59,7 @@ export function summary(asked: Asked, request: ApprovalRequest, agent: string, t
 export async function decide(
   asked: Asked,
   decision: Decision,
-  input: { confirm?: unknown; who: Who; own: { repo: string; project: string; repoId?: string }; agent: string; now?: Date },
+  input: { confirm?: unknown; who: Who; own: { repo: string; project: string; repoId?: string }; agent: string; now?: Date; passkey?: boolean },
   store: Store,
 ): Promise<Outcome> {
   const now = input.now ?? new Date();
@@ -84,11 +86,13 @@ export async function decide(
   if ("problem" in checked) return problem(400, checked.problem.startsWith("Type") ? 'This request can change the live site. Send confirm: "prod" only if the owner approved production.' : checked.problem);
   const bound = await bindGrant(checked.grant, input.own, store.lookup);
   if ("problem" in bound) return problem(400, bound.problem);
-  const { grant } = bound;
+  // A request naming a branch and an operation is held to that, whatever the repository-wide grant would allow.
+  const grant = await scopeGrant(bound.grant, request, store.lookup);
   const where = [grant.repo && `repository ${grant.repo}`, grant.project && `Vercel project ${grant.project}`].filter(Boolean).join(" and ");
   // A push to one feature branch also stands for later fast-forward pushes to it; the note records that (see standing.ts).
-  const standing = await standingFor(grant, request, input.agent, store.lookup, now.getTime());
-  const note = `Approved **${grant.level}** access for ${untag(input.agent)}, for one job, on ${where}:\n\n> ${untag(grant.plan)}${standing ? `\n\n${untag(standingText(standing))}` : ""}\n\n${stamp}`;
+  // Only a verified passkey can make one: `passkey` is true only after the route checked the owner's signature.
+  const standing = await standingFor(grant, request, input.agent, store.lookup, store.read, now.getTime(), input.passkey === true);
+  const note = `Approved **${grant.level}** access for ${untag(input.agent)}, for one job, on ${where}${grant.branch ? `, limited to ${grant.op === "fast-forward" ? "fast-forwarding" : grant.op === "create" ? "creating and pushing to" : "replacing"} branch \`${grant.branch}\`` : ""}:\n\n> ${untag(grant.plan)}${standing ? `\n\n${untag(standingText(standing))}` : ""}\n\n${stamp}`;
   // The note is posted under a fixed id, so a retry after a failure part-way posts it once.
   const noteId = await store.note(`approval-${asked.id}`, note, standing ? { [STANDING_LABEL]: standingLabel(standing) } : undefined);
   const started = await store.start(grant, noteId);

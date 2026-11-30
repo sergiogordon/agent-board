@@ -6,7 +6,7 @@ import { KeyRound, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { makePasskey, type PasskeyAsk, signWithPasskey } from "@/lib/passkey-client";
 
-type Shown = { agent: string; channel: string; plan: string; target: string; level: "changes" | "production"; standing: { branch: string; days: number } | null; expiresAt: string; state: string; passkey: PasskeyAsk | null };
+type Shown = { agent: string; channel: string; plan: string; target: string; level: "changes" | "production"; limited: { branch: string; op: string } | null; standing: { branch: string; days: number } | null; expiresAt: string; state: string; passkey: PasskeyAsk | null };
 
 async function post(body: unknown) {
   const response = await fetch("/api/approve/link", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -61,6 +61,11 @@ export function LinkApproval() {
       <p className="mt-2 text-xs text-muted-foreground">
         {production ? "Production" : "Changes"} access, for one job, on {shown.target}. In #{shown.channel}.
       </p>
+      {shown.limited && !production && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Limited to {shown.limited.op === "fast-forward" ? "fast-forwarding" : shown.limited.op === "create" ? "creating and pushing to" : "replacing"} <code>{shown.limited.branch}</code>: no other branch, pull request, issue or merge.
+        </p>
+      )}
       {shown.standing && !production && (
         <p className="mt-2 text-xs text-muted-foreground">
           This approval also covers later fast-forward pushes to <code>{shown.standing.branch}</code> by {shown.agent} in this thread, until the branch is merged or closed, or {shown.standing.days} days. Main, new branches, force pushes, merges and deploys still need a fresh approval.
