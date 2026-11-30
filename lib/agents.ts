@@ -196,14 +196,24 @@ export function shouldRun(message: { text: string; by: { actor: string } }, env:
   return env.on.filter((key) => !isAgent(message.by.actor, AGENTS[key], env) && tagged.some((id) => isAgent(id, AGENTS[key], env)));
 }
 
+/** An AI Gateway model id, `provider/model`. Any agent runs on one through AI Gateway, whatever it signs in with. */
+const GATEWAY_MODEL = /^[\w.-]+\/[\w.:-]+$/;
+
 /**
- * What a model name may look like for each agent. Gateway agents take any AI Gateway id (`provider/model`); Claude
- * takes Claude Code's aliases (`opus`, `sonnet`, `haiku`) or a full id (`claude-sonnet-5-5`, `opus[1m]`); Codex takes
- * an OpenAI model id. Unknown names that fit the shape reach the CLI, which says so in the job's answer.
+ * What a model name may look like for each agent. Every agent takes an AI Gateway id (`provider/model`, such as
+ * `google/gemini-4-pro` or `openai/gpt-6-astra`), which runs through AI Gateway. Claude also takes Claude Code's own
+ * names (`opus`, `sonnet`, `haiku`, `claude-sonnet-5-5`, `opus[1m]`) on its Claude sign-in, and Codex an OpenAI id on
+ * its ChatGPT sign-in. Unknown names that fit the shape reach the CLI, which says so in the job's answer.
  */
-function modelShape(agent: Agent): RegExp {
-  if (agent.gateway) return /^[\w.-]+\/[\w.:-]+$/;
-  return agent.harness === "claude-code" ? /^[a-z][\w.:-]*(\[1m\])?$/i : /^[a-z][\w.:-]*$/i;
+function fits(agent: Agent, model: string): boolean {
+  if (GATEWAY_MODEL.test(model)) return true;
+  if (agent.gateway) return false;
+  return (agent.harness === "claude-code" ? /^[a-z][\w.:-]*(\[1m\])?$/i : /^[a-z][\w.:-]*$/i).test(model);
+}
+
+/** Whether a job on this model goes through AI Gateway: always for gateway agents, and for any `provider/model` id. */
+export function viaGateway(agent: Agent, model: string): boolean {
+  return Boolean(agent.gateway) || GATEWAY_MODEL.test(model);
 }
 
 /** The env vars for an agent's model: `<KEY>_MODEL` is its default, `<KEY>_MODELS` (comma-separated) limits what a tag may pick. */
@@ -230,7 +240,7 @@ export function requestedModel(text: string, agent: Agent): { model: string; nam
   const names = [agent.key, agent.profile];
   const named = found.find((each) => names.includes(each.who as AgentKey));
   if (named) return { model: named.model, named: true };
-  const plain = found.find((each) => each.who === "" && modelShape(agent).test(each.model));
+  const plain = found.find((each) => each.who === "" && fits(agent, each.model));
   return plain ? { model: plain.model, named: false } : null;
 }
 
@@ -240,15 +250,15 @@ export function requestedModel(text: string, agent: Agent): { model: string; nam
  * `<KEY>_MODELS` when that is set, is refused with a reason rather than quietly swapped.
  */
 export function chooseModel(agent: Agent, text: string, env: Record<string, string | undefined>): { model: string; problem: string } {
-  const shape = modelShape(agent);
   const vars = modelEnv(agent);
   const builtIn = agent.gateway?.model ?? "";
   const set = (env[vars.fallback] ?? "").trim();
-  const fallback = shape.test(set) ? set : builtIn;
+  const fallback = fits(agent, set) ? set : builtIn;
   const asked = requestedModel(text, agent);
   if (!asked) return { model: fallback, problem: "" };
-  if (!shape.test(asked.model)) {
-    const like = agent.gateway ? "an AI Gateway id such as `anthropic/claude-sonnet-5-5`" : agent.harness === "claude-code" ? "`opus`, `sonnet`, `haiku` or a full id such as `claude-sonnet-5-5`" : "an OpenAI model id";
+  if (!fits(agent, asked.model)) {
+    const own = agent.gateway ? "" : agent.harness === "claude-code" ? "`opus`, `sonnet`, `haiku`, a full id such as `claude-sonnet-5-5`, or " : "an OpenAI model id, or ";
+    const like = `${own}an AI Gateway id such as \`google/gemini-4-pro\``;
     return { model: "", problem: `I can't run on \`${asked.model}\`: I take ${like}.` };
   }
   const allowed = (env[vars.allowed] ?? "").split(",").map((each) => each.trim()).filter(Boolean);

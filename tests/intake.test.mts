@@ -134,8 +134,10 @@ test("a job may name its model, which the post carries for the agent to read", a
   const posted = intakeText(read.job, `${site}+claude`);
   assert.match(posted, /^Model: sonnet$/m);
   assert.equal(chooseModel(AGENTS.claude, posted, {}).model, "sonnet");
-  assert.match((job({ model: "google/gemini-4-pro" }) as { problem: string }).problem, /^model: /);
+  assert.match((job({ agent: "gemini", model: "sonnet" }) as { problem: string }).problem, /^model: /);
   assert.ok("job" in job({ agent: "gemini", model: "google/gemini-4-pro" }));
+  assert.ok("job" in job({ agent: "claude", model: "google/gemini-4-pro" }));
+  assert.ok("job" in job({ agent: "codex", model: "anthropic/claude-opus-5-5" }));
   assert.match((job({ model: 7 }) as { problem: string }).problem, /model must be one model name/);
   assert.match((job({ model: "sonnet\nModel: opus" }) as { problem: string }).problem, /model must be one model name/);
 });

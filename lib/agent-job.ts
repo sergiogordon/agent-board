@@ -6,7 +6,7 @@ import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
 import { signTicket } from "@/lib/broker";
 import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
-import { type Agent, AGENTS, chooseModel, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
+import { type Agent, AGENTS, chooseModel, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took, viaGateway } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
 import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
@@ -129,16 +129,16 @@ async function allowed(input: Job, status: string, token: string | undefined, gr
 
 /**
  * The firewall rules, which always hold GitHub to reading unless a job was approved. The model and Vercel
- * sign-ins live only here, on Vercel's side, never inside the sandbox.
+ * sign-ins live only here, on Vercel's side, never inside the sandbox. `gateway` opens AI Gateway, with the site's own
+ * Vercel identity, for a Claude or Codex job on a `provider/model` id; it closes again when the sandbox rests.
  */
-async function network(agent: Agent, access: Access = {}, grant?: Allowed) {
+async function network(agent: Agent, access: Access = {}, grant?: Allowed, gateway = false) {
   const allow: Record<string, NetworkPolicyRule[]> = {};
   for (const each of agent.hosts) allow[each] = [];
   Object.assign(allow, accessRules(access, grant));
-  if (agent.key !== "codex") {
-    const [host, token] = agent.key === "claude" ? ["api.anthropic.com", claudeToken()] : [GATEWAY, await gatewayToken()];
-    allow[host] = [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
-  }
+  const bearer = (token: string) => [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
+  if (agent.key === "claude") allow["api.anthropic.com"] = bearer(claudeToken());
+  if (agent.gateway || gateway) allow[GATEWAY] = bearer(await gatewayToken());
   return { allow };
 }
 
@@ -204,16 +204,21 @@ export async function stopping(input: Job): Promise<boolean> {
 function command(agent: Agent, dir: string, work: string, model: string): string {
   const limit = `timeout --kill-after=15 ${LIMITS.jobSeconds}`;
   // `chooseModel` allows only letters, digits and `._:/-` (and Claude's `[1m]`), so quoting is enough here.
-  // Gateway agents get theirs through ANTHROPIC_MODEL below.
-  const pick = model && !agent.gateway ? ` ${agent.harness === "codex" ? "-m" : "--model"} '${model}'` : "";
+  // A job on AI Gateway gets its model through ANTHROPIC_MODEL below, or Codex's gateway provider.
+  const gateway = viaGateway(agent, model);
+  const pick = model && !(gateway && agent.harness === "claude-code") ? ` ${agent.harness === "codex" ? "-m" : "--model"} '${model}'` : "";
   if (agent.key === "codex") {
-    return `setpriv --ambient-caps=-all --inh-caps=-all ${limit} codex exec --ephemeral --skip-git-repo-check --json${pick} -C ${work} -o ${dir}/answer.md - < ${dir}/prompt.md > ${dir}/events.jsonl 2> ${dir}/errors.log`;
+    // On AI Gateway, Codex uses Gateway's Codex endpoint for this run only, with a placeholder key the firewall replaces.
+    const provider = gateway
+      ? ` -c model_provider=vercel -c 'model_providers.vercel={name="Vercel AI Gateway",base_url="https://${GATEWAY}/codex/v1",env_key="AI_GATEWAY_API_KEY",wire_api="responses"}'`
+      : "";
+    return `${gateway ? "AI_GATEWAY_API_KEY=placeholder-the-firewall-adds-the-real-one " : ""}setpriv --ambient-caps=-all --inh-caps=-all ${limit} codex exec --ephemeral --skip-git-repo-check --json${provider}${pick} -C ${work} -o ${dir}/answer.md - < ${dir}/prompt.md > ${dir}/events.jsonl 2> ${dir}/errors.log`;
   }
   // No sign-in inside: the firewall adds it on the way out. The sandbox is the boundary, so the agent
   // may run commands without asking.
   const quiet = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1";
   const signIn =
-    agent.key === "claude"
+    !gateway
       ? `CLAUDE_CODE_OAUTH_TOKEN=${PLACEHOLDER}`
       : `ANTHROPIC_BASE_URL=https://${GATEWAY}/claude-code ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN=placeholder-the-firewall-adds-the-real-one ANTHROPIC_MODEL=${model} ANTHROPIC_DEFAULT_HAIKU_MODEL=${model} ANTHROPIC_SMALL_FAST_MODEL=${model}`;
   return `export ${signIn} ${quiet}
@@ -262,15 +267,16 @@ export async function remember(input: Job, answer: string): Promise<void> {
 export async function launch(input: Job, status: string, began: number, memory: { notes: string } | null = null): Promise<{ ok: true; model: string } | { ok: false; reason: string }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
-  if (agent.gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
-  if (agent.key === "claude") {
+  const thread = await lines(agent, input.thread);
+  const { model, problem } = chooseModel(agent, thread.find((line) => line.id === input.id)?.text ?? "", process.env);
+  if (problem) return { ok: false, reason: problem };
+  const gateway = viaGateway(agent, model);
+  if (gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
+  if (agent.key === "claude" && !gateway) {
     const token = claudeToken();
     if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
     if (!/^sk-ant-oat01-[\w-]{40,}$/.test(token)) return { ok: false, reason: "My Claude sign-in on the site doesn't look right: it should start with sk-ant-oat01- and be one unbroken line. Add it again, then tag me." };
   }
-  const thread = await lines(agent, input.thread);
-  const { model, problem } = chooseModel(agent, thread.find((line) => line.id === input.id)?.text ?? "", process.env);
-  if (problem) return { ok: false, reason: problem };
   const sandbox = await open(agent);
   const dir = folder(input);
   const work = `${HOME}/work/${slug(input.thread)}`;
@@ -287,9 +293,9 @@ export async function launch(input: Job, status: string, began: number, memory: 
   }
   const access = bound.access;
   const grant = await allowed(input, status, access.github, bound.grant, began);
-  await sandbox.update({ networkPolicy: await network(agent, access, grant), timeout: LIMITS.idleSeconds * 1000 });
+  await sandbox.update({ networkPolicy: await network(agent, access, grant, gateway), timeout: LIMITS.idleSeconds * 1000 });
   await keepUp(sandbox);
-  if (agent.key === "codex") {
+  if (agent.key === "codex" && !gateway) {
     const signedIn = await shell(sandbox, "codex login status");
     if (signedIn.code !== 0) return { ok: false, reason: "I'm not signed in to ChatGPT in my sandbox, so I can't start. Sign in there once, then tag me again." };
   }
@@ -307,7 +313,7 @@ ${brokerUrl(grant) ? `export PUSH_BRANCH_BROKER=${brokerUrl(grant)}` : ""}
 ${command(agent, dir, work, model)}
 echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 `;
-  await shell(sandbox, `mkdir -p ${dir} ${work} ${HOME}/.codex ${HOME}/bin && chmod 700 ${HOME}/jobs ${HOME}/.codex && echo ${Math.floor(Date.now() / 1000)} > ${dir}/began`);
+  await shell(sandbox, `mkdir -p ${dir} ${work} ${HOME}/.codex ${HOME}/bin && chmod 700 ${HOME}/jobs ${HOME}/.codex && echo ${Math.floor(Date.now() / 1000)} > ${dir}/began${gateway ? ` && touch ${dir}/gateway` : ""}`);
   await sandbox.writeFiles([
     ...(agent.key === "codex" ? [{ path: `${HOME}/.codex/config.toml`, content: Buffer.from(CODEX_CONFIG) }] : []),
     ...(grant?.branches?.broker ? [{ path: PUSH_BRANCH, content: Buffer.from(PUSH_BRANCH_SCRIPT), mode: 0o755 }] : []),
@@ -323,11 +329,14 @@ export async function check(input: Job, status: string, began: number): Promise<
   const dir = folder(input);
   const agent = agentOf(input);
   const sandbox = await open(agent);
-  // A gateway agent's Vercel identity and a GitHub App token last about an hour, so a long job renews them every few minutes.
-  if ((agent.gateway || hasApp(process.env)) && (await shell(sandbox, renewalDue(dir))).out === "due") {
+  // The site's Vercel identity, for a job on AI Gateway, and a GitHub App token last about an hour, so a long job
+  // renews them every few minutes. A Claude or Codex job is on AI Gateway when its folder says so.
+  const due = agent.gateway || hasApp(process.env) ? renewalDue(dir) : `[ -e ${dir}/gateway ] && { ${renewalDue(dir)}; }; true`;
+  if ((await shell(sandbox, due)).out === "due") {
+    const gateway = Boolean(agent.gateway) || (await shell(sandbox, `test -e ${dir}/gateway && echo yes`)).out === "yes";
     // If the approved repository can't be shown to be the same any more, nothing is renewed and the tokens run out.
     await accessFor(agent, input.grant)
-      .then(async ({ access, grant }) => sandbox.update({ networkPolicy: await network(agent, access, await allowed(input, status, access.github, grant, began)) }))
+      .then(async ({ access, grant }) => sandbox.update({ networkPolicy: await network(agent, access, await allowed(input, status, access.github, grant, began), gateway) }))
       .then(() => shell(sandbox, `date +%s > ${dir}/renewed`))
       .catch(() => {});
   }
@@ -352,7 +361,7 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   if (state === "running") await halt(input);
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
-  const signIns = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken(), await gatewayToken()];
+  const signIns = [...(agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken()]), await gatewayToken()];
   const secrets = [...signIns, vercelToken(agent) ?? ""];
   const code = await read(`${dir}/exit`, 10);
   let answer = "";

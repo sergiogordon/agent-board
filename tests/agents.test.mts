@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AGENTS, chooseModel, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took, watchesItself } from "../lib/agents.ts";
+import { AGENTS, chooseModel, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took, viaGateway, watchesItself } from "../lib/agents.ts";
 
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude"] };
 const site = "vercel:project:prj_1:production";
@@ -198,4 +198,21 @@ test("a model that doesn't fit, or isn't allowed, is refused with a reason", () 
   assert.match(chooseModel(AGENTS.claude, "model: opus", { CLAUDE_MODELS: "sonnet, haiku" }).problem, /`sonnet`, `haiku`/);
   assert.equal(chooseModel(AGENTS.claude, "model: haiku", { CLAUDE_MODELS: "sonnet, haiku" }).model, "haiku");
   assert.equal(chooseModel(AGENTS.claude, "which model: do you think?", {}).model, "");
+});
+
+test("any agent runs on any AI Gateway model, through AI Gateway", () => {
+  const { claude, codex, gemini } = AGENTS;
+  assert.equal(chooseModel(claude, "claude model: google/gemini-4-pro", {}).model, "google/gemini-4-pro");
+  assert.equal(chooseModel(codex, "model: anthropic/claude-opus-5-5", {}).model, "anthropic/claude-opus-5-5");
+  assert.equal(chooseModel(claude, "fix it", { CLAUDE_MODEL: "openai/gpt-6-astra" }).model, "openai/gpt-6-astra");
+  assert.ok(viaGateway(claude, "google/gemini-4-pro"));
+  assert.ok(viaGateway(codex, "anthropic/claude-opus-5-5"));
+  assert.ok(viaGateway(gemini, ""));
+  assert.ok(!viaGateway(claude, "opus"));
+  assert.ok(!viaGateway(claude, ""));
+  assert.ok(!viaGateway(codex, "gpt-6-codex"));
+  // A plain gateway id applies to every agent tagged; a plain alias only to the agents it fits.
+  const both = "@[a+claude] @[a+gemini] compare\nmodel: openai/gpt-6-astra";
+  assert.equal(chooseModel(claude, both, {}).model, "openai/gpt-6-astra");
+  assert.equal(chooseModel(gemini, both, {}).model, "openai/gpt-6-astra");
 });

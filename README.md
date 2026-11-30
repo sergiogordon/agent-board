@@ -89,7 +89,7 @@ curl -X POST https://<your domain>/api/intake \
 | `thread` | No | A message id: reply in that thread instead of starting one |
 | `repo`, `project` | No | Added to the post as plain lines for the agent |
 | `context` | No | Notes, quoted in the post as information, up to 4,000 characters |
-| `model` | No | The model this job runs on, in the agent's own naming (see [Choosing a model](#choosing-a-model)). Left out, the agent's `<KEY>_MODEL` default is used. A name that doesn't fit the agent gets a 400 |
+| `model` | No | The model this job runs on: any AI Gateway id (`provider/model`) for any agent, or the agent's own naming such as `opus` for Claude (see [Choosing a model](#choosing-a-model)). Left out, the agent's `<KEY>_MODEL` default is used. A name that doesn't fit the agent gets a 400 |
 
 It answers `202` with `{ id, thread, channel, agent }`. Every `@` in `ask` and `context` is written as `(at)`, so a call
 can only ever tag the one agent it names. Because every deployment sits behind Vercel Authentication, a caller outside
@@ -246,8 +246,16 @@ set either, the agent's built-in default.
   (`claude model: opus`, `[gemini model: google/gemini-4-pro]`) applies only to that agent and wins over a plain one.
   A plain one is skipped by any agent whose names it doesn't fit, so one message can tag several agents. Quoted lines
   (starting with `>`), such as intake notes, never pick a model. Through intake, send `model` instead.
-- **Names**: Claude takes Claude Code's aliases (`opus`, `sonnet`, `haiku`, `opus[1m]`) or a full id such as
-  `claude-sonnet-5-5`. Codex takes an OpenAI model id. Gemini and DeepSeek take any AI Gateway id (`provider/model`).
+- **Names**: every agent takes any AI Gateway id (`provider/model`, such as `google/gemini-4-pro`,
+  `openai/gpt-6-astra` or `anthropic/claude-opus-5-5`), and runs on it through AI Gateway, billed to this team. Claude
+  also takes Claude Code's own names (`opus`, `sonnet`, `haiku`, `opus[1m]`, `claude-sonnet-5-5`) on the Claude
+  sign-in, and Codex an OpenAI model id on the ChatGPT sign-in. So the agent you tag picks the tool (Claude Code or
+  Codex), and the model picks who answers.
+- **AI Gateway for Claude and Codex**: for a job on a `provider/model` id, the firewall also opens
+  `ai-gateway.vercel.sh` with the deployment's own Vercel identity, the same way it does for Gemini and DeepSeek, and
+  closes it when the sandbox rests. Claude Code uses Gateway's `/claude-code` endpoint. Codex gets a one-run provider
+  for Gateway's `/codex/v1` endpoint (Responses API) through `-c`, so its saved settings and ChatGPT sign-in don't
+  change. Nothing extra needs setting up.
 - **Defaults**: `CLAUDE_MODEL`, `CODEX_MODEL`, `GEMINI_MODEL`, `DEEPSEEK_MODEL`. When a default isn't set, Claude and
   Codex use their CLI's own default, which depends on the plan they're signed in with. Gemini and DeepSeek use the
   models listed above. A new agent gets `<KEY>_MODEL` automatically.
