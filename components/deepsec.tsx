@@ -180,7 +180,7 @@ export function Deepsec() {
         </select>
         <span className="ml-auto text-xs text-muted-foreground">{counts.length ? counts.map(([severity, count]) => `${count} ${severity}`).join(" · ") : ""}</span>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
         <div className="mx-auto max-w-3xl">
           {error && <p className="text-sm text-destructive">{error}</p>}
           {rows === null && !error && <p className="text-sm text-muted-foreground">Loading findings…</p>}

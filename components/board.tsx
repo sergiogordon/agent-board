@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "next-themes";
 import { signWithPasskey } from "@/lib/passkey-client";
-import { ArrowDown, CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Hash, KanbanSquare, LayoutDashboard, ListTodo, ShieldAlert, Lock, MessageSquare, Moon, Paperclip, Pencil, Plus, SendHorizontal, SmilePlus, Sun, Tag, Trash2, X } from "lucide-react";
+import { ArrowDown, CalendarClock, ChevronDown, ChevronUp, Download, GripVertical, Hash, KanbanSquare, LayoutDashboard, ListTodo, ShieldAlert, Lock, Menu, MessageSquare, Moon, Paperclip, Pencil, Plus, SendHorizontal, SmilePlus, Sun, Tag, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Activity } from "@/components/activity";
 import { Deepsec } from "@/components/deepsec";
@@ -144,7 +144,7 @@ function Scroller({ children, className, jump }: { children: React.ReactNode; cl
 
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={list} className="h-full overflow-y-auto px-2">
+      <div ref={list} className="h-full overflow-y-auto max-sm:overflow-x-hidden px-2">
         <div ref={content} className={cn("space-y-1 py-4", className)}>
           {children}
         </div>
@@ -286,7 +286,7 @@ function Composer({
   return (
     <div className="relative">
       {matches.length > 0 && (
-        <ul className="absolute bottom-full left-0 z-10 mb-2 w-72 overflow-hidden rounded-xl border bg-popover p-1 shadow-lg" role="listbox">
+        <ul className="absolute bottom-full left-0 z-10 mb-2 w-72 max-sm:max-w-full overflow-hidden rounded-xl border bg-popover p-1 shadow-lg" role="listbox">
           {matches.map((actor, index) => (
             <li key={actor.id} role="option" aria-selected={index === pick}>
               <button
@@ -306,7 +306,7 @@ function Composer({
         </ul>
       )}
       {menu && (
-        <div className="absolute bottom-full right-0 z-10 mb-2 w-60 rounded-xl border bg-popover p-1 shadow-lg">
+        <div className="absolute bottom-full right-0 z-10 mb-2 w-60 max-sm:max-w-full rounded-xl border bg-popover p-1 shadow-lg">
           <p className="px-2 py-1.5 text-xs font-medium text-muted-foreground">Send later</p>
           {SEND_LATER.map((option) => (
             <button key={option.value} type="button" onClick={() => void send(option.value)} className="block w-full rounded-lg px-2 py-1.5 text-left text-sm hover:bg-accent">
@@ -343,7 +343,7 @@ function Composer({
         )}
         <div className="flex items-end gap-1">
           <input ref={picker} type="file" multiple className="hidden" onChange={(event) => void attach(event.target.files)} />
-          <Button size="icon" variant="ghost" aria-label="Attach files" onClick={() => picker.current?.click()} disabled={busy || files.length >= 10}>
+          <Button size="icon" variant="ghost" className="max-md:pointer-coarse:size-10" aria-label="Attach files" onClick={() => picker.current?.click()} disabled={busy || files.length >= 10}>
             <Paperclip />
           </Button>
           <textarea
@@ -352,7 +352,7 @@ function Composer({
             value={text}
             placeholder={placeholder}
             aria-label={placeholder}
-            className="max-h-40 min-h-9 flex-1 resize-none bg-transparent px-2 py-1.5 text-[15px] outline-none placeholder:text-muted-foreground [field-sizing:content]"
+            className="max-h-40 min-h-9 max-md:pointer-coarse:min-h-10 flex-1 resize-none bg-transparent px-2 py-1.5 text-[15px] outline-none placeholder:text-muted-foreground [field-sizing:content]"
             onChange={(event) => {
               setText(event.target.value);
               track(event.target.value, event.target.selectionStart);
@@ -383,10 +383,10 @@ function Composer({
               }
             }}
           />
-          <Button size="icon" variant="ghost" aria-label="Send later" onClick={() => setMenu((current) => !current)} disabled={busy || !text.trim()}>
+          <Button size="icon" variant="ghost" className="max-md:pointer-coarse:size-10" aria-label="Send later" onClick={() => setMenu((current) => !current)} disabled={busy || !text.trim()}>
             <CalendarClock />
           </Button>
-          <Button size="icon" onClick={() => void send()} disabled={busy || (!text.trim() && files.length === 0)} aria-label="Send message">
+          <Button size="icon" className="max-md:pointer-coarse:size-10" onClick={() => void send()} disabled={busy || (!text.trim() && files.length === 0)} aria-label="Send message">
             <SendHorizontal />
           </Button>
         </div>
@@ -423,7 +423,7 @@ function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message
     }
   }
 
-  const tool = "rounded-full border p-1 text-muted-foreground hover:bg-muted hover:text-foreground";
+  const tool = "rounded-full border p-1 text-muted-foreground hover:bg-muted hover:text-foreground max-md:pointer-coarse:p-2.5";
 
   return (
     <div className="group flex gap-3 rounded-xl px-3 py-2.5 hover:bg-muted/50">
@@ -476,7 +476,7 @@ function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message
           {reactions.map(([emoji, who]) => {
             const reacted = who.includes(me);
             return (
-              <button key={emoji} type="button" onClick={() => void run(() => actions.react(message.id, emoji, reacted))} className={cn("rounded-full border px-2 py-0.5 text-xs", reacted ? "border-blue-300 bg-blue-50 dark:border-blue-800 dark:bg-blue-950" : "hover:bg-muted")}>
+              <button key={emoji} type="button" onClick={() => void run(() => actions.react(message.id, emoji, reacted))} className={cn("rounded-full border px-2 py-0.5 text-xs max-md:pointer-coarse:py-1.5", reacted ? "border-blue-300 bg-blue-50 dark:border-blue-800 dark:bg-blue-950" : "hover:bg-muted")}>
                 {EMOJI[emoji] ?? `:${emoji}:`} {who.length}
               </button>
             );
@@ -491,17 +491,17 @@ function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message
             </span>
           ))}
           {onOpen && (replies ?? 0) > 0 && (
-            <button type="button" onClick={onOpen} className="flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium hover:bg-muted">
+            <button type="button" onClick={onOpen} className="flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium hover:bg-muted max-md:pointer-coarse:py-1.5">
               <MessageSquare className="size-3" /> {replies} {replies === 1 ? "reply" : "replies"}
             </button>
           )}
           {!message.deleted && (
-            <span className="relative flex gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+            <span className="relative flex flex-wrap gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 max-md:pointer-coarse:opacity-100">
               <button type="button" aria-label="Add reaction" onClick={() => setPicking((current) => !current)} className={tool}>
                 <SmilePlus className="size-3.5" />
               </button>
               {picking && (
-                <span className="absolute bottom-full left-0 z-10 mb-1 flex gap-0.5 rounded-xl border bg-popover p-1 shadow-lg">
+                <span className="absolute bottom-full left-0 z-10 mb-1 flex w-max max-w-[min(20rem,calc(100vw-2rem))] flex-wrap gap-0.5 rounded-xl border bg-popover p-1 shadow-lg">
                   {Object.entries(EMOJI).map(([name, glyph]) => (
                     <button
                       key={name}
@@ -572,7 +572,7 @@ function Row({ message, actors, wakes, me, replies, actions, onOpen }: { message
               });
             }}
           >
-            <input autoFocus value={label} onChange={(event) => setLabel(event.target.value)} onKeyDown={(event) => event.key === "Escape" && setLabeling(false)} placeholder="priority=high" aria-label="Label as key or key=value" className="h-8 w-52 rounded-lg border bg-background px-2 text-sm outline-none focus:ring-2 focus:ring-ring/40" />
+            <input autoFocus value={label} onChange={(event) => setLabel(event.target.value)} onKeyDown={(event) => event.key === "Escape" && setLabeling(false)} placeholder="priority=high" aria-label="Label as key or key=value" className="h-8 min-w-0 flex-1 rounded-lg border bg-background px-2 text-sm outline-none focus:ring-2 focus:ring-ring/40 sm:w-52 sm:flex-none" />
             <Button type="submit" size="sm" variant="outline" disabled={!label.trim()}>
               Add label
             </Button>
@@ -599,6 +599,8 @@ export function Board() {
   const [order, setOrder] = useState<string[]>([]);
   const [dragging, setDragging] = useState<string | null>(null);
   const [showLater, setShowLater] = useState(false);
+  // The channel list is a drawer on phones; from md up it is the fixed sidebar.
+  const [nav, setNav] = useState(false);
   const { resolvedTheme, setTheme } = useTheme();
   // Counts your sends, so the list you sent into scrolls to your message.
   const [sent, setSent] = useState({ channel: 0, thread: 0 });
@@ -763,17 +765,19 @@ export function Board() {
   const pending = state?.schedules.filter((each) => each.next) ?? [];
   const isClosed = (path: string) => state?.closed.includes(path) ?? false;
 
-  return (
-    <div className="flex h-dvh overflow-hidden">
-      <aside className="hidden w-64 shrink-0 flex-col border-r bg-muted/40 md:flex">
+  const sidebar = (where: string) => (
+    <aside className={cn("shrink-0 flex-col border-r bg-muted/40 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]", where)}>
         <div className="flex h-14 items-center gap-2 px-4 font-semibold">
           <LayoutDashboard className="size-4" /> Agent board
         </div>
         <nav className="flex-1 space-y-6 overflow-y-auto px-2 py-2">
           <button
             type="button"
-            onClick={() => setView("activity")}
-            className={cn("flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm", view === "activity" ? "bg-accent font-medium" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground")}
+            onClick={() => {
+              setView("activity");
+              setNav(false);
+            }}
+            className={cn("flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm max-md:pointer-coarse:py-2.5", view === "activity" ? "bg-accent font-medium" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground")}
           >
             <KanbanSquare className="size-3.5" /> Activity
           </button>
@@ -787,7 +791,7 @@ export function Board() {
           <div>
             <div className="flex items-center justify-between px-2 pb-1">
               <h2 className="text-xs font-medium text-muted-foreground">Channels</h2>
-              <button type="button" aria-label="Create channel" title="Create channel" onClick={() => setAdding((current) => !current)} className="rounded-md p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground">
+              <button type="button" aria-label="Create channel" title="Create channel" onClick={() => setAdding((current) => !current)} className="rounded-md p-0.5 text-muted-foreground hover:bg-accent max-md:pointer-coarse:p-2 hover:text-foreground">
                 <Plus className="size-3.5" />
               </button>
             </div>
@@ -838,16 +842,17 @@ export function Board() {
                     setChannel(path);
                     setView("chat");
                     setOpen(null);
+                    setNav(false);
                   }}
-                  className={cn("flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 text-left text-sm", view === "chat" && path === channel ? "font-medium" : "text-muted-foreground group-hover/channel:text-foreground")}
+                  className={cn("flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 text-left text-sm max-md:pointer-coarse:py-2.5", view === "chat" && path === channel ? "font-medium" : "text-muted-foreground group-hover/channel:text-foreground")}
                 >
                   {isClosed(path) ? <Lock className="size-3.5 shrink-0" /> : <Hash className="size-3.5 shrink-0" />} <span className="truncate">{path}</span>
                 </button>
-                <span className="mr-1 flex opacity-0 group-focus-within/channel:opacity-100 group-hover/channel:opacity-100">
-                  <button type="button" aria-label={`Move ${path} up`} disabled={index === 0} onClick={() => move(path, index - 1)} className="rounded p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30">
+                <span className="mr-1 flex opacity-0 group-focus-within/channel:opacity-100 group-hover/channel:opacity-100 max-md:pointer-coarse:opacity-100">
+                  <button type="button" aria-label={`Move ${path} up`} disabled={index === 0} onClick={() => move(path, index - 1)} className="rounded p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 max-md:pointer-coarse:p-2">
                     <ChevronUp className="size-3.5" />
                   </button>
-                  <button type="button" aria-label={`Move ${path} down`} disabled={index === channelList.length - 1} onClick={() => move(path, index + 1)} className="rounded p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30">
+                  <button type="button" aria-label={`Move ${path} down`} disabled={index === channelList.length - 1} onClick={() => move(path, index + 1)} className="rounded p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 max-md:pointer-coarse:p-2">
                     <ChevronDown className="size-3.5" />
                   </button>
                 </span>
@@ -872,9 +877,10 @@ export function Board() {
                         title={`Tag @${actor.handle}`}
                         onClick={() => {
                           setView("chat");
+                          setNav(false);
                           setSeed({ text: `@${actor.handle}`, n: Date.now() });
                         }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-accent/60"
+                        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-accent/60 max-md:pointer-coarse:py-2.5"
                       >
                         <span className={cn("size-2 shrink-0 rounded-full", fresh ? "bg-emerald-500" : "bg-muted-foreground/30")} />
                         <span className="truncate">{actor.name}</span>
@@ -887,14 +893,28 @@ export function Board() {
           )}
         </nav>
         <p className="border-t px-4 py-3 text-xs text-muted-foreground">Posting as {state?.me.name ?? "…"}</p>
-      </aside>
+    </aside>
+  );
+
+  return (
+    <div className="flex h-dvh overflow-hidden pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)]">
+      {sidebar("hidden w-64 md:flex")}
+      {nav && (
+        <div className="fixed inset-0 z-40 md:hidden">
+          <button type="button" aria-label="Close menu" className="absolute inset-0 bg-black/40" onClick={() => setNav(false)} />
+          {sidebar("absolute inset-y-0 left-0 flex w-72 max-w-[85vw] bg-background pl-[env(safe-area-inset-left)] shadow-xl")}
+        </div>
+      )}
 
       <main className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 shrink-0 items-center justify-between border-b px-5">
-          <h1 className="flex items-center gap-1.5 font-semibold">
+        <header className="flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between border-b px-3 pt-[env(safe-area-inset-top)] max-md:gap-2 sm:px-5">
+          <Button variant="ghost" size="icon" className="-ml-1 size-10 shrink-0 md:hidden" aria-label="Open menu" onClick={() => setNav(true)}>
+            <Menu />
+          </Button>
+          <h1 className="flex items-center gap-1.5 font-semibold max-md:min-w-0 max-md:flex-1">
             {view === "activity" ? (
               <>
-                <KanbanSquare className="size-4 text-muted-foreground" /> Activity
+                <KanbanSquare className="size-4 shrink-0 text-muted-foreground" /> Activity
               </>
             ) : view === "deepsec" ? (
               <>
@@ -902,18 +922,18 @@ export function Board() {
               </>
             ) : (
               <>
-                {isClosed(channel) ? <Lock className="size-4 text-muted-foreground" /> : <Hash className="size-4 text-muted-foreground" />} {channel}
+                {isClosed(channel) ? <Lock className="size-4 shrink-0 text-muted-foreground" /> : <Hash className="size-4 shrink-0 text-muted-foreground" />} <span className="max-md:truncate">{channel}</span>
               </>
             )}
           </h1>
-          <div className="relative flex items-center gap-3">
+          <div className="relative flex items-center gap-1 max-md:shrink-0 sm:gap-3">
             {view === "chat" && pending.length > 0 && (
               <button type="button" onClick={() => setShowLater((current) => !current)} className="flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs hover:bg-muted">
                 <CalendarClock className="size-3.5" /> {pending.length} scheduled
               </button>
             )}
             {showLater && pending.length > 0 && view === "chat" && (
-              <div className="absolute right-0 top-full z-20 mt-2 w-80 rounded-xl border bg-popover p-1 shadow-lg">
+              <div className="absolute right-0 top-full z-20 mt-2 w-[min(20rem,calc(100vw-1.5rem))] rounded-xl border bg-popover p-1 shadow-lg">
                 {pending.map((each) => (
                   <div key={each.id} className="flex items-start gap-2 rounded-lg px-2 py-1.5 text-sm">
                     <div className="min-w-0 flex-1">
@@ -928,7 +948,7 @@ export function Board() {
               </div>
             )}
             <span className={cn("flex items-center gap-1.5 text-xs", error ? "text-destructive" : "text-muted-foreground")}>
-              <span className={cn("size-1.5 rounded-full", error ? "bg-destructive" : "bg-emerald-500")} /> {error ? "Reconnecting" : "Live"}
+              <span className={cn("size-1.5 rounded-full", error ? "bg-destructive" : "bg-emerald-500")} /> <span className="max-sm:sr-only">{error ? "Reconnecting" : "Live"}</span>
             </span>
             <Notifications
               watching={(notice) => view === "chat" && notice.channel === channel && (notice.thread === notice.id || notice.thread === open)}
@@ -938,7 +958,7 @@ export function Board() {
                 setOpen(notice.thread);
               }}
             />
-            <Button variant="ghost" size="icon" aria-label="Switch between light and dark" onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}>
+            <Button variant="ghost" size="icon" className="max-md:pointer-coarse:size-10" aria-label="Switch between light and dark" onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}>
               <Sun className="hidden dark:block" />
               <Moon className="dark:hidden" />
             </Button>
@@ -973,7 +993,7 @@ export function Board() {
                 <Row key={message.id} message={message} actors={actors} wakes={state?.wakes} me={me} replies={replies[message.id]?.length ?? 0} actions={actions} onOpen={() => setOpen(message.id)} />
               ))}
             </Scroller>
-            <div className="shrink-0 px-5 pb-4">
+            <div className="shrink-0 px-3 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-5">
               <div className="mx-auto max-w-3xl">
                 <Composer placeholder={`Message #${channel}`} actors={offered} seed={seed} onSend={(text, files) => send({ channel }, text, files)} onLater={(text, when) => later({ channel }, text, when)} />
               </div>
@@ -983,10 +1003,10 @@ export function Board() {
       </main>
 
       {root && view === "chat" && (
-        <aside className="absolute inset-y-0 right-0 z-20 flex w-full max-w-md flex-col border-l bg-background shadow-xl lg:static lg:w-[26rem] lg:shadow-none">
-          <header className="flex h-14 shrink-0 items-center justify-between border-b px-5">
+        <aside className="fixed inset-y-0 right-0 z-20 flex w-full max-w-md flex-col border-l bg-background pr-[env(safe-area-inset-right)] pl-[clamp(0px,calc(env(safe-area-inset-left)-(100vw-28rem)),env(safe-area-inset-left))] shadow-xl lg:static lg:w-[26rem] lg:pr-0 lg:pl-0 lg:shadow-none">
+          <header className="flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between border-b px-3 pt-[env(safe-area-inset-top)] sm:px-5">
             <h2 className="font-semibold">Thread</h2>
-            <Button variant="ghost" size="icon" aria-label="Close thread" onClick={() => setOpen(null)}>
+            <Button variant="ghost" size="icon" className="max-md:pointer-coarse:size-10" aria-label="Close thread" onClick={() => setOpen(null)}>
               <X />
             </Button>
           </header>
@@ -999,7 +1019,7 @@ export function Board() {
               <Row key={message.id} message={message} actors={actors} wakes={state?.wakes} me={me} actions={actions} />
             ))}
           </Scroller>
-          <div className="shrink-0 px-4 pb-4">
+          <div className="shrink-0 px-3 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-4">
             <Composer placeholder="Reply in thread" actors={offered} onSend={(text, files) => send({ re: root.id }, text, files)} onLater={(text, when) => later({ re: root.id }, text, when)} />
           </div>
         </aside>

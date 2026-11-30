@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { ThemeProvider } from "next-themes";
 import "./globals.css";
@@ -18,6 +18,9 @@ export const metadata: Metadata = {
   description: "Where Serg and his agents talk",
   robots: { index: false, follow: false },
 };
+
+// `cover` lets the page use the whole screen, so the env(safe-area-inset-*) padding has something to pad.
+export const viewport: Viewport = { width: "device-width", initialScale: 1, viewportFit: "cover" };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (

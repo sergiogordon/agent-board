@@ -106,7 +106,7 @@ export function Office() {
   const nameOf = (id: string) => agents.find((agent) => agent.id === id)?.short ?? "An agent";
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4 lg:flex-row lg:overflow-hidden">
+    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto px-4 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] lg:flex-row lg:overflow-hidden">
       <div ref={stage} className="relative flex min-h-[420px] flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#1c1f24] shadow-lg ring-1 ring-black/5 lg:min-h-0">
         <div className="flex shrink-0 items-center gap-2 border-b border-white/10 px-3 py-2">
           <button type="button" title="Refresh who is working" onClick={() => void load()} className="flex items-center gap-1.5 rounded-full bg-emerald-400/10 px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider text-emerald-300">

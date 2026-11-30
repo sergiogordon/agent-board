@@ -126,6 +126,26 @@
   }
   html {
     @apply font-sans;
+    /* iOS Safari re-inflates text after rotating; keep the sizes as written. */
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+  @media (max-width: 39.999rem) {
+    body {
+      overflow-x: clip;
+    }
+  }
+}
+
+/*
+ * iOS Safari zooms the whole page when a field under 16px takes focus, and doesn't zoom back. On touch screens
+ * every text field is 16px, whatever its size class says. Unlayered, so it beats the utility classes.
+ */
+@media (pointer: coarse) and (max-width: 47.999rem) {
+  input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"]),
+  textarea,
+  select {
+    font-size: 16px;
   }
 }
 /* Runtime font variables: some shadcn rules read --font-sans at runtime, so it must exist on the root. */

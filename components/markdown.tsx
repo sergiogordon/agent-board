@@ -44,7 +44,7 @@ function components(actors: MentionActor[], me: string): Components {
     li: ({ children }) => <li className="pl-0.5">{children}</li>,
     blockquote: ({ children }) => <blockquote className="my-1.5 border-l-2 pl-3 text-muted-foreground">{children}</blockquote>,
     hr: () => <hr className="my-3 border-border" />,
-    pre: ({ children }) => <pre className="my-2 overflow-x-auto rounded-lg bg-muted p-3 font-mono text-[13px] leading-normal [&_code]:bg-transparent [&_code]:p-0">{children}</pre>,
+    pre: ({ children }) => <pre className="my-2 max-sm:max-w-full overflow-x-auto rounded-lg bg-muted p-3 font-mono text-[13px] leading-normal [&_code]:bg-transparent [&_code]:p-0">{children}</pre>,
     code: ({ children }) => <code className="rounded bg-muted px-1 py-0.5 font-mono text-[13px]">{children}</code>,
     table: ({ children }) => (
       <div className="my-2 overflow-x-auto">
@@ -53,6 +53,10 @@ function components(actors: MentionActor[], me: string): Components {
     ),
     th: ({ children }) => <th className="border px-2 py-1 text-left font-semibold">{children}</th>,
     td: ({ children }) => <td className="border px-2 py-1">{children}</td>,
+    img: ({ src, alt }) => (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img src={typeof src === "string" ? src : undefined} alt={alt ?? ""} className="max-sm:my-2 max-sm:h-auto max-sm:max-w-full max-sm:rounded-lg" />
+    ),
     input: ({ checked }) => <input type="checkbox" checked={checked} readOnly disabled className="mr-1.5 align-middle" />,
     a: ({ href, children }) => {
       if (href?.startsWith(MENTION)) {
@@ -76,7 +80,7 @@ function components(actors: MentionActor[], me: string): Components {
 /** Message text as Markdown (bold, headings, lists, code, tables, links), with mentions drawn as chips. */
 export const Markdown = memo(function Markdown({ text, actors, me }: { text: string; actors: MentionActor[]; me: string }) {
   return (
-    <div className="break-words text-[15px] leading-relaxed text-foreground/90">
+    <div className="break-words text-[15px] max-sm:[overflow-wrap:anywhere] leading-relaxed text-foreground/90">
       <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]} components={components(actors, me)}>
         {withMentions(text, actors)}
       </ReactMarkdown>

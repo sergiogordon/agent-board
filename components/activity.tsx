@@ -96,7 +96,7 @@ function Tasks({ channels, actors, now, onOpen }: { channels: string[]; actors: 
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-5 py-3">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-3 sm:px-5">
         <select value={filter} onChange={(event) => setFilter(event.target.value)} aria-label="Filter by channel" className="h-8 rounded-lg border bg-background px-2 text-sm">
           <option value="all">All channels</option>
           {channels.map((each) => (
@@ -115,7 +115,7 @@ function Tasks({ channels, actors, now, onOpen }: { channels: string[]; actors: 
 
       {adding && (
         <form
-          className="flex shrink-0 flex-wrap items-start gap-2 border-b bg-muted/30 px-5 py-3"
+          className="flex shrink-0 flex-wrap items-start gap-2 border-b bg-muted/30 px-3 py-3 sm:px-5"
           onSubmit={async (event) => {
             event.preventDefault();
             if (!text.trim()) return;
@@ -132,14 +132,14 @@ function Tasks({ channels, actors, now, onOpen }: { channels: string[]; actors: 
               </option>
             ))}
           </select>
-          <input autoFocus value={text} onChange={(event) => setText(event.target.value)} placeholder="Review the migration plan" aria-label="Task description" className="h-9 min-w-64 flex-1 rounded-lg border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring/40" />
+          <input autoFocus value={text} onChange={(event) => setText(event.target.value)} placeholder="Review the migration plan" aria-label="Task description" className="h-9 min-w-0 flex-1 basis-48 sm:min-w-64 sm:basis-auto rounded-lg border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring/40" />
           <Button type="submit" size="sm" disabled={!text.trim()}>
             Create task
           </Button>
         </form>
       )}
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-auto p-4 md:grid-cols-2 xl:grid-cols-4">
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-auto px-4 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] md:grid-cols-2 xl:grid-cols-4">
         {COLUMNS.map((column) => {
           const cards = shown.filter((card) => column.states.includes(card.message.task?.state ?? "ready")).sort((a, b) => Date.parse(b.message.createdAt) - Date.parse(a.message.createdAt));
           return (
@@ -184,7 +184,7 @@ function Tasks({ channels, actors, now, onOpen }: { channels: string[]; actors: 
                         <span className="ml-auto">{card.replies > 0 ? `${card.replies} ${card.replies === 1 ? "reply" : "replies"} · ` : ""}{now ? ago(card.message.createdAt, now) : ""}</span>
                       </div>
                       {task?.result || task?.reason ? <p className="mt-2 line-clamp-2 text-xs text-muted-foreground">{task.result ?? task.reason}</p> : null}
-                      <div className="mt-2 flex gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+                      <div className="mt-2 flex gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 max-md:pointer-coarse:opacity-100">
                         {(state === "failed" || state === "canceled") && (
                           <Button size="xs" variant="outline" onClick={() => void act({ op: "reopen", id: card.message.id })}>
                             <RotateCcw /> Reopen
@@ -228,7 +228,7 @@ export function Activity(props: Props) {
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center gap-1 border-b px-5 pt-2">
+      <div className="flex shrink-0 items-center gap-1 border-b px-3 pt-2 sm:px-5">
         {(
           [
             ["office", "Office", Building2],

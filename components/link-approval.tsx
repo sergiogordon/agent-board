@@ -65,16 +65,16 @@ export function LinkApproval() {
       {open ? (
         <>
           {production && (
-            <label className="mt-3 flex gap-2 text-xs">
+            <label className="mt-3 flex items-start gap-2 text-xs max-md:pointer-coarse:text-sm">
               <input type="checkbox" checked={live} onChange={(event) => setLive(event.target.checked)} />
               <span>I&apos;m approving production access.</span>
             </label>
           )}
-          <div className="mt-3 flex gap-2">
-            <Button size="sm" variant={production ? "destructive" : "default"} disabled={busy || (production && !live)} onClick={() => choose("approve")}>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <Button size="sm" className="max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-4" variant={production ? "destructive" : "default"} disabled={busy || (production && !live)} onClick={() => choose("approve")}>
               {busy ? "Working…" : "Approve with passkey"}
             </Button>
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => choose("reject")}>
+            <Button size="sm" className="max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-4" variant="ghost" disabled={busy} onClick={() => choose("reject")}>
               Reject
             </Button>
           </div>
@@ -102,6 +102,7 @@ export function PasskeySetup() {
       </p>
       <Button
         size="sm"
+        className="max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-4"
         onClick={() => {
           setProblem("");
           makePasskey("Agent board approvals")

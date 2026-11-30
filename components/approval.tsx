@@ -7,7 +7,7 @@ import type { ApprovalRequest, Level } from "@/lib/approval";
 
 export type Choice = { plan: string; level: Level; repo: string; project: string; confirm: string };
 
-const field = "h-8 w-full rounded-lg border bg-background px-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring/40";
+const field = "h-8 w-full max-md:pointer-coarse:h-10 rounded-lg border bg-background px-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring/40";
 
 /** An agent's request to change something, which you review and approve for one job. */
 export function Approval({ request, onApprove }: { request: ApprovalRequest; onApprove: (choice: Choice) => Promise<void> }) {
@@ -68,7 +68,7 @@ export function Approval({ request, onApprove }: { request: ApprovalRequest; onA
               <input value={confirm} onChange={(event) => setConfirm(event.target.value)} autoComplete="off" className={field} />
             </label>
           )}
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button type="submit" size="sm" variant={level === "production" ? "destructive" : "default"} disabled={!ready || busy}>
               {busy ? "Approving…" : "Approve one job"}
             </Button>
