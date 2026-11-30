@@ -155,3 +155,25 @@ test("reading the channel follows every page, so an old finding is found beyond 
   assert.equal(rows.length, 1);
   assert.equal(rows[0].seen.length, 39);
 });
+
+test("reading the channel has no page cap, so a finding beyond page 40 is still listed (a cap dropped it and made decisions 404)", async () => {
+  // Bug caught: readAll stopped after 40 pages, so the oldest finding vanished from the list and couldn't be approved or dismissed.
+  const { messages, saver } = board();
+  await saveFindings(saver, "2026-11-01", [incoming({ title: "ancient finding", pr: 1 })]);
+  const roots = [...messages].map(([id, m]) => ({ id, ...m }));
+  const filler = Array.from({ length: 4000 }, (_, i) => ({ ...roots[0], id: `x${i}`, text: "noise" }));
+  const all = [...roots, ...filler];
+  const { messages: got, full } = await readAll(async (query) => {
+    const end = query.before ? Number(query.before) : all.length;
+    const start = Math.max(0, end - 100);
+    return { threads: all.slice(start, end).map((message) => ({ message })), older: start > 0 ? String(start) : null };
+  });
+  assert.equal(full, false);
+  assert.equal(assemble(got).filter((row) => row.title === "ancient finding").length, 1);
+});
+
+test("a stuck cursor ends the read instead of looping forever", async () => {
+  // Bug caught: removing the page cap would hang a request if the board kept returning the same cursor.
+  const { full } = await readAll(async () => ({ threads: [], older: "same" }));
+  assert.equal(full, true);
+});

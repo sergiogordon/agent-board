@@ -186,23 +186,24 @@ export function assemble(messages: Message[]): Row[] {
   return rows;
 }
 
-/** The most thread-list pages read, so a runaway channel can't make a request loop for long. */
-const MAX_PAGES = 40;
-
 /**
  * Every root message in #deepsec, however many there are: the channel read only gives the newest page and can't page
- * back, so this pages through threads (each finding and each sighting is its own root) newest first.
+ * back, so this pages through threads (each finding and each sighting is its own root) newest first until the board
+ * has no older page. There is no page cap, so listing and decisions both reach every finding. `full` is true only if
+ * the board hands back a cursor it already gave (a stuck cursor), which would otherwise loop forever.
  */
 export async function readAll(threads: (query: { channel: string; limit: number; before?: string }) => Promise<{ threads: { message: Message }[]; older?: string | null }>): Promise<{ messages: Message[]; full: boolean }> {
   const messages: Message[] = [];
+  const seen = new Set<string>();
   let before: string | undefined;
-  for (let page = 0; page < MAX_PAGES; page += 1) {
+  for (;;) {
     const got = await threads({ channel: DEEPSEC_CHANNEL, limit: 100, ...(before ? { before } : {}) });
     messages.push(...got.threads.map((thread) => thread.message));
     if (!got.older) return { messages, full: false };
+    if (seen.has(got.older)) return { messages, full: true };
+    seen.add(got.older);
     before = got.older;
   }
-  return { messages, full: true };
 }
 
 /**
