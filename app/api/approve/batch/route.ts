@@ -3,7 +3,8 @@ import { readAssertion } from "@/lib/approval-link";
 import { defaultLevel, expiresAt, targetOf } from "@/lib/approval";
 import { checkPasskey, pendingAll, passkeyRequired } from "@/lib/approvals";
 import { approveOne, loadCandidate } from "@/lib/batch-board";
-import { batchPurpose, contentHash, liveOps, prepare, readItems, runBatch } from "@/lib/batch";
+import { contentHash, liveOps, planFacts } from "@/lib/batch";
+import { approveBatch } from "@/lib/batch-handler";
 import { AGENTS } from "@/lib/agents";
 import { fail, sameOrigin } from "@/lib/board";
 import { passkeyMissing } from "@/lib/deepsec";
@@ -32,6 +33,7 @@ export async function GET() {
       expiresAt: expiresAt(message.createdAt),
       hash: contentHash(AGENTS[agent].name, request),
       liveOps: liveOps(request),
+      ...planFacts(request),
     }));
     return Response.json({ approvals, incomplete, passkey: passkeyRequired(), on: env.on.length }, { headers: noStore });
   } catch (error) {
@@ -39,27 +41,25 @@ export async function GET() {
   }
 }
 
-type Body = { items?: unknown; passkey?: unknown };
-
 /**
  * The owner approving the ticked requests with one passkey. Body: `{ items: [{ id, thread, hash, prod }], passkey }`.
  * Every item is checked against the request as it stands (all or nothing), the passkey must have signed exactly that
  * list, and only then is each approved through the same path a single approval takes. Unticked requests aren't touched.
  */
 export async function POST(request: Request) {
-  if (!sameOrigin(request)) return fail(new Error("Cross-site request refused"), 403);
-  const body = (await request.json().catch(() => null)) as Body | null;
-  const read = readItems(body?.items);
-  if ("problem" in read) return fail(new Error(read.problem), 400);
+  const body = (await request.json().catch(() => null)) as { items?: unknown; passkey?: unknown } | null;
   try {
-    const missing = passkeyMissing(passkeyRequired());
-    if (missing) return fail(new Error(missing), 503);
-    const checked = await prepare(read.items, loadCandidate);
-    if ("refused" in checked) return Response.json({ error: "Nothing was approved: some of these can't be approved as ticked.", refused: checked.refused }, { status: 409 });
-    const problem = checkPasskey(readAssertion(body?.passkey), batchPurpose(read.items));
-    if (problem) return fail(new Error(problem), 403);
-    const results = await runBatch(checked.ready, approveOne, loadCandidate);
-    return Response.json({ ok: results.every((each) => each.ok), results });
+    const reply = await approveBatch(
+      {
+        sameOrigin: sameOrigin(request),
+        setupProblem: () => passkeyMissing(passkeyRequired()),
+        checkPasskey: (purpose) => checkPasskey(readAssertion(body?.passkey), purpose),
+        load: loadCandidate,
+        approve: approveOne,
+      },
+      body,
+    );
+    return Response.json(reply.body, { status: reply.status });
   } catch (error) {
     return fail(error);
   }

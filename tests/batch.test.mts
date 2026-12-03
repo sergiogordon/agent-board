@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { challengeFor } from "../lib/approval-link.ts";
-import { batchPurpose, type Candidate, contentHash, type Item, keepBound, liveOps, MAX_BATCH, prepare, readItems, readWindow, runBatch } from "../lib/batch.ts";
+import { batchPurpose, type Candidate, contentHash, type Item, keepBound, liveOps, MAX_BATCH, planFacts, prepare, readItems, readWindow, runBatch } from "../lib/batch.ts";
+import { approveBatch, type Deps } from "../lib/batch-handler.ts";
 import { decide, type Store } from "../lib/decision.ts";
 
 const SECRET = "s".repeat(40);
@@ -265,4 +266,89 @@ test("batch approvals page: a repo-only plan to merge or push to main is flagged
   assert.match(liveOps({ plan: "merge and deploy", repo: "o/app", project: "app" }) ?? "", /production access/);
   assert.equal(liveOps({ plan: "push branch claude/fix", repo: "o/app", project: "" }), null);
   assert.equal(liveOps({ plan: "open a pull request from claude/fix", repo: "o/app", project: "" }), null);
+});
+
+/** The endpoint with fakes: one passkey check counter, a recorded log, and requests held by id. */
+function endpoint(all: Candidate[], over: Partial<Deps<null>> = {}) {
+  const log: string[] = [];
+  const state = { passkeyChecks: 0, purposes: [] as string[] };
+  const deps: Deps<null> = {
+    sameOrigin: true,
+    setupProblem: () => null,
+    checkPasskey: (purpose) => (state.passkeyChecks++, state.purposes.push(purpose), null),
+    load: loader(all) as Deps<null>["load"],
+    approve: (each, c) => decide(c.asked, "approve", { confirm: each.prod ? "prod" : undefined, who: { by: "S", via: "batch" }, own, agent: c.agent, now }, board(log, each.id)),
+    now: () => now,
+    ...over,
+  };
+  return { deps, log, state };
+}
+
+test("batch endpoint: one passkey ceremony over the exact list approves every selected id", async () => {
+  const all = [candidate("a", PUSH), candidate("b", PUSH), candidate("c", PUSH)];
+  const { deps, log, state } = endpoint(all);
+  const items = [item(all[0]), item(all[1])];
+  const reply = await approveBatch(deps, { items });
+  assert.equal(reply.status, 200);
+  assert.equal(state.passkeyChecks, 1, "the assertion is verified once, not once per item");
+  assert.deepEqual(state.purposes, [batchPurpose(items)]);
+  assert.deepEqual((reply.body.results as { id: string; rowState: string }[]).map((each) => [each.id, each.rowState]), [["a", "approved"], ["b", "approved"]]);
+  assert.equal(log.some((line) => line.startsWith("start c")), false, "the unselected request stays pending");
+});
+
+test("batch endpoint: a mix of valid and expired ids approves nothing and names the expired one", async () => {
+  const all = [candidate("a", PUSH), candidate("b", PUSH, { createdAt: "2026-11-28T10:00:00Z" })];
+  const { deps, log, state } = endpoint(all);
+  const reply = await approveBatch(deps, { items: all.map((each) => item(each)) });
+  assert.equal(reply.status, 409);
+  assert.deepEqual(reply.body.refused, [{ id: "b", status: 410, error: "That request is more than a day old. Ask the agent again.", rowState: "expired" }]);
+  assert.equal(state.passkeyChecks, 0, "no Face ID is asked over a list that would be refused");
+  assert.deepEqual(log, [], "the valid one was not approved either");
+});
+
+test("batch endpoint: a request that expires after the check but before its turn comes back expired on its own row", async () => {
+  const a = candidate("a", PUSH);
+  const b = candidate("b", PUSH, { createdAt: "2026-11-28T12:30:00Z" });
+  let clock = new Date("2026-11-29T12:00:00Z");
+  const { deps } = endpoint([a, b], { now: () => clock, approve: async () => ((clock = new Date("2026-11-29T13:00:00Z")), { status: 200, body: { state: "approved" } }) });
+  const reply = await approveBatch(deps, { items: [item(a), item(b)] });
+  assert.equal(reply.status, 200);
+  assert.deepEqual((reply.body.results as { id: string; rowState: string }[]).map((each) => [each.id, each.rowState]), [["a", "approved"], ["b", "expired"]]);
+});
+
+test("batch endpoint: a cross-site request, a missing or wrong passkey, or no passkey set up is refused and approves nothing", async () => {
+  const all = [candidate("a", PUSH)];
+  const items = [item(all[0])];
+  for (const [over, status] of [
+    [{ sameOrigin: false }, 403],
+    [{ checkPasskey: () => "Approve with your passkey." }, 403],
+    [{ checkPasskey: () => "Your passkey didn't check out. Try again." }, 403],
+    [{ setupProblem: () => "Approvals need your passkey, but it isn't fully set up here." }, 503],
+  ] as [Partial<Deps<null>>, number][]) {
+    const { deps, log } = endpoint(all, over);
+    const reply = await approveBatch(deps, { items });
+    assert.equal(reply.status, status);
+    assert.deepEqual(log, [], "nothing was approved");
+  }
+  const { deps } = endpoint(all);
+  assert.equal((await approveBatch(deps, { items: [] })).status, 400);
+  assert.equal((await approveBatch(deps, null)).status, 400);
+});
+
+test("batch endpoint: a passkey that signed a different list is refused", async () => {
+  const all = [candidate("a", PUSH), candidate("b", PUSH)];
+  const signed = batchPurpose([item(all[0])]);
+  const { deps, log } = endpoint(all, { checkPasskey: (purpose) => (purpose === signed ? null : "Your passkey didn't check out. Try again.") });
+  const reply = await approveBatch(deps, { items: [item(all[0]), item(all[1])] });
+  assert.equal(reply.status, 403);
+  assert.deepEqual(log, []);
+});
+
+test("batch approvals page: the PR number and link, branch, action and commit SHA are read from the plan", () => {
+  const facts = planFacts({ plan: "push branch claude/batch-approvals (commit d75aa18, on main 4d37f98) and open PR #42", repo: "o/app", project: "" });
+  assert.deepEqual(facts, { action: "open PR", pr: 42, prUrl: "https://github.com/o/app/pull/42", branch: "claude/batch-approvals", sha: "d75aa18" });
+  assert.equal(planFacts({ plan: "merge https://github.com/o/app/pull/7 to main", repo: "o/app", project: "" }).action, "merge");
+  assert.equal(planFacts({ plan: "merge https://github.com/o/app/pull/7 to main", repo: "", project: "" }).prUrl, "https://github.com/o/app/pull/7");
+  const none = planFacts({ plan: "change a thing", repo: "o/app", project: "" });
+  assert.deepEqual([none.pr, none.prUrl, none.sha, none.action], [null, null, null, "change"]);
 });

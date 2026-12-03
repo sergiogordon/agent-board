@@ -591,6 +591,18 @@ export function Board() {
   const [state, setState] = useState<State | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  // Pending approvals, for the sidebar badge: read on load and each minute, and by the Approvals page when it loads.
+  const [approvalCount, setApprovalCount] = useState(0);
+  useEffect(() => {
+    const count = () =>
+      fetch("/api/approve/batch", { cache: "no-store" })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((data) => data && Array.isArray(data.approvals) && setApprovalCount(data.approvals.length))
+        .catch(() => {});
+    count();
+    const timer = setInterval(count, 60_000);
+    return () => clearInterval(timer);
+  }, []);
   const [seed, setSeed] = useState<{ text: string; n: number }>();
   const [now, setNow] = useState(0);
   const [adding, setAdding] = useState(false);
@@ -806,6 +818,11 @@ export function Board() {
             className={cn("flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm", view === "approvals" ? "bg-accent font-medium" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground")}
           >
             <ShieldCheck className="size-3.5" /> Approvals
+            {approvalCount > 0 && (
+              <span className="ml-auto rounded-full bg-red-600 px-1.5 text-xs font-medium text-white" aria-label={`${approvalCount} pending`}>
+                {approvalCount}
+              </span>
+            )}
           </button>
           <div>
             <div className="flex items-center justify-between px-2 pb-1">
@@ -974,6 +991,7 @@ export function Board() {
 
         {view === "approvals" ? (
           <BatchApprovals
+            onCount={setApprovalCount}
             onOpen={(path, id) => {
               setChannel(path);
               setView("chat");

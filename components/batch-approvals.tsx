@@ -7,15 +7,15 @@ import { keepBound } from "@/lib/batch";
 import { signWithPasskey } from "@/lib/passkey-client";
 import { cn } from "@/lib/utils";
 
-type Row = { id: string; thread: string; channel: string; agent: string; plan: string; repo: string; project: string; level: "changes" | "production"; target: string; askedAt: string; expiresAt: string; hash: string; liveOps: string | null };
-type Result = { id: string; ok: boolean; state?: string; already?: boolean; error?: string };
+type Row = { id: string; thread: string; channel: string; agent: string; plan: string; repo: string; project: string; level: "changes" | "production"; target: string; askedAt: string; expiresAt: string; hash: string; liveOps: string | null; action: string; pr: number | null; prUrl: string | null; branch: string | null; sha: string | null };
+type Result = { id: string; ok: boolean; rowState?: "approved" | "expired" | "failed"; already?: boolean; error?: string };
 
 async function call(url: string, init?: RequestInit) {
   const response = await fetch(url, init);
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const refused = Array.isArray(data.refused) ? ` ${data.refused.map((each: { error: string }) => each.error).join(" ")}` : "";
-    throw new Error(`${data.error ?? "That didn't work. Try again."}${refused}`);
+    throw Object.assign(new Error(`${data.error ?? "That didn't work. Try again."}${refused}`), { refused: Array.isArray(data.refused) ? (data.refused as Result[]) : [] });
   }
   return data;
 }
@@ -23,7 +23,7 @@ async function call(url: string, init?: RequestInit) {
 const post = (url: string, body: unknown) => call(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
 /** Every request waiting for you. Tick the ones you want, approve them all with one passkey tap. Nothing starts ticked. */
-export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: string) => void }) {
+export function BatchApprovals({ onOpen, onCount }: { onOpen: (channel: string, thread: string) => void; onCount?: (count: number) => void }) {
   const [rows, setRows] = useState<Row[] | null>(null);
   const [passkey, setPasskey] = useState(true);
   // Each tick and acknowledgement is bound to the request id and the content hash the owner reviewed (id -> hash).
@@ -33,11 +33,13 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [results, setResults] = useState<Result[]>([]);
+  const [refused, setRefused] = useState(false);
 
   const load = useCallback(() => {
     call("/api/approve/batch", { cache: "no-store" })
       .then((data) => {
         setRows(data.approvals);
+        onCount?.(data.approvals.length);
         setPasskey(data.passkey);
         setIncomplete(Array.isArray(data.incomplete) ? data.incomplete : []);
         // Drop ticks for requests that are gone or whose content changed, so a stale tick or acknowledgement never rides along.
@@ -46,8 +48,18 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
         setProd(keep);
       })
       .catch((failure) => setProblem(failure instanceof Error ? failure.message : "Couldn't load the requests."));
-  }, []);
+  }, [onCount]);
   useEffect(load, [load]);
+  // Rows that run out of time while the page is open grey out; the list reloads every minute.
+  const [clock, setClock] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setClock(Date.now());
+      load();
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [load]);
+  const expired = (row: Row) => Date.parse(row.expiresAt) <= clock;
 
   const flip = (set: (update: (current: Map<string, string>) => Map<string, string>) => void, row: Row) =>
     set((current) => {
@@ -67,7 +79,14 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
   const ticks = (row: Row) => ticked.get(row.id) === row.hash;
   const acknowledged = (row: Row) => prod.get(row.id) === row.hash;
 
-  const chosen = (rows ?? []).filter(ticks);
+  const selectable = (rows ?? []).filter((row) => !expired(row));
+  const chosen = selectable.filter(ticks);
+  const everything = selectable.length > 0 && chosen.length === selectable.length;
+  const selectAll = () => {
+    setTicked(everything ? new Map() : new Map(selectable.map((row) => [row.id, row.hash])));
+    // Production acknowledgements are always given one by one, never by select-all.
+    setProd(new Map());
+  };
   const ready = chosen.length > 0 && chosen.every((each) => each.level === "changes" || acknowledged(each));
   const production = chosen.filter((each) => each.level === "production").length;
 
@@ -82,11 +101,15 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
       const signed = ask.passkey ? await signWithPasskey(ask.passkey) : undefined;
       const done = await post("/api/approve/batch", { items, passkey: signed });
       setResults(done.results);
+      setRefused(false);
       setTicked(new Map());
       setProd(new Map());
       load();
     } catch (failure) {
       setProblem(failure instanceof Error ? failure.message : "Couldn't approve. Try again.");
+      const refused = (failure as { refused?: Result[] }).refused ?? [];
+      setResults(refused);
+      setRefused(refused.length > 0);
       load();
     } finally {
       setBusy(false);
@@ -112,13 +135,20 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
           <p className="text-sm text-muted-foreground">Nothing is waiting for approval.</p>
         ) : (
           <ul className="space-y-2">
+            <li className="flex items-center gap-3 px-1 text-sm">
+              <input id="select-all" type="checkbox" checked={everything} disabled={busy || selectable.length === 0} onChange={selectAll} aria-label="Select all requests" />
+              <label htmlFor="select-all" className="text-muted-foreground">
+                Select all ({selectable.length}) · {chosen.length} selected
+              </label>
+            </li>
             {rows.map((row) => {
+              const gone = expired(row);
               const live = row.level === "production";
               const on = ticks(row);
               return (
-                <li key={row.id} className={cn("rounded-xl border p-3 text-sm", live ? "border-red-400 bg-red-50 dark:border-red-900 dark:bg-red-950/40" : "border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/40")}>
+                <li key={row.id} className={cn("rounded-xl border p-3 text-sm", gone && "opacity-50 grayscale", live ? "border-red-400 bg-red-50 dark:border-red-900 dark:bg-red-950/40" : "border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/40")}>
                   <label className="flex gap-3">
-                    <input type="checkbox" className="mt-1" checked={on} disabled={busy} onChange={() => tick(row)} aria-label={`Select the request from ${row.agent}`} />
+                    <input type="checkbox" className="mt-1" checked={on} disabled={busy || gone} onChange={() => tick(row)} aria-label={`Select the request from ${row.agent}`} />
                     <span className="min-w-0 flex-1">
                       <span className="flex flex-wrap items-center gap-2">
                         <span className="font-medium">{row.agent}</span>
@@ -126,8 +156,22 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
                         <span className="text-xs text-muted-foreground">on {row.target}</span>
                       </span>
                       <span className="mt-1 block break-words text-foreground/90">{row.plan}</span>
+                      <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                        <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">{row.action}</span>
+                        {row.repo && <span>{row.repo}</span>}
+                        {row.pr !== null &&
+                          (row.prUrl ? (
+                            <a className="underline" href={row.prUrl} target="_blank" rel="noreferrer noopener">
+                              PR #{row.pr}
+                            </a>
+                          ) : (
+                            <span>PR #{row.pr}</span>
+                          ))}
+                        {row.branch && <span>branch <code>{row.branch}</code></span>}
+                        {row.sha && <span>commit <code>{row.sha.slice(0, 10)}</code></span>}
+                      </span>
                       <span className="mt-1 block text-xs text-muted-foreground">
-                        #{row.channel} · asked {new Date(row.askedAt).toLocaleString()} · expires {new Date(row.expiresAt).toLocaleString()}
+                        #{row.channel} · asked {new Date(row.askedAt).toLocaleString()} · {gone ? "expired" : `expires ${new Date(row.expiresAt).toLocaleString()}`}
                       </span>
                     </span>
                   </label>
@@ -159,12 +203,19 @@ export function BatchApprovals({ onOpen }: { onOpen: (channel: string, thread: s
         )}
         {problem && rows !== null && <p className="text-sm text-destructive">{problem}</p>}
         {results.length > 0 && (
-          <ul className="space-y-1 text-sm">
-            {results.map((each) => (
-              <li key={each.id} className={each.ok ? "" : "text-destructive"}>
-                {each.id}: {each.ok ? (each.already ? "already approved" : "approved") : (each.error ?? "failed")}
-              </li>
-            ))}
+          <ul className="space-y-1 text-sm" aria-label="Results">
+            {results.map((each) => {
+              const row = rows?.find((one) => one.id === each.id);
+              const state = each.rowState ?? (each.ok ? "approved" : "failed");
+              return (
+                <li key={each.id} className={each.ok ? "" : "text-destructive"}>
+                  {row ? `${row.agent} · ${row.action}${row.pr !== null ? ` PR #${row.pr}` : ""} · ${row.target}` : each.id}:{" "}
+                  <strong>{each.already ? "already approved" : state}</strong>
+                  {each.ok ? "" : ` — ${each.error ?? "failed"}`}
+                  {!each.ok && refused ? " (nothing was approved)" : ""}
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

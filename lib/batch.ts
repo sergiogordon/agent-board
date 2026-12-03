@@ -219,3 +219,23 @@ export function keepBound(current: Map<string, string>, live: { id: string; hash
   const hashes = new Map(live.map((each) => [each.id, each.hash]));
   return new Map([...current].filter(([id, hash]) => hashes.get(id) === hash));
 }
+
+/** What a plan says it will do, read from its words for display. Never used to decide what is granted. */
+export type PlanFacts = { action: string; pr: number | null; prUrl: string | null; branch: string | null; sha: string | null };
+
+/**
+ * The action (merge, deploy, push, open PR, update PR), PR number and link, branch and commit SHA a plan names, when it
+ * names them. Display only: the grant is still set by `defaultLevel` and `checkGrant`. A PR link is built only for a
+ * number written as `#123`, `PR 123` or a github.com pull URL (which names its own repository).
+ */
+export function planFacts(request: ApprovalRequest): PlanFacts {
+  const plan = request.plan;
+  const url = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/i.exec(plan);
+  const loose = /(?:\bPR\s*#?|#)(\d{1,6})\b/i.exec(plan);
+  const pr = url ? Number(url[2]) : loose ? Number(loose[1]) : null;
+  const repo = url ? url[1] : request.repo;
+  const branch = /\bbranch\s+`?([\w][\w./-]{0,120})`?/i.exec(plan)?.[1] ?? /`((?:claude|bundle|feat|fix|codex)\/[\w./-]+)`/.exec(plan)?.[1] ?? /\b((?:claude|bundle)\/[\w./-]+)/.exec(plan)?.[1] ?? null;
+  const sha = [...plan.replace(/https?:\/\/\S+/g, "").matchAll(/\b[0-9a-f]{7,40}\b/g)].map((each) => each[0]).find((each) => /\d/.test(each) && /[a-f]/.test(each)) ?? null;
+  const action = /\bmerg/i.test(plan) ? "merge" : /\bdeploy|\bpromot/i.test(plan) ? "deploy" : /\b(?:open|create|opening)\b[^.]{0,30}\b(?:PR|pull request)\b/i.test(plan) ? "open PR" : /\b(?:update|updating)\b[^.]{0,30}\b(?:PR|pull request)\b/i.test(plan) ? "update PR" : /\bpush/i.test(plan) ? "push" : "change";
+  return { action, pr, prUrl: pr && repo ? `https://github.com/${repo}/pull/${pr}` : null, branch, sha };
+}
