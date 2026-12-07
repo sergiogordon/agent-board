@@ -37,7 +37,7 @@ export function planFirst(plan: boolean | undefined, setting: string | undefined
   return plan ?? (setting ?? "").trim().toLowerCase() === "on";
 }
 
-type Seen = { id: string; text: string; by?: { actor: string }; labels?: Record<string, string> };
+type Seen = { id: string; text: string; re?: string; by?: { actor: string }; labels?: Record<string, string> };
 
 /** Tells whether an actor is one of the board's agents. Passed in, so this file needn't import the runner. */
 export type IsAgent = (actor: string) => boolean;
@@ -54,6 +54,11 @@ export function recipients(text: string, isAgent: IsAgent): string[] {
 /** Whether an answer hands the plan on: a qualified agent mention with "Step N" or "Fix round N". */
 export function handsOff(text: string, isAgent: IsAgent): boolean {
   return MARK.test(text) && recipients(text, isAgent).length > 0;
+}
+
+/** Whether an answer hands the plan on in a way the board will run: a handoff that names exactly one agent. */
+export function validHandoff(text: string, isAgent: IsAgent): boolean {
+  return MARK.test(text) && recipients(text, isAgent).length === 1;
 }
 
 /** Whether an answer is a plan. */
@@ -93,33 +98,43 @@ export function inPlan(thread: Seen[], asked: string, isAgent: IsAgent): boolean
 }
 
 /**
- * Whether the job is the owner's approval of a step of the plan: its asked message is the board's approval note, and
- * the last approval request before it came from an agent answer inside the plan with no handoff after it.
+ * Whether an approval request (an agent's answer asking, by its id) came from a job of the plan: the answer replies to
+ * a handoff of the plan, or to the approval of an earlier plan step, and no handoff has been made since it asked.
  */
-export function approvedStep(thread: Seen[], asked: string, isAgent: IsAgent, approved: boolean): boolean {
+function requestInPlan(thread: Seen[], request: string, isAgent: IsAgent): boolean {
   const plan = activePlan(thread);
+  const at = thread.findIndex((line) => line.id === request);
+  const line = thread[at];
+  if (plan < 0 || at < plan || !line?.by || !isAgent(line.by.actor) || !approvalLine(line.text) || !line.re) return false;
+  if (thread.slice(at + 1).some((later) => later.by && isAgent(later.by.actor) && handsOff(later.text, isAgent))) return false;
+  const source = thread.findIndex((each) => each.id === line.re);
+  if (source < plan || source >= at) return false;
+  if (inPlan(thread, line.re, isAgent)) return true;
+  // The step was itself resumed by an approval: the board's note replies to the earlier request.
+  const earlier = thread[source].re;
+  return Boolean(earlier) && earlier !== request && requestInPlan(thread.slice(0, source), earlier as string, isAgent);
+}
+
+/**
+ * Whether the job is the owner's approval of a step of the plan. `request` is the exact id of the approval request the
+ * owner decided (carried on the job, not guessed from the thread): it must be an answer of a plan job.
+ */
+export function approvedStep(thread: Seen[], asked: string, isAgent: IsAgent, approved: boolean, request?: string): boolean {
+  if (!approved || !request) return false;
   const at = thread.findIndex((line) => line.id === asked);
-  if (!approved || plan < 0 || at <= plan) return false;
-  let request = -1;
-  for (let each = at - 1; each >= plan; each -= 1) {
-    const line = thread[each];
-    if (line.by && isAgent(line.by.actor) && approvalLine(line.text)) {
-      request = each;
-      break;
-    }
-  }
-  if (request < 0) return false;
-  return !thread.slice(request + 1, at).some((line) => line.by && isAgent(line.by.actor) && handsOff(line.text, isAgent));
+  const asking = thread.findIndex((line) => line.id === request);
+  if (at < 0 || asking < 0 || at <= asking) return false;
+  return requestInPlan(thread, request, isAgent);
 }
 
 /**
  * Whether the job is part of the plan run that the request's task covers: the planner's own job on the flagged root,
  * a handoff of the plan, or the approved continuation of one. Any other job in the thread is its own ask.
  */
-export function partOfPlan(thread: Seen[], asked: string, isAgent: IsAgent, approved = false): boolean {
+export function partOfPlan(thread: Seen[], asked: string, isAgent: IsAgent, approved = false, request?: string): boolean {
   const root = thread[0];
   if (root && root.id === asked && flagged(root.text)) return true;
-  return inPlan(thread, asked, isAgent) || approvedStep(thread, asked, isAgent, approved);
+  return inPlan(thread, asked, isAgent) || approvedStep(thread, asked, isAgent, approved, request);
 }
 
 /** How many rounds of review fixes the thread has asked for since the plan. */
@@ -129,6 +144,21 @@ export function reviewRounds(thread: Seen[], isAgent: IsAgent): number {
 
 /** The most handoffs a plan may make in all, whatever they say: its steps, plus a fix and a re-review per round. */
 export const MAX_HANDOFFS = MAX_STEPS + 2 * MAX_REVIEW_ROUNDS;
+
+/** How many steps the active plan wrote (its numbered lines), at most MAX_STEPS. */
+function stepsOf(thread: Seen[]): number {
+  const plan = activePlan(thread);
+  const counted = plan < 0 ? 0 : (thread[plan].text.match(/^\s*\d+\.\s/gm) ?? []).length;
+  return counted > 0 ? Math.min(counted, MAX_STEPS) : MAX_STEPS;
+}
+
+/**
+ * The most handoffs this plan may make, from what was recorded and not from what the handoffs say: one per step of the
+ * plan, then a fix and a re-review for each of the allowed rounds. A fix handoff worded "Step N" still uses the budget.
+ */
+export function handoffLimit(thread: Seen[]): number {
+  return stepsOf(thread) + 2 * MAX_REVIEW_ROUNDS;
+}
 
 /**
  * Why a planned handoff must not run (and whether that ends the request's task), or null when it may (or when it isn't part of a plan). Held in code, not only
@@ -142,7 +172,7 @@ export function handoffProblem(thread: Seen[], asked: string, isAgent: IsAgent, 
   const tagged = line ? recipients(line.text, isAgent) : [];
   if (tagged.length !== 1 || !mine(tagged[0])) return { reason: "This handoff doesn't name exactly one agent, me, so I'm not running it. The step needs one owner.", final: false };
   if (all[all.length - 1]?.id !== asked) return { reason: "A newer step of this plan has been handed on since, so I'm not running this old one.", final: false };
-  if ((line && FIX.test(line.text) && reviewRounds(thread, isAgent) > MAX_REVIEW_ROUNDS) || all.length > MAX_HANDOFFS) {
+  if ((line && FIX.test(line.text) && reviewRounds(thread, isAgent) > MAX_REVIEW_ROUNDS) || all.length > Math.min(MAX_HANDOFFS, handoffLimit(thread))) {
     return { reason: `The plan has used its limit of handoffs (${MAX_REVIEW_ROUNDS} rounds of review fixes). I'm stopping here for the owner to decide what is left.`, final: true };
   }
   return null;
@@ -153,9 +183,12 @@ export function plannedRoot(root: { text: string } | undefined): boolean {
   return Boolean(root && flagged(root.text));
 }
 
-/** Whether an answer moves a plan along (the plan itself, or a step handed on): progress, not the request's result. */
+/**
+ * Whether an answer moves a plan along: a plan or a step that hands on to exactly one agent, which the board will run.
+ * A plan with no recipient, or two, starts no one, so it is the request's result, not progress.
+ */
 export function advances(note: string | null, answer: string | null, isAgent: IsAgent): boolean {
-  return !note && Boolean(answer) && !approvalLine(answer ?? "") && (isPlan(answer ?? "") || handsOff(answer ?? "", isAgent));
+  return !note && Boolean(answer) && !approvalLine(answer ?? "") && validHandoff(answer ?? "", isAgent);
 }
 
 /**
@@ -164,11 +197,11 @@ export function advances(note: string | null, answer: string | null, isAgent: Is
  */
 export function concludes(note: string | null, answer: string | null, isAgent: IsAgent): boolean {
   if (note || !answer) return true;
-  return !(isPlan(answer) || handsOff(answer, isAgent) || approvalLine(answer));
+  return !(validHandoff(answer, isAgent) || approvalLine(answer));
 }
 
 /** The prompt lines for the agent's part in a planned job, or "" when this job isn't part of one. `mention` writes each worker's full tag. */
-export function planNote(input: { agent: AgentKey; thread: Seen[]; asked: string; on?: AgentKey[]; isAgent?: IsAgent; approved?: boolean }, mention: Record<"claude" | "codex", string>): string {
+export function planNote(input: { agent: AgentKey; thread: Seen[]; asked: string; on?: AgentKey[]; isAgent?: IsAgent; approved?: boolean; request?: string }, mention: Record<"claude" | "codex", string>): string {
   const asked = input.thread.find((line) => line.id === input.asked);
   if (input.agent === PLANNER && asked && flagged(asked.text)) {
     const workers = (["claude", "codex"] as const).filter((key) => !input.on || input.on.includes(key));
@@ -180,7 +213,7 @@ export function planNote(input: { agent: AgentKey; thread: Seen[]; asked: string
   }
   if ((input.agent === "claude" || input.agent === "codex") && input.isAgent) {
     const handoff = inPlan(input.thread, input.asked, input.isAgent);
-    const resumed = !handoff && approvedStep(input.thread, input.asked, input.isAgent, Boolean(input.approved));
+    const resumed = !handoff && approvedStep(input.thread, input.asked, input.isAgent, Boolean(input.approved), input.request);
     if (!handoff && !resumed) return "";
     const other = input.agent === "claude" ? mention.codex : mention.claude;
     const start = resumed

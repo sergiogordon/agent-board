@@ -75,7 +75,7 @@ export async function POST(request: Request) {
     });
     // Loaded here because the job itself uses the board.
     const { startApproved } = await import("@/lib/agent-start");
-    const started = await startApproved({ agent: key, id: posted.id, thread: message.id, channel: message.channel, grant }, asked.id);
+    const started = await startApproved({ agent: key, id: posted.id, thread: message.id, channel: message.channel, grant, request: asked.id }, asked.id);
     if (!started) return fail(new Error("That request was already approved."), 409);
     await team.label(asked.id, { set: { approval: "given" } });
     return Response.json({ ok: true });

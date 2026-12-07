@@ -9,7 +9,7 @@ import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took, isAnyAgent, isAgent } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
-import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
+import { fromIntake, INTAKE_LABEL, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
 import { advances, concludes, handoffProblem, partOfPlan, plannedRoot } from "@/lib/planner";
 import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
@@ -46,7 +46,7 @@ function folder(input: Job) {
 
 async function lines(agent: Agent, id: string): Promise<Line[]> {
   const { message, replies } = await me(agent).thread(id);
-  return [message, ...replies].map((each) => ({ id: each.id, text: each.text, createdAt: each.createdAt, by: { actor: each.by.actor }, author: each.author, labels: each.labels }));
+  return [message, ...replies].map((each) => ({ id: each.id, text: each.text, createdAt: each.createdAt, by: { actor: each.by.actor }, author: each.author, labels: each.labels, re: (each as { re?: string }).re }));
 }
 
 /** The site's own Vercel identity, which AI Gateway accepts in place of a key. It lasts about an hour, so each job asks afresh. */
@@ -194,7 +194,7 @@ export async function claim(input: Job, closing = false): Promise<Proof | null> 
   if (planned) {
     const env = readEnv(process.env);
     const thread = await lines(agent, input.thread);
-    if (!partOfPlan(thread, input.id, (actor) => isAnyAgent(actor, env), Boolean(input.grant))) return null;
+    if (!partOfPlan(thread, input.id, (actor) => isAnyAgent(actor, env), Boolean(input.grant), input.request)) return null;
   }
   if (!ownTask(root, planned ? root?.id ?? "" : input.id, profile)) return null;
   const token = claimToken(process.env.BROKER_SECRET?.trim(), agent.key, input.thread, input.id);
@@ -313,7 +313,7 @@ export async function launch(input: Job, status: string, began: number, memory: 
   // GitHub sign-ins the owner once made inside this sandbox are removed: a job may only use what the firewall adds.
   await shell(sandbox, `rm -f ~/.config/gh/hosts.yml ~/.git-credentials; git config --global --get-regexp '^credential\\.' | cut -d' ' -f1 | sort -u | xargs -r -n1 git config --global --unset-all; true`);
 
-  const text = prompt({ agent, channel: input.channel, thread: await lines(agent, input.thread), asked: input.id, actors: await me(agent).actors(), env, access, grant, memory: memory ?? undefined });
+  const text = prompt({ agent, channel: input.channel, thread: await lines(agent, input.thread), asked: input.id, actors: await me(agent).actors(), env, access, grant, request: input.request, memory: memory ?? undefined });
   const run = `#!/bin/bash
 cat /proc/sys/kernel/random/boot_id > ${dir}/boot
 echo $$ > ${dir}/pid
@@ -434,7 +434,14 @@ export async function report(input: Job, note: string | null, answer: string | n
   // A planned request's plan, or a step handed on, is progress: the caller must not read it as the request being done.
   const env = readEnv(process.env);
   const isAny = (actor: string) => isAnyAgent(actor, env);
-  const progress = plannedRoot(thread[0]) && partOfPlan(thread, input.id, isAny, Boolean(input.grant)) && advances(note, answer, isAny);
+  const planned = plannedRoot(thread[0]);
+  const part = partOfPlan(thread, input.id, isAny, Boolean(input.grant), input.request);
+  // A follow-up in a planned thread that isn't part of the plan run, and wasn't posted by intake, isn't this request's report.
+  if (planned && !part && !thread.find((line) => line.id === input.id)?.labels?.[INTAKE_LABEL]) return;
+  // A handoff the board refused without ending the plan ran nothing, so it is progress too, never a result.
+  const refused = handoffProblem(thread, input.id, isAny, (actor) => isAgent(actor, agentOf(input), env));
+  const open = Boolean(note) && refused !== null && !refused.final && note === refused.reason;
+  const progress = planned && part && (advances(note, answer, isAny) || open);
   const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink, !progress);
   for (let attempt = 0; ; attempt += 1) {
     try {

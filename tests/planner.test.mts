@@ -137,18 +137,61 @@ test("an unrelated follow-up neither takes the plan role nor settles the planned
   assert.equal(partOfPlan(mid, "3", isAgent), true);
 });
 
-test("an approved step continues the plan, only while its request is the latest word", () => {
-  const ask1 = line("3", `${site}+claude`, "Ready.\n\nAPPROVAL NEEDED: repo=a/b — push");
-  const note = line("4", env.owner, "Approved **changes** access for claude");
+const re = (l: Line, to: string): Line => ({ ...l, re: to });
+
+test("an approved step continues the plan only when the exact request came from a plan job", () => {
+  const ask1 = re(line("3", `${site}+claude`, "Ready.\n\nAPPROVAL NEEDED: repo=a/b — push"), "2");
+  const note = re(line("4", env.owner, "Approved **changes** access for claude"), "3");
   const thread = [planLines[0], reply, ask1, note];
-  assert.equal(approvedStep(thread, "4", isAgent, true), true);
-  assert.equal(partOfPlan(thread, "4", isAgent, true), true);
-  assert.equal(approvedStep(thread, "4", isAgent, false), false); // no grant, no continuation
-  assert.match(prompt({ agent: AGENTS.claude, channel: "inbox", thread, asked: "4", actors, env, grant: { repo: "a/b" } as never }), /owner's approval of the change your step asked for/);
-  assert.equal(approvedStep([...thread.slice(0, 3), line("5", `${site}+codex`, `${T.codex} Step 3`), note], "4", isAgent, true), false); // the plan moved on
+  assert.equal(approvedStep(thread, "4", isAgent, true, "3"), true);
+  assert.equal(partOfPlan(thread, "4", isAgent, true, "3"), true);
+  assert.equal(approvedStep(thread, "4", isAgent, false, "3"), false); // no grant, no continuation
+  assert.equal(approvedStep(thread, "4", isAgent, true), false); // no request id, no guessing from the thread
+  assert.match(prompt({ agent: AGENTS.claude, channel: "inbox", thread, asked: "4", actors, env, grant: { repo: "a/b" } as never, request: "3" }), /owner's approval of the change your step asked for/);
+  assert.equal(approvedStep([...thread.slice(0, 3), line("5", `${site}+codex`, `${T.codex} Step 3`), note], "4", isAgent, true, "3"), false); // the plan moved on
   assert.equal(advances(null, `${PLAN_HEADING}\n${T.claude} Step 1`, isAgent), true); // reported as progress, not finished
   assert.equal(advances(null, `${T.codex} Step 2\nAPPROVAL NEEDED: repo=a/b — push`, isAgent), false);
   assert.equal(advances(null, "All sound.", isAgent), false);
+});
+
+test("an unrelated job's own approval does not join the plan or settle its task", () => {
+  const followUp = line("3", env.owner, `${T.codex} also fix the footer`);
+  const theirs = re(line("4", `${site}+codex`, "Done.\n\nAPPROVAL NEEDED: repo=a/b — push"), "3");
+  const note = re(line("5", env.owner, "Approved **changes** access for codex"), "4");
+  const thread = [planLines[0], reply, followUp, theirs, note];
+  assert.equal(approvedStep(thread, "5", isAgent, true, "4"), false);
+  assert.equal(partOfPlan(thread, "5", isAgent, true, "4"), false);
+  assert.doesNotMatch(prompt({ agent: AGENTS.codex, channel: "inbox", thread, asked: "5", actors, env, grant: { repo: "a/b" } as never, request: "4" }), /owner's approval of the change your step asked for/);
+  // a step resumed by approval that asks again is still the plan's
+  const first = re(line("3", `${site}+claude`, "Ready.\n\nAPPROVAL NEEDED: repo=a/b — push"), "2");
+  const n1 = re(line("4", env.owner, "Approved **changes**"), "3");
+  const again = re(line("5", `${site}+claude`, "More.\n\nAPPROVAL NEEDED: repo=a/b — open PR"), "4");
+  const n2 = re(line("6", env.owner, "Approved **changes**"), "5");
+  assert.equal(approvedStep([planLines[0], reply, first, n1, again, n2], "6", isAgent, true, "5"), true);
+});
+
+test("a plan that tags no one or two is a result, not progress, and the board refuses the two", () => {
+  assert.equal(advances(null, `${PLAN_HEADING}\n1. [claude] x`, isAgent), false);
+  assert.equal(concludes(null, `${PLAN_HEADING}\n1. [claude] x`, isAgent), true); // nothing starts, so the task must end
+  assert.equal(advances(null, `${PLAN_HEADING}\n${T.claude} ${T.codex} Step 1`, isAgent), false);
+  assert.equal(concludes(null, `${PLAN_HEADING}\n${T.claude} ${T.codex} Step 1`, isAgent), true);
+  assert.equal(concludes(null, `${PLAN_HEADING}\n${T.claude} Step 1`, isAgent), false);
+  assert.equal(concludes(null, `Ready.\nAPPROVAL NEEDED: repo=a/b — push`, isAgent), false);
+  const two = [planLines[0], line("2", gem, `${PLAN_HEADING}\n1. [claude] x\n${T.claude} ${T.codex} Step 1`, { gemini: "result" })];
+  for (const who of ["claude", "codex"]) {
+    const problem = handoffProblem(two, "2", isAgent, (actor) => actor === `${site}+${who}`);
+    assert.ok(problem && problem.final === false); // both are refused, and neither is reported as finished
+  }
+});
+
+test("the review limit is counted from recorded handoffs, even when a fix is worded as a step", () => {
+  // two plan steps: 2 handoffs, then a fix and a re-review for each of 3 rounds = 8 in all; the 9th is refused
+  const thread = [planLines[0], reply];
+  for (let n = 0; n < 7; n += 1) thread.push(handoff(`h${n}`, n % 2 ? "codex" : "claude", `${n % 2 ? T.claude : T.codex} Step ${n + 2}`));
+  assert.equal(handoffProblem(thread, "h6", isAgent, () => true), null); // the 8th is still within the budget
+  thread.push(handoff("h7", "codex", `${T.claude} Step 10`));
+  const problem = handoffProblem(thread, "h7", isAgent, () => true);
+  assert.ok(problem && problem.final === true && /limit/.test(problem.reason));
 });
 
 test("the total number of handoffs is capped in code, whatever the text says", () => {

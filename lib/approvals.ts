@@ -79,7 +79,7 @@ export function boardStore(asked: { id: string }, root: { id: string; channel: s
     start: async (grant, noteId) => {
       // Loaded here because the job itself uses the board.
       const { startApproved } = await import("@/lib/agent-start");
-      return startApproved({ agent, id: noteId, thread: root.id, channel: root.channel, grant }, asked.id);
+      return startApproved({ agent, id: noteId, thread: root.id, channel: root.channel, grant, request: asked.id }, asked.id);
     },
     lookup,
   };

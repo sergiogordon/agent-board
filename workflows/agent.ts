@@ -5,7 +5,7 @@ import * as job from "@/lib/agent-job";
 import { type Kept, type Proof, renewDue } from "@/lib/tasks";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
-export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
+export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant; request?: string };
 
 /** One tag of an agent: queue, run in its sandbox, post the answer, stop the sandbox. */
 export async function agentJob(input: Job) {
