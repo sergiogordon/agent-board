@@ -6,10 +6,11 @@ import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
 import { signTicket } from "@/lib/broker";
 import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
-import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
+import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took, isAnyAgent } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
 import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
+import { handoffProblem, plannedRoot } from "@/lib/planner";
 import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
 import { notion } from "@/lib/notion";
@@ -180,10 +181,15 @@ export async function begin(input: Job): Promise<{ status: string | null; reason
  * later tags never claim. Null when there is none to claim; the job runs the same. The token is derived from
  * the job, so a replay of this step gets the claim the board already made rather than losing its proof.
  */
-export async function claim(input: Job): Promise<Proof | null> {
+export async function claim(input: Job, closing = false): Promise<Proof | null> {
   const agent = agentOf(input);
   const root = await me(agent).thread(input.thread).then((read) => read.message).catch(() => undefined);
-  if (!ownTask(root, input.id, intakeProfile(process.env.INTAKE_PROFILE, siteProfile()))) return null;
+  const profile = intakeProfile(process.env.INTAKE_PROFILE, siteProfile());
+  // A planned request is one task across the plan's steps. No step holds it while it runs; the job that ends the plan
+  // takes it at its end (`closing`), so a plan handed on is never reported as the request being done.
+  const planned = plannedRoot(root);
+  if (planned && !closing) return null;
+  if (!ownTask(root, planned ? root?.id ?? "" : input.id, profile)) return null;
   const token = claimToken(process.env.BROKER_SECRET?.trim(), agent.key, input.thread, input.id);
   return claimTask((signal) => me(agent).tasks.claim(input.thread, { lease: LEASE_SECONDS, token, signal }));
 }
@@ -262,7 +268,7 @@ export async function remember(input: Job, answer: string): Promise<void> {
   }
 }
 
-export async function launch(input: Job, status: string, began: number, memory: { notes: string } | null = null): Promise<{ ok: true } | { ok: false; reason: string }> {
+export async function launch(input: Job, status: string, began: number, memory: { notes: string } | null = null): Promise<{ ok: true } | { ok: false; reason: string; final?: boolean }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
   if (agent.gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
@@ -271,6 +277,9 @@ export async function launch(input: Job, status: string, began: number, memory: 
     if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
     if (!/^sk-ant-oat01-[\w-]{40,}$/.test(token)) return { ok: false, reason: "My Claude sign-in on the site doesn't look right: it should start with sk-ant-oat01- and be one unbroken line. Add it again, then tag me." };
   }
+  // A planned handoff that is stale, or past the review limit, is refused here, whatever the agent's prompt says.
+  const refused = handoffProblem(await lines(agent, input.thread), input.id, (actor) => isAnyAgent(actor, env));
+  if (refused) return { ok: false, reason: refused.reason, final: refused.final };
   const sandbox = await open(agent);
   const dir = folder(input);
   const work = `${HOME}/work/${slug(input.thread)}`;

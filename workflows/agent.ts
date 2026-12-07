@@ -2,6 +2,7 @@ import { createHook, sleep } from "workflow";
 import { type AgentKey, LIMITS } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import * as job from "@/lib/agent-job";
+import { concludes } from "@/lib/planner";
 import { type Kept, type Proof, renewDue } from "@/lib/tasks";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
@@ -18,8 +19,8 @@ export async function agentJob(input: Job) {
   let proof: Proof | null = null;
   let settled = false;
   // Every exit settles the job's own task: it claims it then, if it hasn't yet, and gives it its end.
-  const closeTask = async () => {
-    const held = proof ?? (settled ? null : await claim(input));
+  const closeTask = async (final = true) => {
+    const held = proof ?? (settled ? null : await claim(input, final));
     settled = true;
     proof = null;
     return held;
@@ -51,7 +52,7 @@ export async function agentJob(input: Job) {
       proof = await claim(input);
       let claimedAt = Date.now();
       if (!launched.ok) {
-        await end(input, status, launched.reason, null, undefined, await closeTask());
+        await end(input, status, launched.reason, null, undefined, await closeTask(launched.final ?? true));
         return { outcome: "not started" };
       }
       await note(input, status, memory.failed ? 'On it, without shared memory: Notion couldn\'t be read. Reply "stop" to end this.' : 'On it. Reply "stop" to end this.');
@@ -81,7 +82,8 @@ export async function agentJob(input: Job) {
       }
       const answer = await collect(input, state, stopped);
       // The task is settled once: a later failure in this run must not write a second terminal state.
-      await end(input, status, answer.note, answer.text, answer.full, await closeTask());
+      // A plan handed on, or a step handed to the next worker, leaves a planned request's task open for the step that ends it.
+      await end(input, status, answer.note, answer.text, answer.full, await closeTask(concludes(answer.note, answer.text)));
       if (answer.text) await remember(input, answer.text);
       return { outcome: answer.note ?? "answered" };
     } finally {
@@ -106,9 +108,9 @@ async function begin(input: Job) {
 }
 
 /** Never fails the job: no task, or one someone else holds, just means the Tasks tab doesn't show it. */
-async function claim(input: Job): Promise<Proof | null> {
+async function claim(input: Job, closing = false): Promise<Proof | null> {
   "use step";
-  return job.claim(input);
+  return job.claim(input, closing);
 }
 
 async function renew(input: Job, proof: Proof): Promise<Kept> {
