@@ -6,11 +6,11 @@ import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
 import { signTicket } from "@/lib/broker";
 import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
-import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took, isAnyAgent } from "@/lib/agents";
+import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took, isAnyAgent, isAgent } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
 import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
-import { handoffProblem, plannedRoot } from "@/lib/planner";
+import { advances, concludes, handoffProblem, partOfPlan, plannedRoot } from "@/lib/planner";
 import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
 import { notion } from "@/lib/notion";
@@ -189,6 +189,13 @@ export async function claim(input: Job, closing = false): Promise<Proof | null> 
   // takes it at its end (`closing`), so a plan handed on is never reported as the request being done.
   const planned = plannedRoot(root);
   if (planned && !closing) return null;
+  // Only a job of this plan run settles it: the planner's own job, a handoff, or an approved step. A follow-up
+  // someone else asks in the thread is its own ask and leaves the planned task alone.
+  if (planned) {
+    const env = readEnv(process.env);
+    const thread = await lines(agent, input.thread);
+    if (!partOfPlan(thread, input.id, (actor) => isAnyAgent(actor, env), Boolean(input.grant))) return null;
+  }
   if (!ownTask(root, planned ? root?.id ?? "" : input.id, profile)) return null;
   const token = claimToken(process.env.BROKER_SECRET?.trim(), agent.key, input.thread, input.id);
   return claimTask((signal) => me(agent).tasks.claim(input.thread, { lease: LEASE_SECONDS, token, signal }));
@@ -278,7 +285,7 @@ export async function launch(input: Job, status: string, began: number, memory: 
     if (!/^sk-ant-oat01-[\w-]{40,}$/.test(token)) return { ok: false, reason: "My Claude sign-in on the site doesn't look right: it should start with sk-ant-oat01- and be one unbroken line. Add it again, then tag me." };
   }
   // A planned handoff that is stale, or past the review limit, is refused here, whatever the agent's prompt says.
-  const refused = handoffProblem(await lines(agent, input.thread), input.id, (actor) => isAnyAgent(actor, env));
+  const refused = handoffProblem(await lines(agent, input.thread), input.id, (actor) => isAnyAgent(actor, env), (actor) => isAgent(actor, agent, env));
   if (refused) return { ok: false, reason: refused.reason, final: refused.final };
   const sandbox = await open(agent);
   const dir = folder(input);
@@ -424,7 +431,11 @@ export async function report(input: Job, note: string | null, answer: string | n
   const caller = fromIntake(thread[0], thread.find((line) => line.id === input.id));
   if (!caller) return;
   const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id };
-  const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink);
+  // A planned request's plan, or a step handed on, is progress: the caller must not read it as the request being done.
+  const env = readEnv(process.env);
+  const isAny = (actor: string) => isAnyAgent(actor, env);
+  const progress = plannedRoot(thread[0]) && partOfPlan(thread, input.id, isAny, Boolean(input.grant)) && advances(note, answer, isAny);
+  const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink, !progress);
   for (let attempt = 0; ; attempt += 1) {
     try {
       await send(hook, reportDelivery(job), body, caller);
@@ -434,6 +445,12 @@ export async function report(input: Job, note: string | null, answer: string | n
       await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
     }
   }
+}
+
+/** Whether a job's answer ends its request's task (see `concludes`): a plan or step handed on, or an approval wait, doesn't. */
+export function ends(note: string | null, answer: string | null): boolean {
+  const env = readEnv(process.env);
+  return concludes(note, answer, (actor) => isAnyAgent(actor, env));
 }
 
 export async function shutDown(input: Job) {

@@ -186,7 +186,8 @@ export type ApprovalDetails = ApprovalRequest & {
 };
 
 export type IntakeReport = {
-  event: "job.finished";
+  /** "job.progress" for a planned request's plan or a step handed on: the request is not done yet. */
+  event: "job.finished" | "job.progress";
   /** "answered" when the agent posted an answer; otherwise "not answered", and `note` says why. */
   outcome: "answered" | "not answered";
   agent: AgentKey;
@@ -211,10 +212,11 @@ export function intakeReport(
   now = new Date(),
   answerId: string | null = null,
   link: (request: ApprovalRequest & { id: string; thread: string; expiresAt: string }) => string | null = () => null,
+  final = true,
 ): IntakeReport {
   const request = answer ? approvalRequest(answer) : null;
   return {
-    event: "job.finished",
+    event: final ? "job.finished" : "job.progress",
     outcome: answer ? "answered" : "not answered",
     agent: job.agent,
     thread: job.thread,
