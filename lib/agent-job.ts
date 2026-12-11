@@ -9,7 +9,7 @@ import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
 import { type Agent, AGENTS, type AgentKey, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
-import { handoffId, planHandoff } from "@/lib/handoff";
+import { HANDOFF_FOR, planHandoff } from "@/lib/handoff";
 import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
 import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
@@ -417,23 +417,27 @@ export async function handoff(input: Job, answerId: string | null, answer: strin
   try {
     const agent = agentOf(input);
     const profile = intakeProfile(process.env.INTAKE_PROFILE, siteProfile());
-    const plan = planHandoff({ answer, answerId, from: input.agent, env: readEnv(process.env), thread: await lines(agent, input.thread).catch(() => null), profile, posted: clip(answer) });
+    const plan = planHandoff({ answer, answerId, from: input.agent, env: readEnv(process.env), thread: await lines(agent, input.thread).catch(() => null), threadId: input.thread, profile, posted: clip(answer) });
     if (plan.jobs.length === 0 && plan.notes.length === 0) return [];
     // The board's own voice, not the agent's: the agent's profile would read as its answer.
     const writer = hub.as(profile ?? siteProfile());
-    // Only a job that was posted counts as a follow-up: the report must not claim one that never started.
-    const started = new Set<string>();
+    // A follow-up counts only once its job message is confirmed on the board under this answer. The board keeps the first
+    // post with an id, so an answer that lost the hop slot to a concurrent one finds the other's message there instead.
+    let accepted = false;
     for (const each of plan.jobs) {
       try {
         await writer.reply(input.thread, each);
-        started.add(each.id);
+        const seen = (await lines(agent, input.thread)).find((line) => line.id === each.id);
+        accepted = seen?.labels?.[HANDOFF_FOR] === answerId;
+        if (!accepted) console.error("A handoff job lost its slot to another handoff and was not started.");
       } catch (error) {
         console.error("A handoff job couldn't be posted:", error instanceof Error ? error.message : "unknown error");
       }
     }
-    // The jobs are out, so the report says so even if the notice can't be posted.
-    await Promise.all(plan.notes.map((each) => writer.reply(input.thread, each))).catch((error) => console.error("The handoff note couldn't be posted:", error instanceof Error ? error.message : "unknown error"));
-    return plan.followUp.filter((each) => started.has(handoffId(answerId, each)));
+    // A note that says a job is running is posted only if one was accepted. The jobs are out, so the report says so even if the note fails.
+    const notes = plan.notes.filter((each) => !each.claims || accepted);
+    await Promise.all(notes.map((each) => writer.reply(input.thread, each))).catch((error) => console.error("The handoff note couldn't be posted:", error instanceof Error ? error.message : "unknown error"));
+    return accepted ? plan.followUp : [];
   } catch (error) {
     console.error("The handoff couldn't be made:", error instanceof Error ? error.message : "unknown error");
     return [];

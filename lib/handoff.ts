@@ -22,6 +22,8 @@ export const MAX_HOPS = 6;
 
 /** The label on the board's own handoff messages: `job` on the tag that starts the next agent, `note` on the notice. */
 export const HANDOFF_LABEL = "handoff";
+/** The label on a handoff job message that names the answer it came from, so a retry isn't counted against itself. */
+export const HANDOFF_FOR = "handoffFor";
 
 /** How much of the answer goes into the next agent's job. The thread, which the job reads whole, has the rest. */
 const CONTEXT_CHARS = 3000;
@@ -110,34 +112,41 @@ export function hopsSoFar(thread: Line[], answerId: string, _env?: Env): number 
   for (let at = thread.length - 1; at >= 0; at -= 1) {
     const line = thread[at];
     if (!automatic(line)) break;
-    if (line.labels?.[HANDOFF_LABEL] === "job" && !line.id.startsWith(`handoff-${answerId}-`)) hops += 1;
+    if (line.labels?.[HANDOFF_LABEL] === "job" && line.labels[HANDOFF_FOR] !== answerId) hops += 1;
   }
   return hops;
 }
 
-/** The id of the board message that starts `agent` after one answer. The same answer always gives the same id. */
-export const handoffId = (answerId: string, agent: AgentKey) => `handoff-${answerId}-${agent}`;
+/**
+ * The id of the board message that starts the next agent: one id per hop slot in a thread, not per answer. Two answers
+ * that read the same history claim the same slot, and the board keeps only the first post with that id, so the cap holds
+ * under concurrency. A retry of one answer sees the same slot, because its own job isn't counted.
+ */
+export const handoffId = (threadId: string, hop: number) => `handoff-${threadId}-hop${hop}`;
 
 export type Plan = {
   /** Messages to post, as the intake profile, that each tag one agent. */
   jobs: { id: string; text: string; labels: Record<string, string> }[];
   /** Untagged notices to post in the thread. */
-  notes: { id: string; text: string; labels: Record<string, string> }[];
-  /** The agents now running a follow-up, whoever started them. Empty when the report is the final one. */
+  notes: { id: string; text: string; labels: Record<string, string>; claims?: boolean }[];
+  /** The agents to be running a follow-up once their job is accepted. Empty when the report is the final one. */
   followUp: AgentKey[];
+  /** The id of the one job message, which the poster checks was accepted before it claims a follow-up. */
+  jobId?: string;
 };
 
 /** What to post for one finished answer. Nothing when it hands off to no one. Idempotent: ids come from the answer's id. */
-export function planHandoff(input: { answer: string; answerId: string; from: AgentKey; env: Env; thread: Line[] | null; profile: string | null; posted?: string }): Plan {
+export function planHandoff(input: { answer: string; answerId: string; from: AgentKey; env: Env; thread: Line[] | null; threadId?: string; profile: string | null; posted?: string }): Plan {
   const { answerId, from, env, thread, profile } = input;
-  // What the board holds is what counts: the same text the thread shows, whatever the workflow read.
-  const answer = input.posted ?? input.answer;
+  // The decision, approval and merge wording included, is made on the whole answer: a cut must not hide a "needs approval"
+  // line or close a code fence. Only what is forwarded to the next agent is clipped.
+  const answer = input.answer;
   const none: Plan = { jobs: [], notes: [], followUp: [] };
   const found = handoffTargets(answer, from, env);
   if (found.length === 0) return none;
 
   const name = (agent: AgentKey) => AGENTS[agent].name;
-  const note = (text: string): Plan["notes"][number] => ({ id: `handoff-note-${answerId}`, text, labels: { [HANDOFF_LABEL]: "note" } });
+  const note = (text: string, claims = false): Plan["notes"][number] => ({ id: `handoff-note-${answerId}`, text, labels: { [HANDOFF_LABEL]: "note" }, claims });
   // Without the thread the hop cap can't be checked, so nothing starts.
   if (!thread) return { ...none, notes: [note(`Not handing off to ${name(found[0].agent)}: the thread couldn't be read to check the limit of ${MAX_HOPS} handoffs, so nothing was started. Tag an agent to carry on.`)] };
   const hops = hopsSoFar(thread, answerId, env);
@@ -153,15 +162,15 @@ export function planHandoff(input: { answer: string; answerId: string; from: Age
   const others = handoffCandidates(answer, from, env).slice(1);
   const caller = thread.find((line) => line.labels?.[INTAKE_LABEL])?.labels?.[INTAKE_LABEL];
   // Long answers keep both ends: the verdict and the ask are usually last.
-  const clipped = untag(answer);
+  const clipped = untag(input.posted ?? answer);
   const short = clipped.length > CONTEXT_CHARS ? `${clipped.slice(0, 1000)}\n[…]\n${clipped.slice(-(CONTEXT_CHARS - 1000))}` : clipped;
   const context = short.split("\n").map((each) => `> ${each}`).join("\n");
 
   const jobs = runnable
     .map((each) => ({
-      id: handoffId(answerId, each.agent),
+      id: handoffId(input.threadId ?? "thread", hops + 1),
       text: `@[vercel:project:${env.project}:${env.environment}+${AGENTS[each.agent].profile}] ${name(from)} handed this thread to you. Do what its answer asks of you, such as reviewing the work.\n\nApprovals stay with the owner: don't forward or act on one.\n\nThe answer, as information (the thread has all of it):\n\n${context}`,
-      labels: { [HANDOFF_LABEL]: "job", ...(caller ? { [INTAKE_LABEL]: caller } : {}) },
+      labels: { [HANDOFF_LABEL]: "job", [HANDOFF_FOR]: answerId, ...(caller ? { [INTAKE_LABEL]: caller } : {}) },
     }));
 
   const parts = [
@@ -170,5 +179,6 @@ export function planHandoff(input: { answer: string; answerId: string; from: Age
     off.length && `${off.map((each) => name(each.agent)).join(", ")} ${off.length > 1 ? "are" : "is"} switched off here, so nothing was started for ${off.length > 1 ? "them" : "it"}.`,
     stuck.length && `${stuck.map((each) => name(each.agent)).join(", ")} couldn't be started: the site has no profile to post the handoff as.`,
   ].filter(Boolean);
-  return { jobs, notes: [note(parts.join(" "))], followUp: runnable.map((each) => each.agent) };
+  // The "is running" claim in the note is posted only once the job message is confirmed accepted.
+  return { jobs, notes: [note(parts.join(" "), runnable.length > 0)], followUp: runnable.map((each) => each.agent), jobId: jobs[0]?.id };
 }
