@@ -1,6 +1,5 @@
 import { board } from "@vercel/board";
 import { AGENTS, isAgent, KEYS, readEnv, shouldRun } from "@/lib/agents";
-import { watcherStarts } from "@/lib/handoff";
 import { readHooks, wake } from "@/lib/wake";
 
 // Server only. On Vercel the handle acts as this project (OIDC, no secrets);
@@ -16,13 +15,9 @@ const base = board({
         const env = readEnv(process.env);
         let agents = shouldRun(event.message, env);
         const from = KEYS.find((key) => isAgent(event.message!.by.actor, AGENTS[key], env));
-        if (agents.length > 0 && from) {
-          // An agent's own tag starts the next agent only on the handoff rules (lib/handoff.ts): one agent, never with an
-          // approval request, and not past the hop cap. A thread that can't be read starts nothing: the cap can't be checked.
-          const thread = await handle.thread(event.message.re ?? event.message.id).catch(() => null);
-          const lines = thread ? [thread.message, ...thread.replies].map((each) => ({ id: each.id, text: each.text, createdAt: each.createdAt, by: { actor: each.by.actor }, author: each.author, labels: each.labels })) : null;
-          agents = watcherStarts(event.message, from, agents, env, lines);
-        }
+        // An agent's own tag starts nothing here: the job that wrote it decides after posting its answer (lib/handoff.ts),
+        // so one decision is made, on the posted text, with the approval rules and the hop cap.
+        if (from) agents = [];
         if (agents.length > 0) {
           // Loaded here because the job itself uses this file.
           const { startAgent } = await import("@/lib/agent-start");

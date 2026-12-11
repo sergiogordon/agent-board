@@ -9,7 +9,7 @@ import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
 import { type Agent, AGENTS, type AgentKey, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
-import { planHandoff } from "@/lib/handoff";
+import { handoffId, planHandoff } from "@/lib/handoff";
 import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
 import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
@@ -421,10 +421,19 @@ export async function handoff(input: Job, answerId: string | null, answer: strin
     if (plan.jobs.length === 0 && plan.notes.length === 0) return [];
     // The board's own voice, not the agent's: the agent's profile would read as its answer.
     const writer = hub.as(profile ?? siteProfile());
-    for (const each of plan.jobs) await writer.reply(input.thread, each);
+    // Only a job that was posted counts as a follow-up: the report must not claim one that never started.
+    const started = new Set<string>();
+    for (const each of plan.jobs) {
+      try {
+        await writer.reply(input.thread, each);
+        started.add(each.id);
+      } catch (error) {
+        console.error("A handoff job couldn't be posted:", error instanceof Error ? error.message : "unknown error");
+      }
+    }
     // The jobs are out, so the report says so even if the notice can't be posted.
     await Promise.all(plan.notes.map((each) => writer.reply(input.thread, each))).catch((error) => console.error("The handoff note couldn't be posted:", error instanceof Error ? error.message : "unknown error"));
-    return plan.followUp;
+    return plan.followUp.filter((each) => started.has(handoffId(answerId, each)));
   } catch (error) {
     console.error("The handoff couldn't be made:", error instanceof Error ? error.message : "unknown error");
     return [];
