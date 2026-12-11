@@ -62,16 +62,24 @@ function lineAt(text: string, at: number): string {
   return text.slice(start, end === -1 ? undefined : end);
 }
 
-/** The agents an answer hands off to, other than the one that wrote it. None for an answer that asks for approval. */
-export function handoffTargets(answer: string, from: AgentKey, env: Env): Target[] {
+/** Words that mean an approval, or a merge or deploy that needs one, anywhere in an answer. */
+const APPROVING = /approv|\bmerge[ -]ok\b|\bok\s+to\s+(?:merge|deploy)\b|\bsergio(?:'s|’s)?\s+ok\b|\bthe\s+owner(?:'s|’s)?\s+ok\b/i;
+/** A handoff that asks the target to merge, deploy or ship. Merges and deploys stay with the owner. */
+const RELEASING = /\b(?:merg(?:e|es|ed|ing)|deploy\w*|ship(?:ping)?|release|promote|go\s+live)\b/i;
+
+/** Every agent an answer names as a handoff, other than the one that wrote it, in the order the answer names them. None for an answer that talks of approval. */
+export function handoffCandidates(answer: string, from: AgentKey, env: Env): (Target & { at: number })[] {
   if (approvalLine(answer) || /APPROVAL\s+NEEDED/i.test(answer)) return [];
   const text = prose(answer);
-  const found = new Map<AgentKey, Target["via"]>();
+  // Approval wording anywhere in the answer, not only on the handoff's line, keeps the whole answer from being forwarded.
+  if (APPROVING.test(text)) return [];
+  const all: (Target & { at: number })[] = [];
   const add = (agent: string, via: Target["via"], at: number) => {
     const key = agent.toLowerCase() as AgentKey;
-    if (!(KEYS as string[]).includes(key) || key === from || found.has(key)) return;
-    if (/approv/i.test(lineAt(text, at))) return;
-    found.set(key, via);
+    if (!(KEYS as string[]).includes(key) || key === from) return;
+    const line = lineAt(text, at).replace(/\b(?:do\s+not|don't|not|never|no|without)\s+(?:\w+\s+)?(?:merg|deploy|ship|releas)\w*/gi, "");
+    if (RELEASING.test(line)) return;
+    all.push({ agent: key, via, board: via !== "mention", at });
   };
   for (const id of mentioned(text)) {
     const key = KEYS.find((each) => isAgent(id, AGENTS[each], env));
@@ -80,7 +88,21 @@ export function handoffTargets(answer: string, from: AgentKey, env: Env): Target
   for (const [pattern, via] of [[HANDLE, "handle"], [PHRASE, "phrase"]] as const) {
     for (const match of text.matchAll(pattern)) if (!negated(text, match.index)) add(match[1], via, match.index);
   }
-  return [...found].map(([agent, via]) => ({ agent, via, board: via !== "mention" }));
+  const seen = new Set<AgentKey>();
+  return all.sort((a, b) => a.at - b.at).filter((each) => !seen.has(each.agent) && Boolean(seen.add(each.agent)));
+}
+
+/**
+ * The one agent an answer hands off to: the first it names. At most one automatic job comes from an answer.
+ * `posted` is the copy on the board, which the watcher reads and may be shorter than the whole answer: a full mention
+ * the watcher can't see is one the board has to start itself.
+ */
+export function handoffTargets(answer: string, from: AgentKey, env: Env, posted: string = answer): Target[] {
+  const first = handoffCandidates(answer, from, env)[0];
+  if (!first) return [];
+  const seen = posted === answer ? first : handoffCandidates(posted, from, env)[0];
+  const watched = first.via === "mention" && seen?.agent === first.agent && seen.via === "mention";
+  return [{ agent: first.agent, via: first.via, board: !watched }];
 }
 
 /** Whether a thread line is an agent's own: its status, its answer, or a board handoff message. */
@@ -89,17 +111,30 @@ function automatic(line: Line): boolean {
 }
 
 /**
- * How many times work has passed between agents in this thread since a person last spoke: the answers before this
- * one, back to the last line that isn't an agent's or the board's. Counts a handoff however it was started.
+ * How many times work has passed between agents in this thread since a person last spoke: the earlier answers in that
+ * stretch that handed off to another agent. Answers that handed nothing off don't count.
  */
-export function hopsSoFar(thread: Line[], answerId: string): number {
+export function hopsSoFar(thread: Line[], answerId: string, env: Env): number {
   let hops = 0;
   for (let at = thread.length - 1; at >= 0; at -= 1) {
     const line = thread[at];
     if (!automatic(line)) break;
-    if (line.id !== answerId && KEYS.some((key) => line.labels?.[key] === "result")) hops += 1;
+    const key = KEYS.find((each) => line.labels?.[each] === "result");
+    if (key && line.id !== answerId && handoffCandidates(line.text, key, env).length > 0) hops += 1;
   }
   return hops;
+}
+
+/**
+ * Which agents the watcher starts for a message an agent posted that tags agents (`tagged`, from shouldRun). `thread`
+ * is null when it couldn't be read: then nothing starts, since the hop cap can't be checked. Pure, so a message the
+ * board delivers twice gives the same answer both times (the start itself is once per message, see startAgent).
+ */
+export function watcherStarts(message: { id: string; text: string }, from: AgentKey, tagged: AgentKey[], env: Env, thread: Line[] | null): AgentKey[] {
+  const allowed = handoffTargets(message.text, from, env).map((each) => each.agent);
+  const agents = tagged.filter((key) => allowed.includes(key));
+  if (agents.length === 0 || !thread) return [];
+  return hopsSoFar(thread, message.id, env) >= MAX_HOPS ? [] : agents;
 }
 
 /** The id of the board message that starts `agent` after one answer. The same answer always gives the same id. */
@@ -115,24 +150,27 @@ export type Plan = {
 };
 
 /** What to post for one finished answer. Nothing when it hands off to no one. Idempotent: ids come from the answer's id. */
-export function planHandoff(input: { answer: string; answerId: string; from: AgentKey; env: Env; thread: Line[]; profile: string | null }): Plan {
-  const { answer, answerId, from, env, thread, profile } = input;
+export function planHandoff(input: { answer: string; answerId: string; from: AgentKey; env: Env; thread: Line[] | null; profile: string | null; posted?: string }): Plan {
+  const { answer, answerId, from, env, thread, profile, posted } = input;
   const none: Plan = { jobs: [], notes: [], followUp: [] };
-  const found = handoffTargets(answer, from, env);
+  const found = handoffTargets(answer, from, env, posted);
   if (found.length === 0) return none;
 
   const name = (agent: AgentKey) => AGENTS[agent].name;
   const note = (text: string): Plan["notes"][number] => ({ id: `handoff-note-${answerId}`, text, labels: { [HANDOFF_LABEL]: "note" } });
-  const hops = hopsSoFar(thread, answerId);
+  // Without the thread the hop cap can't be checked, so nothing starts.
+  if (!thread) return { ...none, notes: [note(`Not handing off to ${name(found[0].agent)}: the thread couldn't be read to check the limit of ${MAX_HOPS} handoffs, so nothing was started. Tag an agent to carry on.`)] };
+  const hops = hopsSoFar(thread, answerId, env);
   if (hops >= MAX_HOPS) {
     const who = found.map((each) => name(each.agent)).join(", ");
-    return { ...none, notes: [note(`Not handing off to ${who}: work has passed between agents ${hops} times in this thread without a person weighing in, which is the limit (${MAX_HOPS}). Tag an agent to carry on.`)] };
+    return { ...none, notes: [note(`Not handing off to ${who}: work has been handed between agents ${hops} times in this thread without a person weighing in, which is the limit (${MAX_HOPS}). Tag an agent to carry on.`)] };
   }
 
   const on = found.filter((each) => env.on.includes(each.agent));
   const off = found.filter((each) => !env.on.includes(each.agent));
   const runnable = on.filter((each) => !each.board || profile);
   const stuck = on.filter((each) => !runnable.includes(each));
+  const others = handoffCandidates(answer, from, env).slice(1);
   const caller = thread.find((line) => line.labels?.[INTAKE_LABEL])?.labels?.[INTAKE_LABEL];
   // Long answers keep both ends: the verdict and the ask are usually last.
   const clipped = untag(answer);
@@ -149,6 +187,7 @@ export function planHandoff(input: { answer: string; answerId: string; from: Age
 
   const parts = [
     runnable.length && `${name(from)} handed this thread to ${runnable.map((each) => name(each.agent)).join(", ")}. A follow-up job is running (hop ${hops + 1} of ${MAX_HOPS}), so the answer above is not the final one.`,
+    others.length && `Only one handoff is started per answer; ${others.map((each) => name(each.agent)).join(", ")} was not.`,
     off.length && `${off.map((each) => name(each.agent)).join(", ")} ${off.length > 1 ? "are" : "is"} switched off here, so nothing was started for ${off.length > 1 ? "them" : "it"}.`,
     stuck.length && `${stuck.map((each) => name(each.agent)).join(", ")} couldn't be started: the site has no profile to post the handoff as.`,
   ].filter(Boolean);

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Env, Line } from "../lib/agents.ts";
-import { handoffTargets, hopsSoFar, MAX_HOPS, planHandoff } from "../lib/handoff.ts";
+import { clip } from "../lib/agents.ts";
+import { handoffTargets, hopsSoFar, MAX_HOPS, planHandoff, watcherStarts } from "../lib/handoff.ts";
 import { intakeReport } from "../lib/intake.ts";
 
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude", "gemini"] };
@@ -46,13 +47,15 @@ test("approval requests and approval talk are never forwarded", () => {
 
 const line = (id: string, actor: string, labels?: Record<string, string>): Line => ({ id, text: id, createdAt: "", by: { actor }, author: null, labels });
 const person = (id: string) => line(id, "vercel:user:u_1");
-const result = (id: string, key = "claude") => line(id, `${site}+${key}`, { [key]: "result" });
+const result = (id: string, key = "claude", text = key === "claude" ? "Handing to Codex for review." : "Handing to Claude for fixes.") => ({ ...line(id, `${site}+${key}`, { [key]: "result" }), text });
 
 test("counts the hops since a person last spoke", () => {
-  assert.equal(hopsSoFar([person("root"), result("r1")], "r1"), 0);
-  assert.equal(hopsSoFar([person("root"), result("r1"), result("r2", "codex"), result("r3")], "r3"), 2);
-  assert.equal(hopsSoFar([person("root"), result("r1"), result("r2", "codex"), person("again"), result("r3")], "r3"), 0);
-  assert.equal(hopsSoFar([person("root"), result("r1"), line("job", `${site}+grok`, { handoff: "job" }), result("r2", "codex")], "r2"), 1);
+  assert.equal(hopsSoFar([person("root"), result("r1")], "r1", env), 0);
+  assert.equal(hopsSoFar([person("root"), result("r1"), result("r2", "codex"), result("r3")], "r3", env), 2);
+  // An answer that handed nothing off is not a hop.
+  assert.equal(hopsSoFar([person("root"), result("r1", "claude", "All done."), result("r2", "codex", "Looks fine."), result("r3")], "r3", env), 0);
+  assert.equal(hopsSoFar([person("root"), result("r1"), result("r2", "codex"), person("again"), result("r3")], "r3", env), 0);
+  assert.equal(hopsSoFar([person("root"), result("r1"), line("job", `${site}+grok`, { handoff: "job" }), result("r2", "codex")], "r2", env), 1);
 });
 
 const plan = (answer: string, thread: Line[] = [person("root"), result("a1")], over: object = {}) =>
@@ -126,4 +129,73 @@ test("the report says a follow-up is running and is not final", () => {
   const last = intakeReport(base, null, "Done", new Date(0), "a2");
   assert.deepEqual(last.followUp, []);
   assert.equal(last.final, true);
+});
+
+const longAnswer = `${"x ".repeat(5000)}\nHanding to Codex for review.`;
+
+test("a handoff after the board's 9,000-character cut is started by the board, and reported", () => {
+  const full = `${"x ".repeat(5000)}\n@[${codexId}] please review.`;
+  assert.ok(!clip(full).includes("@["), "the board's copy lost the mention");
+  assert.equal(handoffTargets(full, "claude", env, clip(full))[0].board, true);
+  const made = plan(full, undefined, { posted: clip(full) });
+  assert.equal(made.jobs.length, 1);
+  assert.deepEqual(made.followUp, ["codex"]);
+  // A mention the watcher can see stays the watcher's.
+  const early = `@[${codexId}] please review. ${"x ".repeat(5000)}`;
+  assert.equal(plan(early, undefined, { posted: clip(early) }).jobs.length, 0);
+  assert.equal(plan(longAnswer, undefined, { posted: clip(longAnswer) }).jobs.length, 1);
+});
+
+test("final is false only when a job really starts", () => {
+  assert.deepEqual(plan("Handing to DeepSeek.", undefined, { env: { ...env, on: ["claude"] } }).followUp, []);
+  assert.deepEqual(plan("Handing to Codex.", [person("root"), result("a1")], { profile: null }).followUp, []);
+  assert.deepEqual(plan("Handing to Codex.").followUp, ["codex"]);
+});
+
+test("approval wording anywhere in the answer stops the handoff", () => {
+  for (const answer of [
+    "Sergio still needs to approve the merge.\nHanding to Codex to merge it.",
+    "Waiting on Sergio's OK.\nHanding to Codex for review.",
+    "Merge OK from Sergio is pending.\n@agent-board/codex please look.",
+    "Handing to Codex for review. It still needs approval before anything ships.",
+  ]) assert.deepEqual(targets(answer), [], answer);
+});
+
+test("a handoff that asks the target to merge or deploy is never forwarded", () => {
+  for (const answer of ["Handing to Codex to merge it.", "@agent-board/codex please deploy this.", "Handing to Codex to ship it."]) assert.deepEqual(targets(answer), [], answer);
+  assert.deepEqual(targets("Handing to Codex for review. Do not merge."), ["codex:phrase"]);
+});
+
+test("an unreadable thread fails closed with a note instead of starting anything", () => {
+  for (const answer of ["Handing to Codex.", `@[${codexId}] review`]) {
+    const made = plan(answer, null as never);
+    assert.deepEqual([made.jobs, made.followUp], [[], []]);
+    assert.match(made.notes[0].text, /couldn't be read/);
+  }
+  assert.deepEqual(watcherStarts({ id: "m", text: `@[${codexId}] review` }, "claude", ["codex"], env, null), []);
+});
+
+test("only prior handoffs count toward the cap, so answers that handed nothing off don't stop it early", () => {
+  const quiet = [person("root"), ...Array.from({ length: MAX_HOPS + 2 }, (_, at) => result(`q${at}`, "codex", "Fine.")), result("a1")];
+  assert.equal(plan("@agent-board/codex", quiet).jobs.length, 1);
+});
+
+test("an answer with two handles starts one job and says the other was not started", () => {
+  const made = plan("@agent-board/codex and also @agent-board/gemini please look");
+  assert.equal(made.jobs.length, 1);
+  assert.deepEqual(made.followUp, ["codex"]);
+  assert.match(made.notes[0].text, /Gemini was not/);
+  assert.equal(targets(`@[${codexId}] and @[${site}+gemini]`).length, 1);
+});
+
+test("the watcher gives the same answer when the board delivers an answer twice, and honours the cap", () => {
+  const message = { id: "a1", text: `@[${codexId}] review` };
+  const thread = [person("root"), result("a1")];
+  const first = watcherStarts(message, "claude", ["codex"], env, thread);
+  assert.deepEqual(first, ["codex"]);
+  assert.deepEqual(watcherStarts(message, "claude", ["codex"], env, thread), first);
+  assert.deepEqual(watcherStarts({ id: "a1", text: `@[${codexId}] and @[${site}+gemini]` }, "claude", ["codex", "gemini"], env, thread), ["codex"]);
+  const capped = [person("root"), ...Array.from({ length: MAX_HOPS }, (_, at) => result(`p${at}`)), result("a1")];
+  assert.deepEqual(watcherStarts(message, "claude", ["codex"], env, capped), []);
+  assert.deepEqual(watcherStarts({ id: "a1", text: "APPROVAL NEEDED: repo=a/b — x\n" + message.text }, "claude", ["codex"], env, thread), []);
 });

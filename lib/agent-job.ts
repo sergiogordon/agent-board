@@ -417,7 +417,7 @@ export async function handoff(input: Job, answerId: string | null, answer: strin
   try {
     const agent = agentOf(input);
     const profile = intakeProfile(process.env.INTAKE_PROFILE, siteProfile());
-    const plan = planHandoff({ answer, answerId, from: input.agent, env: readEnv(process.env), thread: await lines(agent, input.thread), profile });
+    const plan = planHandoff({ answer, answerId, from: input.agent, env: readEnv(process.env), thread: await lines(agent, input.thread).catch(() => null), profile, posted: clip(answer) });
     if (plan.jobs.length === 0 && plan.notes.length === 0) return [];
     // The board's own voice, not the agent's: the agent's profile would read as its answer.
     const writer = hub.as(profile ?? siteProfile());
