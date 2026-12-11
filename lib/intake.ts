@@ -193,6 +193,10 @@ export type IntakeReport = {
   note: string | null;
   /** Set when the answer asks the owner to approve a change. Only the owner can decide it; see `decide`. */
   approval: ApprovalDetails | null;
+  /** Agents the board handed this thread to when the answer ended: a follow-up job is running for each. Usually empty. */
+  followUp: AgentKey[];
+  /** False while `followUp` jobs run: this report is not the thread's last word, and the verdict comes in a later report. */
+  final: boolean;
   finishedAt: string;
 };
 
@@ -204,6 +208,7 @@ export function intakeReport(
   now = new Date(),
   answerId: string | null = null,
   link: (request: ApprovalRequest & { id: string; thread: string; expiresAt: string }) => string | null = () => null,
+  followUp: AgentKey[] = [],
 ): IntakeReport {
   const request = answer ? approvalRequest(answer) : null;
   return {
@@ -224,6 +229,8 @@ export function intakeReport(
       decide: answerId && `/api/intake/approvals/${encodeURIComponent(answerId)}`,
       link: answerId ? link({ ...request, id: answerId, thread: job.thread, expiresAt: expiresAt(now) }) : null,
     },
+    followUp,
+    final: followUp.length === 0,
     finishedAt: now.toISOString(),
   };
 }

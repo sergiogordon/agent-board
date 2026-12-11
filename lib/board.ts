@@ -1,5 +1,6 @@
 import { board } from "@vercel/board";
-import { readEnv, shouldRun } from "@/lib/agents";
+import { AGENTS, type AgentKey, isAgent, KEYS, readEnv, shouldRun } from "@/lib/agents";
+import { handoffTargets, hopsSoFar, MAX_HOPS } from "@/lib/handoff";
 import { readHooks, wake } from "@/lib/wake";
 
 // Server only. On Vercel the handle acts as this project (OIDC, no secrets);
@@ -12,7 +13,20 @@ const base = board({
       tail: "",
       run: async ({ event, board: handle }) => {
         if (event.type !== "message.posted" || !event.message) return;
-        const agents = shouldRun(event.message, readEnv(process.env));
+        const env = readEnv(process.env);
+        let agents = shouldRun(event.message, env);
+        const from = KEYS.find((key) => isAgent(event.message!.by.actor, AGENTS[key], env));
+        if (agents.length > 0 && from) {
+          // An agent's own tag starts the next agent only on the handoff rules (lib/handoff.ts): never with an approval
+          // request, and not past the hop cap. The same rules decide what the job-end handoff reports.
+          const allowed = new Set<AgentKey>(handoffTargets(event.message.text, from, env).map((each) => each.agent));
+          agents = agents.filter((key) => allowed.has(key));
+          if (agents.length > 0) {
+            const thread = await handle.thread(event.message.re ?? event.message.id).catch(() => null);
+            const lines = thread ? [thread.message, ...thread.replies].map((each) => ({ id: each.id, text: each.text, createdAt: each.createdAt, by: { actor: each.by.actor }, author: each.author, labels: each.labels })) : [];
+            if (hopsSoFar(lines, event.message.id) >= MAX_HOPS) agents = [];
+          }
+        }
         if (agents.length > 0) {
           // Loaded here because the job itself uses this file.
           const { startAgent } = await import("@/lib/agent-start");

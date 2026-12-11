@@ -6,9 +6,10 @@ import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
 import { signTicket } from "@/lib/broker";
 import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
-import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
+import { type Agent, AGENTS, type AgentKey, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
+import { planHandoff } from "@/lib/handoff";
 import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
 import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
@@ -405,17 +406,42 @@ export async function settle(input: Job, status: string, text: string | null, an
 }
 
 /**
+ * When the answer hands the thread to another agent, makes sure that agent gets a job: a plain handle or a sentence
+ * never wakes anyone, so the board posts the tag itself, as the intake profile, and the watcher starts it as it does
+ * for any tag (queue, on/off switch and the one-job-at-a-time lock all apply). The posts carry ids made from the
+ * answer's id, so a retry posts nothing new. Says which agents now run a follow-up. Never fails the job: the answer
+ * is already on the board.
+ */
+export async function handoff(input: Job, answerId: string | null, answer: string | null): Promise<AgentKey[]> {
+  if (!answerId || !answer) return [];
+  try {
+    const agent = agentOf(input);
+    const profile = intakeProfile(process.env.INTAKE_PROFILE, siteProfile());
+    const plan = planHandoff({ answer, answerId, from: input.agent, env: readEnv(process.env), thread: await lines(agent, input.thread), profile });
+    if (plan.jobs.length === 0 && plan.notes.length === 0) return [];
+    // The board's own voice, not the agent's: the agent's profile would read as its answer.
+    const writer = hub.as(profile ?? siteProfile());
+    for (const each of plan.jobs) await writer.reply(input.thread, each);
+    for (const each of plan.notes) await writer.reply(input.thread, each);
+    return plan.followUp;
+  } catch (error) {
+    console.error("The handoff couldn't be made:", error instanceof Error ? error.message : "unknown error");
+    return [];
+  }
+}
+
+/**
  * Tells an outside caller, such as the owner's Grok bot, that a job it started has ended, when the report hook is set.
  * Only jobs in a thread intake started, or asked for by an intake post, are reported.
  */
-export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null) {
+export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null, followUp: AgentKey[] = []) {
   const hook = reportHook(process.env.INTAKE_WEBHOOK_URL, process.env.INTAKE_WEBHOOK_SECRET);
   if (!hook) return;
   const thread = await lines(agentOf(input), input.thread);
   const caller = fromIntake(thread[0], thread.find((line) => line.id === input.id));
   if (!caller) return;
   const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id };
-  const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink);
+  const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink, followUp);
   for (let attempt = 0; ; attempt += 1) {
     try {
       await send(hook, reportDelivery(job), body, caller);

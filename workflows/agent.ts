@@ -97,7 +97,9 @@ export async function agentJob(input: Job) {
 async function end(input: Job, status: string, text: string | null, answer: string | null, full?: string, proof: Proof | null = null) {
   const posted = await settle(input, status, text, answer, proof);
   // The caller gets the whole answer even when the board's copy was cut short.
-  await report(input, text, full ?? answer, posted);
+  // The whole answer, not the board's cut copy: the handoff may be its last line.
+  const followUp = await handoff(input, posted, full ?? answer);
+  await report(input, text, full ?? answer, posted, followUp);
 }
 
 async function begin(input: Job) {
@@ -173,11 +175,17 @@ async function settle(input: Job, status: string, text: string | null, answer: s
   return job.settle(input, status, text, answer, proof);
 }
 
+/** Hands the thread to the agent the answer names, if any; says who now runs a follow-up. Never fails the job. */
+async function handoff(input: Job, answerId: string | null, answer: string | null): Promise<AgentKey[]> {
+  "use step";
+  return job.handoff(input, answerId, answer);
+}
+
 /** Never fails the job: the answer is already on the board, which is the record. */
-async function report(input: Job, text: string | null, answer: string | null, answerId: string | null) {
+async function report(input: Job, text: string | null, answer: string | null, answerId: string | null, followUp: AgentKey[]) {
   "use step";
   try {
-    await job.report(input, text, answer, answerId);
+    await job.report(input, text, answer, answerId, followUp);
   } catch (error) {
     console.error("The intake report couldn't be sent:", error instanceof Error ? error.message : "unknown error");
   }
