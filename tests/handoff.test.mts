@@ -27,6 +27,7 @@ test("no mention, no handoff", () => {
   assert.deepEqual(targets("All done, nothing else to do."), []);
   assert.deepEqual(targets("Codex's earlier review found two issues; I fixed both."), []);
   assert.deepEqual(targets("I am not handing to Codex yet."), []);
+  assert.deepEqual(targets("The cache rolled over to Codex's new key."), []);
   assert.deepEqual(targets("Use `@agent-board/codex` or\n```\n@agent-board/codex\n```\nin code"), []);
   assert.deepEqual(targets("> @agent-board/codex quoted from the ask"), []);
   assert.deepEqual(targets("mail me at a@codex.example"), []);
@@ -82,7 +83,13 @@ test("an agent that is switched off is not started, and the note says so", () =>
   const made = plan("Handing to DeepSeek for review.", undefined, { env: { ...env, on: ["claude"] } });
   assert.deepEqual(made.followUp, []);
   assert.deepEqual(made.jobs, []);
-  assert.match(made.notes[0].text, /switched off|isn't switched on/);
+  assert.match(made.notes[0].text, /DeepSeek is switched off/);
+});
+
+test("a long answer keeps its start and its last lines in the next agent's job", () => {
+  const answer = `START ${"x".repeat(6000)} LAST LINE @agent-board/codex please review`;
+  const text = plan(answer).jobs[0].text;
+  assert.ok(text.includes("START") && text.includes("please review") && text.length < 4600);
 });
 
 test("the same answer plans the same ids every time, so a retry posts nothing new", () => {

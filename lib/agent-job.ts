@@ -422,7 +422,8 @@ export async function handoff(input: Job, answerId: string | null, answer: strin
     // The board's own voice, not the agent's: the agent's profile would read as its answer.
     const writer = hub.as(profile ?? siteProfile());
     for (const each of plan.jobs) await writer.reply(input.thread, each);
-    for (const each of plan.notes) await writer.reply(input.thread, each);
+    // The jobs are out, so the report says so even if the notice can't be posted.
+    await Promise.all(plan.notes.map((each) => writer.reply(input.thread, each))).catch((error) => console.error("The handoff note couldn't be posted:", error instanceof Error ? error.message : "unknown error"));
     return plan.followUp;
   } catch (error) {
     console.error("The handoff couldn't be made:", error instanceof Error ? error.message : "unknown error");
