@@ -72,3 +72,36 @@ export function readOffice(raw: unknown): Office {
     heartbeatAt: num(data.heartbeat_at),
   };
 }
+
+/**
+ * The office reports one status per agent, from its own worker, so it can say an agent is idle while one of its jobs
+ * ends and a sibling job (a second thread, since an agent may run several at once) is still running. The board knows
+ * which jobs are running, so an agent it counts as working is shown working whatever the office says, with the count.
+ * `running` is the number of live jobs per agent key, matched to the roster by id.
+ */
+export function withRunning(office: Office, running: Record<string, number>): Office {
+  const agents = office.agents
+    .map((agent) => {
+      const count = running[agent.id.toLowerCase()] ?? 0;
+      if (count === 0 || agent.state === "working" || agent.state === "waiting" || agent.state === "error") return agent;
+      return { ...agent, state: "working" as const, line: count > 1 ? `${count} jobs running` : agent.line || "1 job running" };
+    })
+    .sort((a, b) => ORDER[a.state] - ORDER[b.state] || (b.at ?? 0) - (a.at ?? 0));
+  return { ...office, agents };
+}
+
+/** The status line a job posts once it is admitted and running; before that it says "Starting." or "Queued behind another job.". */
+export const RUNNING_NOTE = "On it";
+
+/** Counts one agent's running jobs from status messages, keyed by job: labelled "working" and past the queue, so a queued job is not counted. */
+export function countRunning(messages: { id: string; deleted?: boolean; text?: string; labels?: Record<string, string> }[]): Record<string, number> {
+  const jobs = new Map<string, string>();
+  for (const message of messages) {
+    const key = /^([a-z]+)-status-.+/.exec(message.id)?.[1];
+    if (!key || message.deleted || message.labels?.[key] !== "working" || !(message.text ?? "").startsWith(RUNNING_NOTE)) continue;
+    jobs.set(message.id, key);
+  }
+  const count: Record<string, number> = {};
+  for (const key of jobs.values()) count[key] = (count[key] ?? 0) + 1;
+  return count;
+}

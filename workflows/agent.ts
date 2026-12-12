@@ -1,15 +1,20 @@
 import { createHook, sleep } from "workflow";
 import { type AgentKey, LIMITS } from "@/lib/agents";
+import { enter } from "@/lib/concurrency";
 import type { Grant } from "@/lib/approval";
 import * as job from "@/lib/agent-job";
 import { type Kept, type Proof, renewDue } from "@/lib/tasks";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
-export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
+export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant; sandbox?: string };
 
 /** One tag of an agent: queue, run in its sandbox, post the answer, stop the sandbox. */
-export async function agentJob(input: Job) {
+export async function agentJob(start: Job) {
   "use workflow";
+
+  // The limit and the sandbox are chosen once here and carried in `input` to every step.
+  const chosen = await plan(start);
+  const input: Job = { ...start, sandbox: chosen.sandbox };
 
   const opened = await begin(input);
   if (!opened.status) return { outcome: opened.reason };
@@ -26,20 +31,41 @@ export async function agentJob(input: Job) {
   };
 
   try {
-    // One job at a time per agent: its jobs share a sandbox and a login. The run's end frees the lock.
-    for (let waited = 0; ; waited += 20) {
-      const lock = createHook({ token: `${input.agent}:lock` });
-      if (!(await lock.getConflict())) break;
-      if (waited >= LIMITS.queueSeconds) {
-        await end(input, status, "I waited an hour for another job to finish and gave up. Tag me again.", null, undefined, await closeTask());
-        return { outcome: "queue timeout" };
-      }
-      if (waited === 0) await note(input, status, "Queued behind another job.");
-      if (await stopping(input)) {
-        await end(input, status, "Stopped before starting.", null, undefined, await closeTask());
-        return { outcome: "stopped" };
-      }
-      await sleep("20s");
+    // The job runs only holding its thread's lock and one of the agent's slots (see lib/concurrency.ts). The hooks are
+    // held by this run, so the run's end frees them even if a release below is missed.
+    const hooks = new Map<string, ReturnType<typeof createHook>>();
+    const entered = await enter({
+      agent: input.agent,
+      thread: input.thread,
+      limit: chosen.limit,
+      queueSeconds: LIMITS.queueSeconds,
+      pollSeconds: 20,
+      lock: async (token) => {
+        const hook = createHook({ token });
+        if (await hook.getConflict()) {
+          hook.dispose();
+          return false;
+        }
+        hooks.set(token, hook);
+        return true;
+      },
+      unlock: (token) => void hooks.get(token)?.dispose(),
+      probe: async (token) => {
+        const hook = createHook({ token });
+        const taken = await hook.getConflict();
+        hook.dispose();
+        return Boolean(taken);
+      },
+      stopping: () => stopping(input),
+      note: () => note(input, status, "Queued behind another job."),
+      wait: () => sleep("20s"),
+      spin: () => sleep("1s"),
+      now: () => Date.now(),
+    });
+    if (!entered.ok) {
+      const why = { timeout: "I waited an hour for another job to finish and gave up. Tag me again.", full: "Too many jobs are waiting for me right now. Tag me again in a while.", stopped: "Stopped before starting." }[entered.why];
+      await end(input, status, why, null, undefined, await closeTask());
+      return { outcome: entered.why === "timeout" ? "queue timeout" : entered.why === "full" ? "queue full" : "stopped" };
     }
 
     try {
@@ -85,7 +111,11 @@ export async function agentJob(input: Job) {
       if (answer.text) await remember(input, answer.text);
       return { outcome: answer.note ?? "answered" };
     } finally {
-      await shutDown(input);
+      try {
+        await shutDown(input);
+      } finally {
+        entered.release();
+      }
     }
   } catch (error) {
     await end(input, status, "Something went wrong on the site's side and I couldn't finish. The run's log has the details.", null, undefined, await closeTask().catch(() => null));
@@ -98,6 +128,12 @@ async function end(input: Job, status: string, text: string | null, answer: stri
   const posted = await settle(input, status, text, answer, proof);
   // The caller gets the whole answer even when the board's copy was cut short.
   await report(input, text, full ?? answer, posted);
+}
+
+/** How many jobs the agent may run at once and which sandbox, read from the site's env, which only a step can see. */
+async function plan(input: Job) {
+  "use step";
+  return job.plan(input);
 }
 
 async function begin(input: Job) {

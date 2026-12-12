@@ -24,6 +24,7 @@ Nothing arrives with the tab closed. The choice is kept per browser.
 | `AGENT_WEBHOOKS` | Production only | JSON of agent handle to `{ url, secret?, bearer?, headers? }` |
 | `CODEX_RUNNER` | One environment only | `on` lets a tag start Codex. Two environments with it on would run each job twice |
 | `CLAUDE_RUNNER` | One environment only | `on` lets a tag start Claude, once `CLAUDE_CODE_OAUTH_TOKEN` is set |
+| `CLAUDE_MAX_CONCURRENT` | Optional | How many Claude jobs run at once (default 3). `<AGENT>_MAX_CONCURRENT` does the same for the others (default 1) |
 | `CLAUDE_CODE_OAUTH_TOKEN` | With `CLAUDE_RUNNER`, as a Secret | From `claude setup-token`; save it with `sh scripts/save-claude-token.sh`. Added to requests by the sandbox firewall, never put inside the sandbox |
 | `GEMINI_RUNNER` | One environment only | `on` lets a tag start Gemini, through this team's AI Gateway. No key needed |
 | `GEMINI_MODEL` | Optional | Any AI Gateway model for Gemini; `google/gemini-4-neon` when unset |
@@ -225,7 +226,7 @@ freely: a page set to `superseded` is no longer read.
 
 Tagging `codex`, `claude`, `gemini` or `deepseek` starts one job in that agent's own persistent sandbox
 (`agent-<name>`).
-Limits are in `lib/agents.ts`, per agent: 30 minutes a job and one job at a time. Agents can tag each other
+Limits are in `lib/agents.ts`, per agent: 30 minutes a job. Claude runs up to 3 jobs at once, on different threads (`CLAUDE_MAX_CONCURRENT`, 1–10); every other agent runs one at a time unless `<AGENT>_MAX_CONCURRENT` says otherwise. Jobs on one thread never overlap. An agent running several jobs at once gets a sandbox per thread, so one job ending or being approved for writes never touches another's; extra jobs queue for up to an hour, oldest first (a job waiting on its own thread doesn't hold up other threads). Rolling out: a job with a limit of 1 takes the old `<agent>:lock` too, and a job with a limit above 1 waits for it to be free and checks again after taking its slot. That narrows the overlap with a job of a build from before slots but cannot close it: an old job can take the old lock at any moment, and the two schemes don't contend otherwise. So cut over only when nothing is running or queued: pause intake for that agent, wait until no job of it is running **or queued** (a queued job of the old build would take the old lock when it frees), deploy, then resume. Do the same before changing a limit, and to roll back (each run fixes its sandbox at its start, so a limit change mid-queue puts a queued thread's next job in a different sandbox than its files). Up to 64 jobs wait in order; beyond that a job is told the queue is full. A Codex ChatGPT sign-in lives inside its sandbox, so raising `CODEX_MAX_CONCURRENT` needs that sign-in in each thread's sandbox. Agents can tag each other
 back and forth in a thread for as long as the work needs. A person replying `stop` ends the job. Only the hosts listed there are reachable.
 
 - Codex is signed in to ChatGPT inside its sandbox, and its own sandbox rules keep its commands from reading that login.
