@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AGENTS } from "../lib/agents.ts";
-import { enter, type Gate, legacyToken, maxConcurrent, placeToken, sandboxName, slotToken, threadToken } from "../lib/concurrency.ts";
+import { QUEUE_PLACES, enter, type Gate, legacyToken, maxConcurrent, placeToken, sandboxName, slotToken, threadToken } from "../lib/concurrency.ts";
 
 /** A fake board of hooks: a token is held by one run until it unlocks, as with the workflow engine. */
 function world() {
@@ -27,9 +27,11 @@ function world() {
     stopping: async () => stops.has(thread),
     note: async () => void log.push(`${run}:queued`),
     wait: async () => void (clock += 20),
+    spin: async () => void (await tick()),
+    now: () => clock * 1000,
     ...over,
   });
-  return { held, stops, log, gate, now: () => clock };
+  return { held, stops, log, gate, now: () => clock, advance: (seconds: number) => void (clock += seconds) };
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -152,9 +154,9 @@ test("(d) each concurrent thread has its own sandbox; an agent at 1 keeps its on
 });
 
 /** Lets a queued job make `n` polls, one at a time, in a fixed order across jobs. */
-function stepped() {
+function stepped(w?: { advance(seconds: number): void }) {
   const turns = new Map<string, () => void>();
-  const wait = (run: string) => () => new Promise<void>((resolve) => turns.set(run, resolve));
+  const wait = (run: string) => () => new Promise<void>((resolve) => turns.set(run, () => (w?.advance(20), resolve())));
   const poll = async (run: string) => {
     for (let i = 0; i < 50 && !turns.has(run); i++) await tick();
     const go = turns.get(run);
@@ -168,7 +170,7 @@ function stepped() {
 test("a stop that arrives while queued stops the job even if a slot frees at that moment", async () => {
   const w = world();
   const full = [await enter(w.gate("a", "t1")), await enter(w.gate("b", "t2")), await enter(w.gate("c", "t3"))];
-  const s = stepped();
+  const s = stepped(w);
   const waiting = enter(w.gate("d", "t4", { wait: s.wait("d") }));
   await s.poll("d"); // first poll done, queued
   w.stops.add("t4");
@@ -184,7 +186,7 @@ test("a stop that arrives while queued stops the job even if a slot frees at tha
 test("a job whose hour ran out does not start on a slot that frees at the deadline", async () => {
   const w = world();
   const full = [await enter(w.gate("a", "t1")), await enter(w.gate("b", "t2")), await enter(w.gate("c", "t3"))];
-  const s = stepped();
+  const s = stepped(w);
   const waiting = enter(w.gate("d", "t4", { queueSeconds: 40, wait: s.wait("d") }));
   await s.poll("d"); // waited 0 -> 20
   await s.poll("d"); // waited 20 -> 40
@@ -199,7 +201,7 @@ test("a job whose hour ran out does not start on a slot that frees at the deadli
 test("an older waiter gets the freed slot; a newcomer cannot barge past it", async () => {
   const w = world();
   const full = [await enter(w.gate("a", "t1")), await enter(w.gate("b", "t2")), await enter(w.gate("c", "t3"))];
-  const s = stepped();
+  const s = stepped(w);
   const results: Record<string, Awaited<ReturnType<typeof enter>>> = {};
   const old = enter(w.gate("old", "t4", { wait: s.wait("old") })).then((r) => (results.old = r));
   await s.poll("old");
@@ -227,7 +229,7 @@ test("a job blocked by its own thread does not hold up other threads", async () 
   const w = world();
   const running = await enter(w.gate("a", "t1")); // slot 0
   assert.ok(running.ok);
-  const s = stepped();
+  const s = stepped(w);
   const blocked = enter(w.gate("b", "t1", { wait: s.wait("b") })); // older, but its thread is busy
   await s.poll("b");
   const other = await enter(w.gate("c", "t2")); // a free slot exists and b holds no place
@@ -274,4 +276,78 @@ test("the office shows an agent working while any of its jobs runs, even if the 
   assert.match(claude?.line ?? "", /2 jobs/);
   assert.equal(shown.agents.find((a) => a.id === "codex")?.state, "idle");
   assert.equal(shown.agents[0].id, "claude", "busy agents sort first");
+});
+
+test("a newcomer registering while an older job is still taking its place never ends up ahead of it", async () => {
+  const w = world();
+  const full = [await enter(w.gate("a", "t1")), await enter(w.gate("b", "t2")), await enter(w.gate("c", "t3"))];
+  const order: string[] = [];
+  const s = stepped(w);
+  // Both start in the same turn; the first holds the join lock while the second tries for it.
+  const old = enter(w.gate("old", "t4", { wait: s.wait("old") })).then((r) => (order.push("old"), r));
+  const fresh = enter(w.gate("new", "t5", { wait: s.wait("new") })).then((r) => (order.push("new"), r));
+  for (let i = 0; i < 30; i++) await tick();
+  assert.equal(w.held.get(placeToken("claude", 0)), "old");
+  assert.equal(w.held.get(placeToken("claude", 1)), "new");
+  for (const r of full.slice(0, 2)) assert.ok(r.ok && (r.release(), true));
+  await s.poll("new");
+  await s.poll("old");
+  await old;
+  await s.poll("new");
+  await fresh;
+  assert.deepEqual(order, ["old", "new"]);
+});
+
+test("more waiting jobs than places are turned away, not left to race, and hold nothing", async () => {
+  const w = world();
+  for (let i = 0; i < 3; i++) assert.ok((await enter(w.gate(`r${i}`, `r${i}`))).ok);
+  for (let p = 0; p < QUEUE_PLACES; p++) w.held.set(placeToken("claude", p), `q${p}`);
+  assert.deepEqual(await enter(w.gate("late", "t9")), { ok: false, why: "full" });
+  assert.ok(![...w.held.values()].includes("late"));
+});
+
+test("a job that resumes after the deadline, onto a free slot, does not start and holds nothing", async () => {
+  const w = world();
+  // The clock jumps past the hour while the job is inside a step, with no sleeps counted.
+  let calls = 0;
+  const got = await enter(w.gate("a", "t1", { queueSeconds: 100, now: () => (++calls > 1 ? 101_000 : 0) }));
+  assert.deepEqual(got, { ok: false, why: "timeout" });
+  assert.equal(w.held.size, 0);
+  // And when the deadline passes during the take itself, the slot taken is given back.
+  const w2 = world();
+  let t = 0;
+  const g = w2.gate("b", "t1", { queueSeconds: 100, now: () => t });
+  const lock = g.lock;
+  g.lock = async (token) => ((t = token.includes(":slot:") ? 101_000 : t), lock(token));
+  assert.deepEqual(await enter(g), { ok: false, why: "timeout" });
+  assert.equal(w2.held.size, 0);
+});
+
+test("an old-build job that takes the old lock after a new job's first look makes it back off and wait", async () => {
+  const w = world();
+  const g = w.gate("a", "t1");
+  const probe = g.probe;
+  let looks = 0;
+  g.probe = async (token) => {
+    if (token === legacyToken("claude") && ++looks === 2) w.held.set(token, "old-build");
+    return probe(token);
+  };
+  assert.deepEqual(await enter({ ...g, queueSeconds: 60 }), { ok: false, why: "timeout" });
+  assert.equal([...w.held.values()].filter((run) => run === "a").length, 0);
+});
+
+test("the office counts admitted jobs by job, not queued or starting ones", async () => {
+  const { countRunning } = await import("../lib/office.ts");
+  const m = (id: string, text: string, state = "working") => ({ id, text, labels: { claude: state } });
+  const count = countRunning([
+    m("claude-status-1", "On it. Reply \"stop\" to end this."),
+    m("claude-status-1", "On it. Reply \"stop\" to end this."), // the same job seen twice
+    m("claude-status-2", "On it, without shared memory."),
+    m("claude-status-3", "Queued behind another job."),
+    m("claude-status-4", "Starting."),
+    m("claude-status-5", "On it.", "finished"),
+    { ...m("claude-status-6", "On it."), deleted: true },
+    { id: "other", text: "On it", labels: { claude: "working" } },
+  ]);
+  assert.deepEqual(count, { claude: 2 });
 });

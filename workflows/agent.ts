@@ -59,11 +59,13 @@ export async function agentJob(start: Job) {
       stopping: () => stopping(input),
       note: () => note(input, status, "Queued behind another job."),
       wait: () => sleep("20s"),
+      spin: () => sleep("1s"),
+      now: () => Date.now(),
     });
     if (!entered.ok) {
-      const gaveUp = entered.why === "timeout";
-      await end(input, status, gaveUp ? "I waited an hour for another job to finish and gave up. Tag me again." : "Stopped before starting.", null, undefined, await closeTask());
-      return { outcome: gaveUp ? "queue timeout" : "stopped" };
+      const why = { timeout: "I waited an hour for another job to finish and gave up. Tag me again.", full: "Too many jobs are waiting for me right now. Tag me again in a while.", stopped: "Stopped before starting." }[entered.why];
+      await end(input, status, why, null, undefined, await closeTask());
+      return { outcome: entered.why === "timeout" ? "queue timeout" : entered.why === "full" ? "queue full" : "stopped" };
     }
 
     try {
