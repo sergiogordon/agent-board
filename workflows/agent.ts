@@ -6,11 +6,15 @@ import * as job from "@/lib/agent-job";
 import { type Kept, type Proof, renewDue } from "@/lib/tasks";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
-export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
+export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant; sandbox?: string };
 
 /** One tag of an agent: queue, run in its sandbox, post the answer, stop the sandbox. */
-export async function agentJob(input: Job) {
+export async function agentJob(start: Job) {
   "use workflow";
+
+  // The limit and the sandbox are chosen once here and carried in `input` to every step.
+  const chosen = await plan(start);
+  const input: Job = { ...start, sandbox: chosen.sandbox };
 
   const opened = await begin(input);
   if (!opened.status) return { outcome: opened.reason };
@@ -33,7 +37,7 @@ export async function agentJob(input: Job) {
     const entered = await enter({
       agent: input.agent,
       thread: input.thread,
-      limit: await limitOf(input),
+      limit: chosen.limit,
       queueSeconds: LIMITS.queueSeconds,
       pollSeconds: 20,
       lock: async (token) => {
@@ -46,6 +50,12 @@ export async function agentJob(input: Job) {
         return true;
       },
       unlock: (token) => void hooks.get(token)?.dispose(),
+      probe: async (token) => {
+        const hook = createHook({ token });
+        const taken = await hook.getConflict();
+        hook.dispose();
+        return Boolean(taken);
+      },
       stopping: () => stopping(input),
       note: () => note(input, status, "Queued behind another job."),
       wait: () => sleep("20s"),
@@ -118,10 +128,10 @@ async function end(input: Job, status: string, text: string | null, answer: stri
   await report(input, text, full ?? answer, posted);
 }
 
-/** How many jobs the agent may run at once, read from the site's env, which only a step can see. */
-async function limitOf(input: Job) {
+/** How many jobs the agent may run at once and which sandbox, read from the site's env, which only a step can see. */
+async function plan(input: Job) {
   "use step";
-  return job.limit(input);
+  return job.plan(input);
 }
 
 async function begin(input: Job) {

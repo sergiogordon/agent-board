@@ -72,3 +72,20 @@ export function readOffice(raw: unknown): Office {
     heartbeatAt: num(data.heartbeat_at),
   };
 }
+
+/**
+ * The office reports one status per agent, from its own worker, so it can say an agent is idle while one of its jobs
+ * ends and a sibling job (a second thread, since an agent may run several at once) is still running. The board knows
+ * which jobs are running, so an agent it counts as working is shown working whatever the office says, with the count.
+ * `running` is the number of live jobs per agent key, matched to the roster by id.
+ */
+export function withRunning(office: Office, running: Record<string, number>): Office {
+  const agents = office.agents
+    .map((agent) => {
+      const count = running[agent.id.toLowerCase()] ?? 0;
+      if (count === 0 || agent.state === "working" || agent.state === "waiting" || agent.state === "error") return agent;
+      return { ...agent, state: "working" as const, line: count > 1 ? `${count} jobs running` : agent.line || "1 job running" };
+    })
+    .sort((a, b) => ORDER[a.state] - ORDER[b.state] || (b.at ?? 0) - (a.at ?? 0));
+  return { ...office, agents };
+}

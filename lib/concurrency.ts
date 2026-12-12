@@ -37,6 +37,12 @@ export function sandboxName(agent: Agent, thread: string, limit: number): string
   return `${agent.sandbox}-${slug(thread).slice(0, 24)}-${id}`;
 }
 
+/** Places in the line for a slot. More waiting jobs than this just keep polling until a place frees. */
+export const QUEUE_PLACES = 16;
+export const placeToken = (agent: string, place: number) => `${agent}:place:${place}`;
+/** The one lock every job took before slots existed. Jobs of a build that still has it must not overlap with these. */
+export const legacyToken = (agent: string) => `${agent}:lock`;
+
 export type Gate = {
   agent: string;
   thread: string;
@@ -47,6 +53,8 @@ export type Gate = {
   lock(token: string): Promise<boolean>;
   /** Lets go of a token this run holds. */
   unlock(token: string): void;
+  /** True if another run holds the token. Takes nothing. */
+  probe(token: string): Promise<boolean>;
   stopping(): Promise<boolean>;
   /** Tells the thread the job is queued. Called once. */
   note(): Promise<void>;
@@ -55,25 +63,66 @@ export type Gate = {
 
 export type Entry = { ok: true; slot: number; release(): void } | { ok: false; why: "timeout" | "stopped" };
 
-/** Waits for the thread and for a free slot. Whatever it holds is let go on every way out except a successful entry. */
+/**
+ * Waits for the thread and for a free slot, in order of arrival.
+ *
+ * Order: a job that holds its thread lock takes a place in line (the highest taken place + 1, so never ahead of one who
+ * is already waiting) and moves down as places below it free up. Only the job at place 0 may take a slot, so a newcomer
+ * can't barge past an older job. A job that is still waiting for its thread lock has no place, so a thread blocked
+ * behind its own running job never holds up other threads.
+ *
+ * Whatever is held is let go on every way out except a successful entry. The stop and the deadline are checked before a
+ * slot is taken, so a job that was stopped, or whose hour ran out, never starts.
+ *
+ * With a limit of 1 the job also takes the pre-slot `${agent}:lock`; with more, it waits for it to be free, so a job of
+ * an older build never overlaps a new one.
+ */
 export async function enter(gate: Gate): Promise<Entry> {
   const thread = threadToken(gate.agent, gate.thread);
   const held: string[] = [];
+  let place: number | null = null;
+  const drop = (token: string) => {
+    const at = held.indexOf(token);
+    if (at >= 0) held.splice(at, 1), gate.unlock(token);
+  };
   const release = () => {
     for (const token of held.splice(0)) gate.unlock(token);
   };
+  const take = async (token: string) => {
+    if (!(await gate.lock(token))) return false;
+    held.push(token);
+    return true;
+  };
+  const join = async () => {
+    let top = -1;
+    for (let p = QUEUE_PLACES - 1; p >= 0 && top < 0; p--) if (await gate.probe(placeToken(gate.agent, p))) top = p;
+    for (let p = top + 1; p < QUEUE_PLACES; p++) if (await take(placeToken(gate.agent, p))) return p;
+    return null;
+  };
+  const closeUp = async (at: number) => {
+    while (at > 0 && (await take(placeToken(gate.agent, at - 1)))) {
+      drop(placeToken(gate.agent, at));
+      at--;
+    }
+    return at;
+  };
   try {
     for (let waited = 0; ; waited += gate.pollSeconds) {
-      if (!held.includes(thread) && (await gate.lock(thread))) held.push(thread);
+      if (waited >= gate.queueSeconds) return release(), { ok: false, why: "timeout" };
+      if (!held.includes(thread)) await take(thread);
       if (held.includes(thread)) {
-        for (let slot = 0; slot < gate.limit; slot++) {
-          if (await gate.lock(slotToken(gate.agent, slot))) {
-            held.push(slotToken(gate.agent, slot));
-            return { ok: true, slot, release };
+        place ??= await join();
+        if (place !== null) place = await closeUp(place);
+        if (place === 0) {
+          const entered = await grab(gate, take, drop);
+          if (entered !== null) {
+            // A job that waited is looked at once more: a stop that came while it did must not let it start.
+            if (waited > 0 && (await gate.stopping())) return release(), { ok: false, why: "stopped" };
+            drop(placeToken(gate.agent, 0));
+            return { ok: true, slot: entered, release };
           }
         }
       }
-      if (waited >= gate.queueSeconds) return release(), { ok: false, why: "timeout" };
       if (waited === 0) await gate.note();
       if (await gate.stopping()) return release(), { ok: false, why: "stopped" };
       await gate.wait();
@@ -82,4 +131,13 @@ export async function enter(gate: Gate): Promise<Entry> {
     release();
     throw error;
   }
+}
+
+/** Takes the first free slot (and the pre-slot lock), or nothing. */
+async function grab(gate: Gate, take: (token: string) => Promise<boolean>, drop: (token: string) => void): Promise<number | null> {
+  const legacy = legacyToken(gate.agent);
+  if (gate.limit > 1 ? await gate.probe(legacy) : !(await take(legacy))) return null;
+  for (let slot = 0; slot < gate.limit; slot++) if (await take(slotToken(gate.agent, slot))) return slot;
+  drop(legacy);
+  return null;
 }

@@ -143,14 +143,19 @@ async function network(agent: Agent, access: Access = {}, grant?: Allowed) {
   return { allow };
 }
 
-/** How many jobs this job's agent may run at once. */
-export function limit(input: Job): number {
-  return maxConcurrent(input.agent, process.env);
+/**
+ * Read once, at the start of the run: how many jobs the agent may run at once and which sandbox this job uses (the
+ * agent's one shared sandbox if it runs one job at a time, else one for the thread). The run passes the sandbox to
+ * every later step, so changing the env mid-job can't move a job to another sandbox.
+ */
+export function plan(input: Job): { limit: number; sandbox: string } {
+  const limit = maxConcurrent(input.agent, process.env);
+  return { limit, sandbox: sandboxName(agentOf(input), input.thread, limit) };
 }
 
-/** The sandbox for this job's thread: the agent's one shared sandbox if it runs one job at a time, else its own. */
+/** The sandbox for this job: the one the run chose, or (for a job started before runs chose one) the planned one. */
 function sandboxFor(input: Job): string {
-  return sandboxName(agentOf(input), input.thread, limit(input));
+  return input.sandbox ?? plan(input).sandbox;
 }
 
 async function open(input: Job) {

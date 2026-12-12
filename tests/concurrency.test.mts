@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AGENTS } from "../lib/agents.ts";
-import { enter, type Gate, maxConcurrent, sandboxName, slotToken, threadToken } from "../lib/concurrency.ts";
+import { enter, type Gate, legacyToken, maxConcurrent, placeToken, sandboxName, slotToken, threadToken } from "../lib/concurrency.ts";
 
 /** A fake board of hooks: a token is held by one run until it unlocks, as with the workflow engine. */
 function world() {
@@ -23,6 +23,7 @@ function world() {
     unlock(token) {
       if (held.get(token) === run) held.delete(token);
     },
+    probe: async (token) => held.has(token) && held.get(token) !== run,
     stopping: async () => stops.has(thread),
     note: async () => void log.push(`${run}:queued`),
     wait: async () => void (clock += 20),
@@ -47,7 +48,7 @@ test("(a) two jobs on different threads both start at once, in different slots",
   const b = await enter(w.gate("b", "t2"));
   assert.ok(a.ok && b.ok);
   assert.notEqual(a.ok && a.slot, b.ok && b.slot);
-  assert.deepEqual([...w.held.keys()].sort(), [slotToken("claude", 0), slotToken("claude", 1), threadToken("claude", "t1"), threadToken("claude", "t2")].sort());
+  assert.deepEqual([...w.held.keys()].sort(), [slotToken("claude", 0), slotToken("claude", 1), threadToken("claude", "t1"), threadToken("claude", "t2")].sort(), "no place in line is kept once running");
 });
 
 test("(b) two jobs on one thread never run at once, and the second starts when the first lets go", async () => {
@@ -72,9 +73,11 @@ test("(c) jobs beyond the cap queue, then start once a slot frees", async () => 
   const waiting = enter(w.gate("d", "t4", { wait: async () => { await tick(); } })).then((got) => (fourth = got));
   for (let i = 0; i < 5; i++) await tick();
   assert.equal(fourth, null);
-  // While queued it holds its thread lock, never a slot.
+  // While queued it holds its thread lock and its place in line, never a slot.
   assert.ok(w.held.has(threadToken("claude", "t4")));
-  assert.equal([...w.held.values()].filter((run) => run === "d").length, 1);
+  assert.equal(w.held.get(placeToken("claude", 0)), "d");
+  assert.equal([...w.held.values()].filter((run) => run === "d").length, 2);
+  assert.ok([...w.held.entries()].every(([token, run]) => run !== "d" || !token.includes(":slot:")));
   const freed = running[1];
   assert.ok(freed.ok);
   freed.release();
@@ -146,4 +149,129 @@ test("(d) each concurrent thread has its own sandbox; an agent at 1 keeps its on
   assert.notEqual(sandboxName(claude, "a/b", 3), sandboxName(claude, "a_b", 3));
   // Long ids stay inside the name limit.
   assert.ok(sandboxName(claude, "x".repeat(300), 3).length <= 63);
+});
+
+/** Lets a queued job make `n` polls, one at a time, in a fixed order across jobs. */
+function stepped() {
+  const turns = new Map<string, () => void>();
+  const wait = (run: string) => () => new Promise<void>((resolve) => turns.set(run, resolve));
+  const poll = async (run: string) => {
+    for (let i = 0; i < 50 && !turns.has(run); i++) await tick();
+    const go = turns.get(run);
+    turns.delete(run);
+    go?.();
+    for (let i = 0; i < 20; i++) await tick();
+  };
+  return { wait, poll };
+}
+
+test("a stop that arrives while queued stops the job even if a slot frees at that moment", async () => {
+  const w = world();
+  const full = [await enter(w.gate("a", "t1")), await enter(w.gate("b", "t2")), await enter(w.gate("c", "t3"))];
+  const s = stepped();
+  const waiting = enter(w.gate("d", "t4", { wait: s.wait("d") }));
+  await s.poll("d"); // first poll done, queued
+  w.stops.add("t4");
+  const a = full[0];
+  assert.ok(a.ok);
+  a.release();
+  await s.poll("d");
+  assert.deepEqual(await waiting, { ok: false, why: "stopped" });
+  assert.ok(![...w.held.values()].includes("d"));
+  assert.ok(w.held.has(slotToken("claude", 1)) && !w.held.has(slotToken("claude", 0)), "the freed slot stays free");
+});
+
+test("a job whose hour ran out does not start on a slot that frees at the deadline", async () => {
+  const w = world();
+  const full = [await enter(w.gate("a", "t1")), await enter(w.gate("b", "t2")), await enter(w.gate("c", "t3"))];
+  const s = stepped();
+  const waiting = enter(w.gate("d", "t4", { queueSeconds: 40, wait: s.wait("d") }));
+  await s.poll("d"); // waited 0 -> 20
+  await s.poll("d"); // waited 20 -> 40
+  const a = full[0];
+  assert.ok(a.ok);
+  a.release(); // free just as the deadline arrives
+  await s.poll("d");
+  assert.deepEqual(await waiting, { ok: false, why: "timeout" });
+  assert.ok(![...w.held.values()].includes("d"));
+});
+
+test("an older waiter gets the freed slot; a newcomer cannot barge past it", async () => {
+  const w = world();
+  const full = [await enter(w.gate("a", "t1")), await enter(w.gate("b", "t2")), await enter(w.gate("c", "t3"))];
+  const s = stepped();
+  const results: Record<string, Awaited<ReturnType<typeof enter>>> = {};
+  const old = enter(w.gate("old", "t4", { wait: s.wait("old") })).then((r) => (results.old = r));
+  await s.poll("old");
+  const a = full[0];
+  assert.ok(a.ok);
+  a.release();
+  // The newcomer arrives while the slot is free and the older job has not polled yet.
+  const fresh = enter(w.gate("new", "t5", { wait: s.wait("new") })).then((r) => (results.new = r));
+  for (let i = 0; i < 30; i++) await tick();
+  assert.equal(results.new, undefined, "the newcomer waits");
+  assert.ok(![...w.held.values()].includes("new") || w.held.get(slotToken("claude", 0)) !== "new");
+  await s.poll("old");
+  await old;
+  assert.ok((results.old as { ok?: boolean } | undefined)?.ok);
+  // The newcomer starts only once another slot frees.
+  const b = full[1];
+  assert.ok(b.ok);
+  b.release();
+  await s.poll("new");
+  await fresh;
+  assert.ok((results.new as { ok?: boolean } | undefined)?.ok);
+});
+
+test("a job blocked by its own thread does not hold up other threads", async () => {
+  const w = world();
+  const running = await enter(w.gate("a", "t1")); // slot 0
+  assert.ok(running.ok);
+  const s = stepped();
+  const blocked = enter(w.gate("b", "t1", { wait: s.wait("b") })); // older, but its thread is busy
+  await s.poll("b");
+  const other = await enter(w.gate("c", "t2")); // a free slot exists and b holds no place
+  assert.ok(other.ok);
+  running.release();
+  await s.poll("b");
+  const got = await blocked;
+  assert.ok(got.ok);
+});
+
+test("places are released: a finished queue leaves no place hooks behind", async () => {
+  const w = world();
+  const a = await enter(w.gate("a", "t1"));
+  assert.ok(a.ok);
+  assert.ok([...w.held.keys()].every((token) => !token.startsWith("claude:place:")));
+  a.release();
+  assert.equal(w.held.size, 0);
+  const full = [await enter(w.gate("x", "t1")), await enter(w.gate("y", "t2")), await enter(w.gate("z", "t3"))];
+  assert.ok(full.every((r) => r.ok));
+  assert.deepEqual(await enter(w.gate("d", "t4", { queueSeconds: 40 })), { ok: false, why: "timeout" });
+  assert.ok([...w.held.keys()].every((token) => !token.startsWith("claude:place:")));
+  assert.ok(!w.held.has(placeToken("claude", 0)));
+});
+
+test("an old build's lock keeps a new job out, and a limit of 1 takes it", async () => {
+  const w = world();
+  w.held.set(legacyToken("claude"), "old-build");
+  assert.deepEqual(await enter(w.gate("a", "t1", { queueSeconds: 40 })), { ok: false, why: "timeout" });
+  assert.equal(w.held.size, 1);
+  const w2 = world();
+  const one = await enter(w2.gate("a", "t1", { limit: 1 }));
+  assert.ok(one.ok);
+  assert.equal(w2.held.get(legacyToken("claude")), "a");
+  if (one.ok) one.release();
+  assert.equal(w2.held.size, 0);
+});
+
+test("the office shows an agent working while any of its jobs runs, even if the worker says idle", async () => {
+  const { readOffice, withRunning } = await import("../lib/office.ts");
+  const office = readOffice({ roster: [{ id: "claude", name: "Claude" }, { id: "codex", name: "Codex" }], statuses: { claude: { state: "idle" }, codex: { state: "idle" } } });
+  const shown = withRunning(office, { claude: 2 });
+  const claude = shown.agents.find((a) => a.id === "claude");
+  assert.equal(claude?.state, "working");
+  assert.match(claude?.line ?? "", /2 jobs/);
+  assert.equal(shown.agents.find((a) => a.id === "codex")?.state, "idle");
+  assert.equal(shown.agents[0].id, "claude", "busy agents sort first");
 });
