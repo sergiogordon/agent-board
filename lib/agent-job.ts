@@ -2,6 +2,7 @@ import { type NetworkPolicyRule, Sandbox } from "@vercel/sandbox";
 import { getVercelOidcToken } from "@vercel/oidc";
 import { getWorkflowMetadata } from "workflow";
 import { type Access, accessRules, type Allowed, mayAccess, PUSH_BRANCH } from "@/lib/access";
+import { maxConcurrent, sandboxName } from "@/lib/concurrency";
 import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
 import { signTicket } from "@/lib/broker";
@@ -142,9 +143,20 @@ async function network(agent: Agent, access: Access = {}, grant?: Allowed) {
   return { allow };
 }
 
-async function open(agent: Agent) {
+/** How many jobs this job's agent may run at once. */
+export function limit(input: Job): number {
+  return maxConcurrent(input.agent, process.env);
+}
+
+/** The sandbox for this job's thread: the agent's one shared sandbox if it runs one job at a time, else its own. */
+function sandboxFor(input: Job): string {
+  return sandboxName(agentOf(input), input.thread, limit(input));
+}
+
+async function open(input: Job) {
+  const agent = agentOf(input);
   return Sandbox.getOrCreate({
-    name: agent.sandbox,
+    name: sandboxFor(input),
     resources: { vcpus: 2 },
     // Short, so a sandbox with no job soon stops itself. `keepUp` makes room for one.
     timeout: LIMITS.idleSeconds * 1000,
@@ -271,7 +283,7 @@ export async function launch(input: Job, status: string, began: number, memory: 
     if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
     if (!/^sk-ant-oat01-[\w-]{40,}$/.test(token)) return { ok: false, reason: "My Claude sign-in on the site doesn't look right: it should start with sk-ant-oat01- and be one unbroken line. Add it again, then tag me." };
   }
-  const sandbox = await open(agent);
+  const sandbox = await open(input);
   const dir = folder(input);
   const work = `${HOME}/work/${slug(input.thread)}`;
 
@@ -322,7 +334,7 @@ echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 export async function check(input: Job, status: string, began: number): Promise<string> {
   const dir = folder(input);
   const agent = agentOf(input);
-  const sandbox = await open(agent);
+  const sandbox = await open(input);
   // A gateway agent's Vercel identity and a GitHub App token last about an hour, so a long job renews them every few minutes.
   if ((agent.gateway || hasApp(process.env)) && (await shell(sandbox, renewalDue(dir))).out === "due") {
     // If the approved repository can't be shown to be the same any more, nothing is renewed and the tokens run out.
@@ -342,13 +354,13 @@ else echo lost; fi`,
 }
 
 export async function halt(input: Job) {
-  await shell(await open(agentOf(input)), `pkill -TERM -P "$(cat ${folder(input)}/pid)"; true`);
+  await shell(await open(input), `pkill -TERM -P "$(cat ${folder(input)}/pid)"; true`);
 }
 
 export async function collect(input: Job, state: string, stopped: boolean): Promise<{ note: string | null; text: string | null; full?: string }> {
   const agent = agentOf(input);
   const dir = folder(input);
-  const sandbox = await open(agent);
+  const sandbox = await open(input);
   if (state === "running") await halt(input);
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
@@ -428,7 +440,7 @@ export async function report(input: Job, note: string | null, answer: string | n
 }
 
 export async function shutDown(input: Job) {
-  const sandbox = await Sandbox.get({ name: agentOf(input).sandbox }).catch(() => null);
+  const sandbox = await Sandbox.get({ name: sandboxFor(input) }).catch(() => null);
   if (!sandbox || sandbox.status !== "running") return;
   // Takes the Vercel token and any approved writes back off while the sandbox rests.
   await sandbox.update({ networkPolicy: await network(agentOf(input)) }).catch(() => {});
