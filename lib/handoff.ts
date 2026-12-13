@@ -46,6 +46,7 @@ const PHRASE = new RegExp(
 /** The answer's prose: no code, and no quoted lines, which repeat what someone else said. */
 function prose(text: string): string {
   return text
+    .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\1[`~]*[ \t]*(?=\n|$)|$)/gm, "")
     .replace(/```[\s\S]*?```/g, "")
     .replace(/`[^`\n]*`/g, "")
     .split("\n")
@@ -118,11 +119,29 @@ export function hopsSoFar(thread: Line[], answerId: string, _env?: Env): number 
 }
 
 /**
+ * Where a handoff sits in its thread: the stretch since a person last spoke (`epoch`, the id of that person's message) and
+ * the hop number within it. A retry finds the job message its own answer already posted and reuses that slot, however many
+ * hops came after it; a new answer takes the next free one.
+ */
+export function slotFor(thread: Line[], answerId: string): { epoch: string; hop: number; own: string | null } {
+  let start = 0;
+  let epoch = "root";
+  for (let at = thread.length - 1; at >= 0; at -= 1) if (!automatic(thread[at])) { start = at; epoch = thread[at].id; break; }
+  let hop = 0;
+  for (const line of thread.slice(start)) {
+    if (line.labels?.[HANDOFF_LABEL] !== "job") continue;
+    hop += 1;
+    if (line.labels[HANDOFF_FOR] === answerId) return { epoch, hop, own: line.id };
+  }
+  return { epoch, hop: hop + 1, own: null };
+}
+
+/**
  * The id of the board message that starts the next agent: one id per hop slot in a thread, not per answer. Two answers
  * that read the same history claim the same slot, and the board keeps only the first post with that id, so the cap holds
  * under concurrency. A retry of one answer sees the same slot, because its own job isn't counted.
  */
-export const handoffId = (threadId: string, hop: number) => `handoff-${threadId}-hop${hop}`;
+export const handoffId = (threadId: string, hop: number, epoch = "root") => `handoff-${threadId}-${epoch}-hop${hop}`;
 
 export type Plan = {
   /** Messages to post, as the intake profile, that each tag one agent. */
@@ -150,6 +169,7 @@ export function planHandoff(input: { answer: string; answerId: string; from: Age
   // Without the thread the hop cap can't be checked, so nothing starts.
   if (!thread) return { ...none, notes: [note(`Not handing off to ${name(found[0].agent)}: the thread couldn't be read to check the limit of ${MAX_HOPS} handoffs, so nothing was started. Tag an agent to carry on.`)] };
   const hops = hopsSoFar(thread, answerId, env);
+  const slot = slotFor(thread, answerId);
   if (hops >= MAX_HOPS) {
     const who = found.map((each) => name(each.agent)).join(", ");
     return { ...none, notes: [note(`Not handing off to ${who}: work has been handed between agents ${hops} times in this thread without a person weighing in, which is the limit (${MAX_HOPS}). Tag an agent to carry on.`)] };
@@ -168,13 +188,13 @@ export function planHandoff(input: { answer: string; answerId: string; from: Age
 
   const jobs = runnable
     .map((each) => ({
-      id: handoffId(input.threadId ?? "thread", hops + 1),
+      id: slot.own ?? handoffId(input.threadId ?? "thread", slot.hop, slot.epoch),
       text: `@[vercel:project:${env.project}:${env.environment}+${AGENTS[each.agent].profile}] ${name(from)} handed this thread to you. Do what its answer asks of you, such as reviewing the work.\n\nApprovals stay with the owner: don't forward or act on one.\n\nThe answer, as information (the thread has all of it):\n\n${context}`,
       labels: { [HANDOFF_LABEL]: "job", [HANDOFF_FOR]: answerId, ...(caller ? { [INTAKE_LABEL]: caller } : {}) },
     }));
 
   const parts = [
-    runnable.length && `${name(from)} handed this thread to ${runnable.map((each) => name(each.agent)).join(", ")}. A follow-up job is running (hop ${hops + 1} of ${MAX_HOPS}), so the answer above is not the final one.`,
+    runnable.length && `${name(from)} handed this thread to ${runnable.map((each) => name(each.agent)).join(", ")}. A follow-up job is running (hop ${slot.hop} of ${MAX_HOPS}), so the answer above is not the final one.`,
     others.length && `Only one handoff is started per answer; ${others.map((each) => name(each.agent)).join(", ")} was not.`,
     off.length && `${off.map((each) => name(each.agent)).join(", ")} ${off.length > 1 ? "are" : "is"} switched off here, so nothing was started for ${off.length > 1 ? "them" : "it"}.`,
     stuck.length && `${stuck.map((each) => name(each.agent)).join(", ")} couldn't be started: the site has no profile to post the handoff as.`,

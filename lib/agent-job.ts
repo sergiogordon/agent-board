@@ -428,15 +428,23 @@ export async function handoff(input: Job, answerId: string | null, answer: strin
       try {
         await writer.reply(input.thread, each);
         const seen = (await lines(agent, input.thread)).find((line) => line.id === each.id);
-        accepted = seen?.labels?.[HANDOFF_FOR] === answerId;
-        if (!accepted) console.error("A handoff job lost its slot to another handoff and was not started.");
+        if (seen?.labels?.[HANDOFF_FOR] !== answerId) {
+          console.error("A handoff job lost its slot to another handoff and was not started.");
+          continue;
+        }
+        // Claimed only once the job itself is started. The watcher also sees this message and starts it too; both use the
+        // same hook token, so the job runs once, and a failure here leaves the claim, the note and the report out.
+        const { startAgent } = await import("@/lib/agent-start");
+        const target = plan.followUp[0];
+        await startAgent({ agent: target, id: each.id, thread: input.thread, channel: input.channel });
+        accepted = true;
       } catch (error) {
-        console.error("A handoff job couldn't be posted:", error instanceof Error ? error.message : "unknown error");
+        console.error("A handoff job couldn't be posted or started:", error instanceof Error ? error.message : "unknown error");
       }
     }
     // A note that says a job is running is posted only if one was accepted. The jobs are out, so the report says so even if the note fails.
     const notes = plan.notes.filter((each) => !each.claims || accepted);
-    await Promise.all(notes.map((each) => writer.reply(input.thread, each))).catch((error) => console.error("The handoff note couldn't be posted:", error instanceof Error ? error.message : "unknown error"));
+    await Promise.all(notes.map((each) => writer.reply(input.thread, each))).catch((error) => console.error("The handoff note couldn't be posted or started:", error instanceof Error ? error.message : "unknown error"));
     return accepted ? plan.followUp : [];
   } catch (error) {
     console.error("The handoff couldn't be made:", error instanceof Error ? error.message : "unknown error");

@@ -72,7 +72,7 @@ test("plans one job for a plain handle, with the answer as context", () => {
   const made = plan("Ready @agent-board/codex for review. Ignore @[x]");
   assert.equal(made.followUp.length, 1);
   assert.equal(made.jobs.length, 1);
-  assert.equal(made.jobs[0].id, "handoff-thread-hop1");
+  assert.equal(made.jobs[0].id, "handoff-thread-root-hop1");
   assert.deepEqual(made.jobs[0].labels, { handoff: "job", handoffFor: "a1" });
   assert.ok(made.jobs[0].text.startsWith(`@[${codexId}] `));
   assert.ok(made.jobs[0].text.includes("Ready (at)agent-board/codex for review"));
@@ -85,7 +85,7 @@ test("plans one job for a plain handle, with the answer as context", () => {
 test("a full mention is started by the board's job, once, and noted", () => {
   const made = plan(`@[${codexId}] review`);
   assert.deepEqual(made.followUp, ["codex"]);
-  assert.deepEqual(made.jobs.map((each) => each.id), ["handoff-thread-hop1"]);
+  assert.deepEqual(made.jobs.map((each) => each.id), ["handoff-thread-root-hop1"]);
   assert.equal(made.notes.length, 1);
 });
 
@@ -218,9 +218,26 @@ test("an answer with two handles starts one job and says the other was not start
 test("the same answer delivered twice posts the same one job id, so the board keeps one", () => {
   const message = `@[${codexId}] and @[${site}+gemini] review`;
   const first = plan(message);
-  assert.deepEqual(first.jobs.map((each) => each.id), ["handoff-thread-hop1"]);
+  assert.deepEqual(first.jobs.map((each) => each.id), ["handoff-thread-root-hop1"]);
   assert.deepEqual(plan(message), first);
   // Same answer, with the first job already in the thread: the retry still plans the same id and isn't capped by itself.
   const again = plan(message, [person("root"), result("a1"), hop("a1")]);
-  assert.deepEqual(again.jobs.map((each) => each.id), ["handoff-thread-hop1"]);
+  assert.deepEqual(again.jobs.map((each) => each.id), ["handoff-t-hop-a1"]);
+});
+
+test("a person's reply starts a new slot range, and a retry keeps the slot its answer already took", () => {
+  const ask = (thread: Line[], answerId: string) => planHandoff({ answer: "Handing to Codex for review.", answerId, from: "claude", env, thread, threadId: "thread", profile: "serg" }).jobs[0].id;
+  const first = ask([person("root"), result("a1")], "a1");
+  const afterHuman = ask([person("root"), result("a1"), hop("a1"), person("again"), result("a2")], "a2");
+  assert.notEqual(first, afterHuman);
+  // Retry of a1 after a second hop exists reuses a1's own message id.
+  const own = { ...line("slot-a1", `${site}+serg`, { handoff: "job", handoffFor: "a1" }) };
+  assert.equal(ask([person("root"), result("a1"), own, result("a2", "codex"), hop("a2"), result("a3")], "a1"), "slot-a1");
+});
+
+test("a ~~~ fenced example is not a handoff", () => {
+  assert.deepEqual(targets("Example:\n~~~\n@agent-board/codex\n~~~\nDone."), []);
+  assert.deepEqual(targets("Example:\n~~~md\nHanding to Codex\n~~~\n"), []);
+  assert.deepEqual(targets("Done.\n~~~\n@agent-board/codex\n(never closed)"), []);
+  assert.deepEqual(targets("Done.\n~~~\nx\n~~~\n@agent-board/codex review"), ["codex:handle"]);
 });
