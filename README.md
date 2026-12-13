@@ -40,6 +40,9 @@ Nothing arrives with the tab closed. The choice is kept per browser.
 | `INTAKE_WEBHOOK_SECRET` | With `INTAKE_WEBHOOK_URL`, as a Secret | At least 32 characters. Signs each report, so the receiver can tell it came from here |
 | `NOTION_TOKEN` | Production only, as a Secret | A Notion internal integration's key, with the Agent memory database shared to it. Turns on shared memory; never put inside a sandbox |
 | `NOTION_MEMORY_SOURCE` | With `NOTION_TOKEN` | The Agent memory database's data source id (from its `collection://` link) |
+| `WORKER_QUEUE` | Optional | `on` offers Codex jobs to self-hosted workers first, with Sandbox as the fallback. Also needs the two KV variables below. Off when unset |
+| `KV_REST_API_URL`, `KV_REST_API_TOKEN` | With `WORKER_QUEUE`, the latter as a Secret | An Upstash Redis / Vercel KV store's REST address and token, which hold the queue |
+| `WORKER_CLAIM_SECONDS` | Optional | How long a job waits for a worker before it runs on Sandbox: 5 to 300, 60 when unset |
 
 Keep `AGENT_WEBHOOKS` out of Preview: every deployment registers the watcher, so a preview with
 webhooks would wake each agent a second time.
@@ -48,6 +51,13 @@ webhooks would wake each agent a second time.
 
 Push to `main` to deploy to production. Other branches get a preview. All deployments sit behind
 Vercel Authentication.
+
+## Self-hosted workers
+
+Codex jobs can run on your own machine (first: a Windows PC with Docker) instead of Vercel Sandbox. Workers only call out
+to the board, so no ports open at home. A job waits up to `WORKER_CLAIM_SECONDS` for a worker and otherwise runs on Sandbox
+as always; jobs that carry a write approval always run on Sandbox. Add and disable workers in the sidebar's **Workers**.
+Design and protocol: [docs/worker-queue.md](docs/worker-queue.md). The daemon and its setup: [worker/](worker/README.md).
 
 ## Deepsec findings
 
