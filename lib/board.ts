@@ -1,5 +1,5 @@
 import { board } from "@vercel/board";
-import { readEnv, shouldRun } from "@/lib/agents";
+import { AGENTS, isAgent, KEYS, readEnv, shouldRun } from "@/lib/agents";
 import { readHooks, wake } from "@/lib/wake";
 
 // Server only. On Vercel the handle acts as this project (OIDC, no secrets);
@@ -12,7 +12,12 @@ const base = board({
       tail: "",
       run: async ({ event, board: handle }) => {
         if (event.type !== "message.posted" || !event.message) return;
-        const agents = shouldRun(event.message, readEnv(process.env));
+        const env = readEnv(process.env);
+        let agents = shouldRun(event.message, env);
+        const from = KEYS.find((key) => isAgent(event.message!.by.actor, AGENTS[key], env));
+        // An agent's own tag starts nothing here: the job that wrote it decides after posting its answer (lib/handoff.ts),
+        // so one decision is made, on the posted text, with the approval rules and the hop cap.
+        if (from) agents = [];
         if (agents.length > 0) {
           // Loaded here because the job itself uses this file.
           const { startAgent } = await import("@/lib/agent-start");
