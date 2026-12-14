@@ -205,3 +205,29 @@ test("the real key is not in anything the runner writes or prints, and no login 
 test("no Gemini subscription-login code is left", () => {
   assert.ok(!/oauth_creds|OAUTH_CREDS|oauth-personal/.test(GEMINI_RUN_SCRIPT));
 });
+
+test("a structured CLI error keeps its status: a 403 on stdout with empty stderr still switches to the gateway", () => {
+  const structured: Reply = { code: 1, out: { session_id: "s", error: { type: "ApiError", message: "The caller does not have permission", code: 403 } } };
+  const j = job([structured], ["api", "gateway"]);
+  assert.equal(j.run().status, 0);
+  assert.equal(j.calls().length, 1);
+  assert.ok(j.gateway());
+});
+
+test("an explicit quota reason outranks generic rate-limit wording; rate limits and 5xx stay on the API lane", () => {
+  const quota = '{"error":{"code":429,"message":"Too many requests","status":"RESOURCE_EXHAUSTED","reason":"quota_exceeded"}}';
+  assert.equal(classify(quota), "switch");
+  const j = job([fail(quota)], ["api", "gateway"]);
+  assert.equal(j.run().status, 0);
+  assert.equal(j.calls().length, 1);
+  assert.ok(j.gateway());
+  const limited: Reply = { code: 1, out: { session_id: "s", error: { message: "Too many requests", code: 429, reason: "rate_limit_exceeded" } } };
+  const k = job([limited, ok("later")], ["api", "gateway"]);
+  assert.equal(k.run().status, 0);
+  assert.equal(k.calls().length, 2);
+  assert.ok(!k.gateway());
+  const five: Reply = { code: 1, out: { session_id: "s", error: { message: "boom", code: 503 } } };
+  const m = job([five, ok("later")], ["api", "gateway"]);
+  assert.equal(m.run().status, 0);
+  assert.ok(!m.gateway());
+});

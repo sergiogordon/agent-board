@@ -83,6 +83,10 @@ function classify(text) {
   if (code === 401 || code === 403 || status === "UNAUTHENTICATED" || status === "PERMISSION_DENIED" || /API_KEY_INVALID|API key not valid/i.test(t)) return "switch";
   if (status === "FAILED_PRECONDITION") return "switch";
   if (code === 429 || (!code && /\b429\b/.test(t))) {
+    // An explicit reason outranks wording: "Too many requests" with reason quota_exceeded is still a quota.
+    const reason = (/"reason"\s*:\s*"([^"]+)"/.exec(t) || [])[1] || "";
+    if (/^quota_exceeded$/i.test(reason)) return "switch";
+    if (/^(rate_limit_exceeded|too_many_requests)$/i.test(reason)) return "retry";
     if (/rate_limit_exceeded|too_many_requests|too many requests|PerMinute/i.test(t)) return "retry";
     if (/quota_exceeded|exceeded your current quota|PerDay|billing|depleted/i.test(t)) return "switch";
     return "retry";
@@ -105,12 +109,12 @@ function read(stdout) {
     try {
       const data = JSON.parse(raw.slice(start));
       if (data && typeof data === "object") {
-        if (data.error) return { answer: "", message: String((data.error && data.error.message) || "unknown error") };
-        if (typeof data.response === "string") return { answer: data.response, message: "" };
+        if (data.error) return { answer: "", message: String((data.error && data.error.message) || "unknown error"), detail: JSON.stringify(data.error) };
+        if (typeof data.response === "string") return { answer: data.response, message: "", detail: "" };
       }
     } catch {}
   }
-  return { answer: "", message: "" };
+  return { answer: "", message: "", detail: "" };
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -173,7 +177,7 @@ async function main() {
     let last = null;
     for (let tries = 0; ; tries += 1) {
       last = await spawnOnce(via, prompt);
-      const { answer, message } = read(last.out);
+      const { answer, message, detail } = read(last.out);
       if (!last.unavailable && last.code === 0 && answer) {
         fs.writeFileSync(path.join(dir, "result.json"), JSON.stringify({ subtype: "success", is_error: false, result: answer }));
         attempts.push({ path: via, result: "ok" });
@@ -184,7 +188,8 @@ async function main() {
         break;
       }
       const tail = String(last.err).slice(-4000);
-      let kind = classify(message);
+      // The whole structured error (code, status, reason, message) is classified, not just its message.
+      let kind = classify(detail || message);
       if (kind === "other") kind = classify(tail);
       note("[" + via + "] " + (message || tail).slice(0, 400));
       result = kind;
