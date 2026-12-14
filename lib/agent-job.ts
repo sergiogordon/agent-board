@@ -9,6 +9,7 @@ import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
 import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
+import { GEMINI_CLI_VERSION, GEMINI_KEY_HOST, GEMINI_PLACEHOLDER, GEMINI_RUN_SCRIPT, geminiKey, geminiPaths, readRoute, routeNote } from "@/lib/gemini";
 import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
 import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
@@ -139,6 +140,9 @@ async function network(agent: Agent, access: Access = {}, grant?: Allowed) {
     const [host, token] = agent.key === "claude" ? ["api.anthropic.com", claudeToken()] : [GATEWAY, await gatewayToken()];
     allow[host] = [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
   }
+  // The Gemini API key is added to requests for Google's API here, outside the sandbox, never put inside it.
+  const apiKey = agent.key === "gemini" ? geminiKey(process.env) : null;
+  if (apiKey) allow[GEMINI_KEY_HOST] = [{ transform: [{ headers: { "x-goog-api-key": apiKey } }] }];
   return { allow };
 }
 
@@ -201,7 +205,25 @@ export async function stopping(input: Job): Promise<boolean> {
   return stopRequested(await lines(agentOf(input), input.thread), input.id, readEnv(process.env), siteProfile());
 }
 
+/** The Gemini paths this job may take: the CLI on an API key, then AI Gateway. Gateway alone means the CLI isn't used. */
+function geminiRoute(agent: Agent) {
+  return agent.harness === "gemini-cli" ? geminiPaths(process.env) : [];
+}
+
 function command(agent: Agent, dir: string, work: string): string {
+  const paths = geminiRoute(agent);
+  if (paths.length > 1) {
+    // The runner tries each path in turn; the AI Gateway command is its last resort (gateway.sh, written beside it).
+    const key = paths.includes("api") ? `export GEMINI_API_KEY=${GEMINI_PLACEHOLDER}\n` : "";
+    return `export PATH=${HOME}/.local/bin:$PATH
+command -v gemini >/dev/null || npm install -g --prefix ${HOME}/.local @google/gemini-cli@${GEMINI_CLI_VERSION} >/dev/null 2>> ${dir}/errors.log
+${key}timeout --kill-after=15 ${LIMITS.jobSeconds} node ${dir}/gemini-run.cjs --dir ${dir} --work ${work} --paths ${paths.join(",")} 2>> ${dir}/errors.log`;
+  }
+  return gateway(agent, dir, work);
+}
+
+/** The Codex or Claude Code command; for a Gemini job, the AI Gateway one. */
+function gateway(agent: Agent, dir: string, work: string): string {
   const limit = `timeout --kill-after=15 ${LIMITS.jobSeconds}`;
   if (agent.key === "codex") {
     return `setpriv --ambient-caps=-all --inh-caps=-all ${limit} codex exec --ephemeral --skip-git-repo-check --json -C ${work} -o ${dir}/answer.md - < ${dir}/prompt.md > ${dir}/events.jsonl 2> ${dir}/errors.log`;
@@ -265,7 +287,8 @@ export async function remember(input: Job, answer: string): Promise<void> {
 export async function launch(input: Job, status: string, began: number, memory: { notes: string } | null = null): Promise<{ ok: true } | { ok: false; reason: string }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
-  if (agent.gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
+  // With a Gemini key set, AI Gateway is only the last resort, so the job can start without its identity.
+  if (agent.gateway && geminiRoute(agent).length <= 1 && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
   if (agent.key === "claude") {
     const token = claudeToken();
     if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
@@ -311,6 +334,12 @@ echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
   await sandbox.writeFiles([
     ...(agent.key === "codex" ? [{ path: `${HOME}/.codex/config.toml`, content: Buffer.from(CODEX_CONFIG) }] : []),
     ...(grant?.branches?.broker ? [{ path: PUSH_BRANCH, content: Buffer.from(PUSH_BRANCH_SCRIPT), mode: 0o755 }] : []),
+    ...(geminiRoute(agent).length > 1
+      ? [
+          { path: `${dir}/gemini-run.cjs`, content: Buffer.from(GEMINI_RUN_SCRIPT), mode: 0o700 },
+          { path: `${dir}/gateway.sh`, content: Buffer.from(`cd ${work} || exit 1\n${gateway(agent, dir, work)}\n`), mode: 0o700 },
+        ]
+      : []),
     { path: `${dir}/prompt.md`, content: Buffer.from(text) },
     { path: `${dir}/run.sh`, content: Buffer.from(run), mode: 0o700 },
   ]);
@@ -352,7 +381,8 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   if (state === "running") await halt(input);
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
-  const signIns = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken(), await gatewayToken()];
+  const geminiSecrets = agent.key === "gemini" ? [geminiKey(process.env) ?? ""] : [];
+  const signIns = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken(), await gatewayToken(), ...geminiSecrets];
   const secrets = [...signIns, vercelToken(agent) ?? ""];
   const code = await read(`${dir}/exit`, 10);
   let answer = "";
@@ -364,17 +394,21 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
     ({ answer, problem } = readClaude(await read(`${dir}/result.json`, 200_000)));
     if (!problem) problem = await read(`${dir}/errors.log`, 500);
   }
+  // Which Gemini path ran, said on the status post. Nothing when the job ran on AI Gateway alone, as before.
+  const via = geminiRoute(agent).length > 1 ? routeNote(readRoute(await read(`${dir}/route.json`, 10_000))) : null;
+  const noted = (text: string) => [text, via].filter(Boolean).join("\n\n");
   answer = redact(answer, secrets);
   problem = redact(problem, secrets).slice(0, 500);
   const seconds = Number((await shell(sandbox, `echo $(( $(date +%s) - $(cat ${dir}/began) ))`)).out) || 0;
   await shell(sandbox, `rm -rf ${dir}`);
 
-  if (stopped) return { note: `Stopped after ${took(seconds)}.`, text: null };
-  if (code === "124" || code === "137" || state === "running") return { note: `Stopped at the ${LIMITS.jobSeconds / 60}-minute limit.`, ...shown(answer) };
+  if (stopped) return { note: noted(`Stopped after ${took(seconds)}.`), text: null };
+  if (code === "124" || code === "137" || state === "running") return { note: noted(`Stopped at the ${LIMITS.jobSeconds / 60}-minute limit.`), ...shown(answer) };
   if (state === "lost") return { note: "My sandbox restarted partway, so the job was lost. Tag me again.", text: null };
-  if (code !== "0" || !answer) return { note: `I couldn't finish (exit ${code || "unknown"}).${problem ? `\n\n\`\`\`\n${problem}\n\`\`\`` : ""}`, text: null };
-  // No "Done" line: the answer is the news, and settle removes the status line.
-  return { note: null, ...shown(answer) };
+  if (code !== "0" || !answer) return { note: noted(`I couldn't finish (exit ${code || "unknown"}).${problem ? `\n\n\`\`\`\n${problem}\n\`\`\`` : ""}`), text: null };
+  // No "Done" line: the answer is the news, and settle removes the status line. A Gemini job with a key set
+  // keeps its status line, which says which path ran.
+  return { note: via, ...shown(answer) };
 }
 
 /** The board's copy of an answer, and the whole answer too when the board's is cut short, for the report hook. */
