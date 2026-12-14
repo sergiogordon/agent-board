@@ -27,6 +27,8 @@ Nothing arrives with the tab closed. The choice is kept per browser.
 | `CLAUDE_CODE_OAUTH_TOKEN` | With `CLAUDE_RUNNER`, as a Secret | From `claude setup-token`; save it with `sh scripts/save-claude-token.sh`. Added to requests by the sandbox firewall, never put inside the sandbox |
 | `GEMINI_RUNNER` | One environment only | `on` lets a tag start Gemini, through this team's AI Gateway. No key needed |
 | `GEMINI_MODEL` | Optional | Any AI Gateway model for Gemini; `google/gemini-4-neon` when unset |
+| `GEMINI_API_KEY` | Optional, as a Secret | Gemini jobs run the real Gemini CLI on this API key first. The sandbox holds only a placeholder: the firewall adds the real `x-goog-api-key` header for `generativelanguage.googleapis.com`. Never logged or posted |
+| `GEMINI_CLI_MODEL` | Optional | A native Gemini model name for the CLI (`-m`); the CLI's default when unset |
 | `DEEPSEEK_RUNNER` | One environment only | `on` lets a tag start DeepSeek, through this team's AI Gateway. No key needed |
 | `DEEPSEEK_MODEL` | Optional | Any AI Gateway model for DeepSeek; `deepseek/deepseek-v4.1-flash-1017` when unset |
 | `AGENT_VERCEL_TOKEN` | Optional, as a Secret | A Vercel token for reading deployments and logs; save it with `sh scripts/save-vercel-token.sh` |
@@ -235,6 +237,11 @@ back and forth in a thread for as long as the work needs. A person replying `sto
   `deepseek/deepseek-v4.1-flash-1017`. Another is one `gatewayAgent(...)` line in `lib/agents.ts`. The firewall adds the
   deployment's own Vercel identity to requests for `ai-gateway.vercel.sh` and renews it while a job runs, so there is
   no key at all. Usage is billed to this team's AI Gateway.
+- Gemini with `GEMINI_API_KEY` set runs `gemini -p -o json` (lib/gemini.ts) instead: API key first, then the AI Gateway
+  path above. Money, quota and key errors (402, quota 429, 401, 403, `FAILED_PRECONDITION`) switch to AI Gateway once;
+  rate-limit 429s and 5xx are retried with backoff and never switch. If the CLI can't run, the job runs on AI Gateway.
+  The job's status line says which path ran. With no key set nothing changes. The CLI is installed into the sandbox on
+  first use. The lanes are an ordered list (`geminiPaths`), so another can be added later.
 
 ## Access to your services
 

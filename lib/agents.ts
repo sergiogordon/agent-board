@@ -4,6 +4,7 @@
  */
 import { type Access, accessNote, type Allowed } from "./access.ts";
 import { approvalLine } from "./approval.ts";
+import { GEMINI_HOSTS } from "./gemini.ts";
 import { MAX_FACT, MAX_FACTS } from "./memory.ts";
 import { mentioned } from "./wake.ts";
 
@@ -46,8 +47,8 @@ export type Agent = {
   hosts: string[];
   /** Who it talks to for its model, as the prompt says it. */
   maker: string;
-  /** The program that does the work: Codex's own CLI, or Claude Code (which the AI Gateway agents also run). */
-  harness: "codex" | "claude-code";
+  /** The program that does the work: Codex's own CLI, Claude Code (which the AI Gateway agents also run), or the Gemini CLI. */
+  harness: "codex" | "claude-code" | "gemini-cli";
   /** For agents on Vercel AI Gateway: the model they use, unless the named env var names another gateway model. */
   gateway?: { model: string; env: string };
 };
@@ -74,7 +75,11 @@ export const AGENTS: Record<AgentKey, Agent> = {
     maker: "Anthropic",
     harness: "claude-code",
   },
-  gemini: gatewayAgent("gemini", "Gemini", "Google", "google/gemini-4-neon"),
+  // The Gemini CLI on an API key, (lib/gemini.ts); AI Gateway when it is unset or can't be used.
+  gemini: (() => {
+    const base = gatewayAgent("gemini", "Gemini", "Google", "google/gemini-4-neon");
+    return { ...base, hosts: [...base.hosts, ...GEMINI_HOSTS], harness: "gemini-cli" as const };
+  })(),
   deepseek: gatewayAgent("deepseek", "DeepSeek", "DeepSeek", "deepseek/deepseek-v4.1-flash-1017"),
 };
 
@@ -271,7 +276,7 @@ export function redact(text: string, secrets: string[] = []): string {
   for (const secret of secrets) if (secret.length >= 12) safe = safe.split(secret).join("[removed]");
   return safe
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(\.[A-Za-z0-9_-]*)?/g, "[removed]")
-    .replace(/\b(sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|vc[a-z]_[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})/g, "[removed]")
+    .replace(/\b(sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|vc[a-z]_[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z_-]{20,}|GOCSPX-[0-9A-Za-z_-]{20,})/g, "[removed]")
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[removed]");
 }
 

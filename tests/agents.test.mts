@@ -56,7 +56,7 @@ test("Gemini can be tagged, and hands work to the others like they do", () => {
   assert.deepEqual(shouldRun({ text: `${geminiTag} look`, by: { actor: "vercel:user:u_1" } }, all), ["gemini"]);
   assert.deepEqual(shouldRun({ text: `${geminiTag} again`, by: { actor: `${site}+gemini` } }, all), []);
   assert.deepEqual(shouldRun({ text: `${tag} check this`, by: { actor: `${site}+gemini` } }, all), ["codex"]);
-  assert.equal(AGENTS.gemini.harness, "claude-code");
+  assert.equal(AGENTS.gemini.harness, "gemini-cli");
   assert.ok(AGENTS.gemini.hosts.includes("ai-gateway.vercel.sh") && !AGENTS.gemini.hosts.includes("api.anthropic.com"));
 });
 
