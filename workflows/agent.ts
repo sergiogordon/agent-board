@@ -2,6 +2,7 @@ import { createHook, sleep } from "workflow";
 import { type AgentKey, LIMITS } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import * as job from "@/lib/agent-job";
+import * as lane from "@/lib/worker-live";
 import { type Kept, type Proof, renewDue } from "@/lib/tasks";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
@@ -17,6 +18,7 @@ export async function agentJob(input: Job) {
   // Set once the job holds its task, if it has one; `settled` once the task has been given its end.
   let proof: Proof | null = null;
   let settled = false;
+  let executionDeadline: number | undefined;
   // Every exit settles the job's own task: it claims it then, if it hasn't yet, and gives it its end.
   const closeTask = async () => {
     const held = proof ?? (settled ? null : await claim(input));
@@ -26,6 +28,46 @@ export async function agentJob(input: Job) {
   };
 
   try {
+    // A self-hosted worker, when one is online and takes the job in time. Otherwise (and whenever anything about it goes
+    // wrong) the job carries on below, on Vercel Sandbox, exactly as it always has. See docs/worker-queue.md.
+    if (await onWorkerOpen(input)) {
+      const memory = await recall(input);
+      const wait = await offer(input, status, memory.notes);
+      if (wait !== null) {
+        let taken = false;
+        for (let waited = 0; ; waited += 5) {
+          const stop = await stopping(input);
+          const seen = await look(input, stop);
+          executionDeadline = seen.deadline ?? executionDeadline;
+          if (seen.state !== "queued") {
+            taken = seen.state === "claimed" || seen.state === "finished";
+            break;
+          }
+          if (stop || waited >= wait) {
+            const withdrawn = await withdraw(input);
+            taken = withdrawn === "claimed" || withdrawn === "finished";
+            if (stop && !taken) {
+              await end(input, status, "Stopped before starting.", null, undefined, await closeTask());
+              return { outcome: "stopped" };
+            }
+            break;
+          }
+          await sleep("5s");
+        }
+        if (taken) {
+          const done = await onWorker(input, status, wait);
+          executionDeadline = done.deadline ?? executionDeadline;
+          if (done.answer) {
+            await end(input, status, done.answer.note, done.answer.text, done.answer.full, await closeTask());
+            if (done.answer.text) await remember(input, done.answer.text);
+            return { outcome: done.answer.note ?? "answered" };
+          }
+          // The worker went away for good: the job starts over on Sandbox.
+          await note(input, status, "The worker went away, so this is running on Sandbox instead.");
+        }
+      }
+    }
+
     // One job at a time per agent: its jobs share a sandbox and a login. The run's end frees the lock.
     for (let waited = 0; ; waited += 20) {
       const lock = createHook({ token: `${input.agent}:lock` });
@@ -44,7 +86,11 @@ export async function agentJob(input: Job) {
 
     try {
       // The ticket deadline comes from here, in the run, and is passed to every step: nothing in the sandbox can move it.
-      const began = Math.floor(Date.now() / 1000);
+      if (executionDeadline !== undefined && Date.now() >= executionDeadline) {
+        await end(input, status, "Stopped at the 30-minute limit.", null, undefined, await closeTask());
+        return { outcome: "timeout" };
+      }
+      const began = executionDeadline === undefined ? Math.floor(Date.now() / 1000) : Math.floor(executionDeadline / 1000) - LIMITS.jobSeconds;
       const memory = await recall(input);
       const launched = await launch(input, status, began, memory.notes);
       // Held from here, once the job has started, so none of the lease goes on the queue, recall or launch.
@@ -91,6 +137,64 @@ export async function agentJob(input: Job) {
     await end(input, status, "Something went wrong on the site's side and I couldn't finish. The run's log has the details.", null, undefined, await closeTask().catch(() => null));
     throw error;
   }
+}
+
+/**
+ * A job a worker holds: keeps the board task claimed, passes a person's stop on, and waits for the worker's result. A
+ * lease that lapses puts the job back in the queue; it gets the same short wait for another worker, and past that the
+ * answer is null and the caller runs the job on Sandbox.
+ */
+async function onWorker(input: Job, status: string, wait: number): Promise<{ answer: { note: string | null; text: string | null; full?: string } | null; deadline?: number }> {
+  let proof: Proof | null = await claim(input);
+  let claimedAt = Date.now();
+  await note(input, status, 'On it, on a worker. Reply "stop" to end this.');
+  let state: "queued" | "claimed" | "finished" | "lost" | "gone" = "claimed";
+  let stopped = false;
+  let requeuedFor = 0;
+  let waited = 0;
+  let deadline: number | undefined;
+  while (waited < LIMITS.jobSeconds + 120) {
+    const pause = waited < 60 ? 5 : 15;
+    await sleep(pause * 1000);
+    waited += pause;
+    if (proof && renewDue(proof.until, Date.now(), claimedAt)) {
+      const kept = await renew(input, proof);
+      if (kept.ok) {
+        proof = { ...proof, until: kept.until ?? proof.until };
+        claimedAt = Date.now();
+      } else if (kept.lost) proof = null;
+    }
+    const stop = await stopping(input);
+    if (stop) stopped = true;
+    const seen = await look(input, stop);
+    deadline = seen.deadline ?? deadline;
+    state = seen.state;
+    if (state === "finished" || state === "gone") break;
+    if (state === "lost") break;
+    if (state === "queued") {
+      requeuedFor += pause;
+      if (stopped || requeuedFor >= wait) {
+        const withdrawn = await withdraw(input);
+        if (withdrawn === "finished") { state = "finished"; break; }
+        if (withdrawn !== "claimed") return { answer: stopped ? { note: "Stopped before starting.", text: null } : null, deadline };
+      }
+    } else requeuedFor = 0;
+  }
+  if (state === "lost" || state === "gone" || (state === "queued" && !stopped)) {
+    // Ended without a result. A person's stop is an answer; anything else starts over on Sandbox.
+    if (stopped) return { answer: await collectWorker(input, "lost", true) };
+    await collectWorker(input, "lost", false);
+    return { answer: null, deadline };
+  }
+  // Still running past the limit: ask the worker to stop, give it a moment to say so, then take what there is.
+  if (state === "claimed") {
+    await look(input, true);
+    for (let more = 0; more < 6 && state === "claimed"; more += 1) {
+      await sleep("5s");
+      state = (await look(input, true)).state;
+    }
+  }
+  return { answer: await collectWorker(input, state === "finished" ? "finished" : "running", stopped) };
 }
 
 /** Posts how the job ended, then tells an outside caller that started it, if any. */
@@ -186,4 +290,30 @@ async function report(input: Job, text: string | null, answer: string | null, an
 async function shutDown(input: Job) {
   "use step";
   await job.shutDown(input);
+}
+
+/** Never fails the job: any trouble with the queue just means Sandbox. */
+async function onWorkerOpen(input: Job): Promise<boolean> {
+  "use step";
+  return lane.lane(input);
+}
+
+async function offer(input: Job, status: string, notes: { notes: string } | null): Promise<number | null> {
+  "use step";
+  return lane.offer(input, status, notes);
+}
+
+async function look(input: Job, stop: boolean) {
+  "use step";
+  return lane.look(input, stop);
+}
+
+async function withdraw(input: Job) {
+  "use step";
+  return lane.withdrawJob(input);
+}
+
+async function collectWorker(input: Job, state: "running" | "finished" | "lost", stopped: boolean) {
+  "use step";
+  return lane.collectFromWorker(input, state, stopped);
 }

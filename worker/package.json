@@ -1,0 +1,12 @@
+{
+  "name": "agent-board-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pull-based worker for agent-board: claims jobs from the board and runs them in throwaway Docker containers.",
+  "engines": { "node": ">=22.6" },
+  "scripts": {
+    "start": "node src/main.mts",
+    "test": "node --test test/*.test.mts"
+  }
+}

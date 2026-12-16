@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test tests/*.test.mts"
+    "test": "node --test tests/*.test.mts worker/test/*.test.mts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
