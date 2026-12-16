@@ -6,10 +6,10 @@ import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
 import { signTicket } from "@/lib/broker";
 import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
-import { type Agent, AGENTS, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took } from "@/lib/agents";
+import { type Agent, AGENTS, chooseModel, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took, viaGateway } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
-import { fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
+import { type Run, fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
 import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
 import { notion } from "@/lib/notion";
@@ -131,14 +131,13 @@ async function allowed(input: Job, status: string, token: string | undefined, gr
  * The firewall rules, which always hold GitHub to reading unless a job was approved. The model and Vercel
  * sign-ins live only here, on Vercel's side, never inside the sandbox.
  */
-async function network(agent: Agent, access: Access = {}, grant?: Allowed) {
+async function network(agent: Agent, access: Access = {}, grant?: Allowed, gateway = false) {
   const allow: Record<string, NetworkPolicyRule[]> = {};
   for (const each of agent.hosts) allow[each] = [];
   Object.assign(allow, accessRules(access, grant));
-  if (agent.key !== "codex") {
-    const [host, token] = agent.key === "claude" ? ["api.anthropic.com", claudeToken()] : [GATEWAY, await gatewayToken()];
-    allow[host] = [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
-  }
+  const bearer = (token: string) => [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
+  if (agent.key === "claude") allow["api.anthropic.com"] = bearer(claudeToken());
+  if (agent.gateway || gateway) allow[GATEWAY] = bearer(await gatewayToken());
   return { allow };
 }
 
@@ -201,26 +200,28 @@ export async function stopping(input: Job): Promise<boolean> {
   return stopRequested(await lines(agentOf(input), input.thread), input.id, readEnv(process.env), siteProfile());
 }
 
-function command(agent: Agent, dir: string, work: string): string {
+function command(agent: Agent, dir: string, work: string, model: string): string {
   const limit = `timeout --kill-after=15 "$remaining"`;
+  // `chooseModel` allows only letters, digits and `._:/-` (and Claude's `[1m]`), so quoting is enough here.
+  // A job on AI Gateway gets its model through ANTHROPIC_MODEL below, or Codex's gateway provider.
+  const gateway = viaGateway(agent, model);
+  const pick = model && !(gateway && agent.harness === "claude-code") ? ` ${agent.harness === "codex" ? "-m" : "--model"} '${model}'` : "";
   if (agent.key === "codex") {
-    return `setpriv --ambient-caps=-all --inh-caps=-all ${limit} codex exec --ephemeral --skip-git-repo-check --json -C ${work} -o ${dir}/answer.md - < ${dir}/prompt.md > ${dir}/events.jsonl 2> ${dir}/errors.log`;
+    // On AI Gateway, Codex uses Gateway's Codex endpoint for this run only, with a placeholder key the firewall replaces.
+    const provider = gateway
+      ? ` -c model_provider=vercel -c 'model_providers.vercel={name="Vercel AI Gateway",base_url="https://${GATEWAY}/codex/v1",env_key="AI_GATEWAY_API_KEY",wire_api="responses"}'`
+      : "";
+    return `${gateway ? "AI_GATEWAY_API_KEY=placeholder-the-firewall-adds-the-real-one " : ""}setpriv --ambient-caps=-all --inh-caps=-all ${limit} codex exec --ephemeral --skip-git-repo-check --json${provider}${pick} -C ${work} -o ${dir}/answer.md - < ${dir}/prompt.md > ${dir}/events.jsonl 2> ${dir}/errors.log`;
   }
   // No sign-in inside: the firewall adds it on the way out. The sandbox is the boundary, so the agent
   // may run commands without asking.
   const quiet = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1";
   const signIn =
-    agent.key === "claude"
+    !gateway
       ? `CLAUDE_CODE_OAUTH_TOKEN=${PLACEHOLDER}`
-      : `ANTHROPIC_BASE_URL=https://${GATEWAY}/claude-code ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN=placeholder-the-firewall-adds-the-real-one ANTHROPIC_MODEL=${model(agent)} ANTHROPIC_DEFAULT_HAIKU_MODEL=${model(agent)} ANTHROPIC_SMALL_FAST_MODEL=${model(agent)}`;
+      : `ANTHROPIC_BASE_URL=https://${GATEWAY}/claude-code ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN=placeholder-the-firewall-adds-the-real-one ANTHROPIC_MODEL=${model} ANTHROPIC_DEFAULT_HAIKU_MODEL=${model} ANTHROPIC_SMALL_FAST_MODEL=${model}`;
   return `export ${signIn} ${quiet}
-${limit} claude -p --output-format json --permission-mode bypassPermissions < ${dir}/prompt.md > ${dir}/result.json 2> ${dir}/errors.log`;
-}
-
-/** A gateway agent's model: its default, unless its `<KEY>_MODEL` env var names another AI Gateway model. */
-function model(agent: Agent) {
-  const named = (agent.gateway ? process.env[agent.gateway.env] : "")?.trim() ?? "";
-  return /^[\w.-]+\/[\w.:-]+$/.test(named) ? named : (agent.gateway?.model ?? "");
+${limit} claude -p --output-format json --permission-mode bypassPermissions${pick} < ${dir}/prompt.md > ${dir}/result.json 2> ${dir}/errors.log`;
 }
 
 /** The job's project, from a `Project:` line in the message that asked or the thread's first message. */
@@ -262,11 +263,15 @@ export async function remember(input: Job, answer: string): Promise<void> {
   }
 }
 
-export async function launch(input: Job, status: string, began: number, memory: { notes: string } | null = null): Promise<{ ok: true } | { ok: false; reason: string }> {
+export async function launch(input: Job, status: string, began: number, memory: { notes: string } | null = null): Promise<{ ok: true; model: string } | { ok: false; reason: string }> {
   const agent = agentOf(input);
   const env = readEnv(process.env);
-  if (agent.gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
-  if (agent.key === "claude") {
+  const thread = await lines(agent, input.thread);
+  const { model, problem } = chooseModel(agent, thread.find((line) => line.id === input.id)?.text ?? "", process.env);
+  if (problem) return { ok: false, reason: problem };
+  const gateway = viaGateway(agent, model);
+  if (gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
+  if (agent.key === "claude" && !gateway) {
     const token = claudeToken();
     if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
     if (!/^sk-ant-oat01-[\w-]{40,}$/.test(token)) return { ok: false, reason: "My Claude sign-in on the site doesn't look right: it should start with sk-ant-oat01- and be one unbroken line. Add it again, then tag me." };
@@ -276,7 +281,7 @@ export async function launch(input: Job, status: string, began: number, memory: 
   const work = `${HOME}/work/${slug(input.thread)}`;
 
   // A retried step must not start the job twice.
-  if ((await shell(sandbox, `test -e ${dir}/boot && echo started`)).out === "started") return { ok: true };
+  if ((await shell(sandbox, `test -e ${dir}/boot && echo started`)).out === "started") return { ok: true, model };
 
   // Brings the firewall and timeout up to date, including a sign-in replaced since the last job.
   let bound: Awaited<ReturnType<typeof accessFor>>;
@@ -287,9 +292,9 @@ export async function launch(input: Job, status: string, began: number, memory: 
   }
   const access = bound.access;
   const grant = await allowed(input, status, access.github, bound.grant, began);
-  await sandbox.update({ networkPolicy: await network(agent, access, grant), timeout: LIMITS.idleSeconds * 1000 });
+  await sandbox.update({ networkPolicy: await network(agent, access, grant, gateway), timeout: LIMITS.idleSeconds * 1000 });
   await keepUp(sandbox);
-  if (agent.key === "codex") {
+  if (agent.key === "codex" && !gateway) {
     const signedIn = await shell(sandbox, "codex login status");
     if (signedIn.code !== 0) return { ok: false, reason: "I'm not signed in to ChatGPT in my sandbox, so I can't start. Sign in there once, then tag me again." };
   }
@@ -297,7 +302,7 @@ export async function launch(input: Job, status: string, began: number, memory: 
   // GitHub sign-ins the owner once made inside this sandbox are removed: a job may only use what the firewall adds.
   await shell(sandbox, `rm -f ~/.config/gh/hosts.yml ~/.git-credentials; git config --global --get-regexp '^credential\\.' | cut -d' ' -f1 | sort -u | xargs -r -n1 git config --global --unset-all; true`);
 
-  const text = prompt({ agent, channel: input.channel, thread: await lines(agent, input.thread), asked: input.id, actors: await me(agent).actors(), env, access, grant, memory: memory ?? undefined });
+  const text = prompt({ agent, channel: input.channel, thread, asked: input.id, actors: await me(agent).actors(), env, access, grant, memory: memory ?? undefined });
   const run = `#!/bin/bash
 cat /proc/sys/kernel/random/boot_id > ${dir}/boot
 echo $$ > ${dir}/pid
@@ -306,10 +311,10 @@ ${access.github ? "export GH_TOKEN=placeholder-the-firewall-adds-the-real-one" :
 ${brokerUrl(grant) ? `export PUSH_BRANCH_BROKER=${brokerUrl(grant)}` : ""}
 remaining=$(( ${began + LIMITS.jobSeconds} - $(date +%s) ))
 [ "$remaining" -gt 0 ] || { echo 124 > ${dir}/exit; exit 124; }
-${command(agent, dir, work)}
+${command(agent, dir, work, model)}
 echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 `;
-  await shell(sandbox, `mkdir -p ${dir} ${work} ${HOME}/.codex ${HOME}/bin && chmod 700 ${HOME}/jobs ${HOME}/.codex && echo ${Math.floor(Date.now() / 1000)} > ${dir}/began`);
+  await shell(sandbox, `mkdir -p ${dir} ${work} ${HOME}/.codex ${HOME}/bin && chmod 700 ${HOME}/jobs ${HOME}/.codex && echo ${Math.floor(Date.now() / 1000)} > ${dir}/began${gateway ? ` && touch ${dir}/gateway` : ""}`);
   await sandbox.writeFiles([
     ...(agent.key === "codex" ? [{ path: `${HOME}/.codex/config.toml`, content: Buffer.from(CODEX_CONFIG) }] : []),
     ...(grant?.branches?.broker ? [{ path: PUSH_BRANCH, content: Buffer.from(PUSH_BRANCH_SCRIPT), mode: 0o755 }] : []),
@@ -317,7 +322,7 @@ echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
     { path: `${dir}/run.sh`, content: Buffer.from(run), mode: 0o700 },
   ]);
   await sandbox.runCommand({ cmd: "bash", args: [`${dir}/run.sh`], detached: true });
-  return { ok: true };
+  return { ok: true, model };
 }
 
 /** `running`, `done`, or `lost` when the VM restarted under it. */
@@ -325,11 +330,14 @@ export async function check(input: Job, status: string, began: number): Promise<
   const dir = folder(input);
   const agent = agentOf(input);
   const sandbox = await open(agent);
-  // A gateway agent's Vercel identity and a GitHub App token last about an hour, so a long job renews them every few minutes.
-  if ((agent.gateway || hasApp(process.env)) && (await shell(sandbox, renewalDue(dir))).out === "due") {
+  // The site's Vercel identity, for a job on AI Gateway, and a GitHub App token last about an hour, so a long job
+  // renews them every few minutes. A Claude or Codex job is on AI Gateway when its folder says so.
+  const due = agent.gateway || hasApp(process.env) ? renewalDue(dir) : `[ -e ${dir}/gateway ] && { ${renewalDue(dir)}; }; true`;
+  if ((await shell(sandbox, due)).out === "due") {
+    const gateway = Boolean(agent.gateway) || (await shell(sandbox, `test -e ${dir}/gateway && echo yes`)).out === "yes";
     // If the approved repository can't be shown to be the same any more, nothing is renewed and the tokens run out.
     await accessFor(agent, input.grant)
-      .then(async ({ access, grant }) => sandbox.update({ networkPolicy: await network(agent, access, await allowed(input, status, access.github, grant, began)) }))
+      .then(async ({ access, grant }) => sandbox.update({ networkPolicy: await network(agent, access, await allowed(input, status, access.github, grant, began), gateway) }))
       .then(() => shell(sandbox, `date +%s > ${dir}/renewed`))
       .catch(() => {});
   }
@@ -354,8 +362,8 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   if (state === "running") await halt(input);
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
-  const signIns = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken(), await gatewayToken()];
-  const secrets = [...signIns, vercelToken(agent) ?? ""];
+  const signIns = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken()];
+  const secrets = [...signIns, await gatewayToken(), vercelToken(agent) ?? ""];
   const code = await read(`${dir}/exit`, 10);
   let answer = "";
   let problem = "";
@@ -375,7 +383,6 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   if (code === "124" || code === "137" || state === "running") return { note: `Stopped at the ${LIMITS.jobSeconds / 60}-minute limit.`, ...shown(answer) };
   if (state === "lost") return { note: "My sandbox restarted partway, so the job was lost. Tag me again.", text: null };
   if (code !== "0" || !answer) return { note: `I couldn't finish (exit ${code || "unknown"}).${problem ? `\n\n\`\`\`\n${problem}\n\`\`\`` : ""}`, text: null };
-  // No "Done" line: the answer is the news, and settle removes the status line.
   return { note: null, ...shown(answer) };
 }
 
@@ -387,17 +394,18 @@ function shown(answer: string): { text: string | null; full?: string } {
 }
 
 /**
- * Posts the answer, if any. With no note the status line goes away; otherwise it shows the note. The task is settled
+ * Posts the answer, if any. With no run details or note the status line goes away; otherwise it shows the note. The task is settled
  * last, once, whichever way this goes: a result that can't be posted fails it with that as the reason; a status line
  * that can't be cleared doesn't, since the result is out. The error still surfaces.
  */
-export async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null = null): Promise<string | null> {
+export async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null = null, run?: Run): Promise<string | null> {
   const agent = agentOf(input);
   return closing(
     async () => (answer ? ((await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result" } })).id) : null),
     async () => {
-      if (text === null && answer) return void (await me(agent).delete(status));
-      await me(agent).edit(status, text ?? "Finished.");
+      if (!run && text === null && answer) return void (await me(agent).delete(status));
+      const details = run && `${agent.name} · ${run.model} · ${run.runner}`;
+      await me(agent).edit(status, [details, text].filter(Boolean).join("\n") || "Finished.");
       await me(agent).label(status, { set: { [label(agent)]: "finished" } });
     },
     proof ? me(agent).tasks.held(input.thread, proof) : null,
@@ -410,13 +418,13 @@ export async function settle(input: Job, status: string, text: string | null, an
  * Tells an outside caller, such as the owner's Grok bot, that a job it started has ended, when the report hook is set.
  * Only jobs in a thread intake started, or asked for by an intake post, are reported.
  */
-export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null) {
+export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null, run?: Run) {
   const hook = reportHook(process.env.INTAKE_WEBHOOK_URL, process.env.INTAKE_WEBHOOK_SECRET);
   if (!hook) return;
   const thread = await lines(agentOf(input), input.thread);
   const caller = fromIntake(thread[0], thread.find((line) => line.id === input.id));
   if (!caller) return;
-  const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id };
+  const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id, ...run };
   const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink);
   for (let attempt = 0; ; attempt += 1) {
     try {

@@ -196,6 +196,81 @@ export function shouldRun(message: { text: string; by: { actor: string } }, env:
   return env.on.filter((key) => !isAgent(message.by.actor, AGENTS[key], env) && tagged.some((id) => isAgent(id, AGENTS[key], env)));
 }
 
+/** An AI Gateway model id, `provider/model`. Any agent runs on one through AI Gateway, whatever it signs in with. */
+const GATEWAY_MODEL = /^[\w.-]+\/[\w.:-]+$/;
+
+/**
+ * What a model name may look like for each agent. Every agent takes an AI Gateway id (`provider/model`, such as
+ * `google/gemini-4-pro` or `openai/gpt-6-astra`), which runs through AI Gateway. Claude also takes Claude Code's own
+ * names (`opus`, `sonnet`, `haiku`, `claude-sonnet-5-5`, `opus[1m]`) on its Claude sign-in, and Codex an OpenAI id on
+ * its ChatGPT sign-in. Unknown names that fit the shape reach the CLI, which says so in the job's answer.
+ */
+function fits(agent: Agent, model: string): boolean {
+  if (GATEWAY_MODEL.test(model)) return true;
+  if (agent.gateway) return false;
+  return (agent.harness === "claude-code" ? /^[a-z][\w.:-]*(\[1m\])?$/i : /^[a-z][\w.:-]*$/i).test(model);
+}
+
+/** Whether `model` is a name this agent could run on, by shape alone. Used where the model is a field, not a message. */
+export function fitsModel(agent: Agent, model: string): boolean {
+  return fits(agent, model);
+}
+
+/** Whether a job on this model goes through AI Gateway: always for gateway agents, and for any `provider/model` id. */
+export function viaGateway(agent: Agent, model: string): boolean {
+  return Boolean(agent.gateway) || GATEWAY_MODEL.test(model);
+}
+
+/** The env vars for an agent's model: `<KEY>_MODEL` is its default, `<KEY>_MODELS` (comma-separated) limits what a tag may pick. */
+export function modelEnv(agent: Agent) {
+  const upper = agent.key.toUpperCase();
+  return { fallback: `${upper}_MODEL`, allowed: `${upper}_MODELS` };
+}
+
+/**
+ * The model a message asks for, for this agent: a line of its own such as `model: sonnet` or `claude model: opus`,
+ * or the same in square brackets anywhere, `[claude model: opus]`. A line naming the agent wins over a plain one,
+ * and a plain one is skipped for agents whose names it doesn't fit, so one message can tag Claude and Gemini.
+ */
+export function requestedModel(text: string, agent: Agent): { model: string; named: boolean } | null {
+  const found: { who: string; model: string }[] = [];
+  const add = (who: string | undefined, model: string) => found.push({ who: (who ?? "").toLowerCase(), model });
+  for (const raw of text.split("\n")) {
+    // Quoted lines are someone else's words, such as notes sent with an intake job: they never pick a model.
+    if (raw.trimStart().startsWith(">")) continue;
+    for (const [, who, model] of raw.matchAll(/\[\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*((?:\[1m\]|[^\s\]])+)\s*\]/gi)) add(who, model);
+    const match = raw.replace(/@\[[^\]\n]+\]/g, "").match(/^\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*(\S+)\s*$/i);
+    if (match) add(match[1], match[2]);
+  }
+  const names = [agent.key, agent.profile];
+  const named = found.find((each) => names.includes(each.who as AgentKey));
+  if (named) return { model: named.model, named: true };
+  const plain = found.find((each) => each.who === "" && fits(agent, each.model));
+  return plain ? { model: plain.model, named: false } : null;
+}
+
+/**
+ * The model this job runs on: the one the message asks for, else `<KEY>_MODEL`, else the agent's built-in default
+ * (empty for Claude and Codex, which then use their CLI's own default). A name that doesn't fit, or isn't in
+ * `<KEY>_MODELS` when that is set, is refused with a reason rather than quietly swapped.
+ */
+export function chooseModel(agent: Agent, text: string, env: Record<string, string | undefined>): { model: string; problem: string } {
+  const vars = modelEnv(agent);
+  const builtIn = agent.gateway?.model ?? "";
+  const set = (env[vars.fallback] ?? "").trim();
+  const fallback = fits(agent, set) ? set : builtIn;
+  const asked = requestedModel(text, agent);
+  if (!asked) return { model: fallback, problem: "" };
+  if (!fits(agent, asked.model)) {
+    const own = agent.gateway ? "" : agent.harness === "claude-code" ? "`opus`, `sonnet`, `haiku`, a full id such as `claude-sonnet-5-5`, or " : "an OpenAI model id, or ";
+    const like = `${own}an AI Gateway id such as \`google/gemini-4-pro\``;
+    return { model: "", problem: `I can't run on \`${asked.model}\`: I take ${like}.` };
+  }
+  const allowed = (env[vars.allowed] ?? "").split(",").map((each) => each.trim()).filter(Boolean);
+  if (allowed.length && !allowed.includes(asked.model)) return { model: "", problem: `I can't run on \`${asked.model}\` here. I can use: ${allowed.map((each) => `\`${each}\``).join(", ")}.` };
+  return { model: asked.model, problem: "" };
+}
+
 /** Whether a person asked this job to stop after it was requested. */
 export function stopRequested(thread: Line[], after: string, env: Env, siteProfile?: string): boolean {
   const at = thread.findIndex((line) => line.id === after);

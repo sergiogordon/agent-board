@@ -1,6 +1,6 @@
 import type { Config } from "./config.mts";
 
-export type Claimed = { id: string; claim: string; agent: string; prompt: string; repo?: string; readToken?: string; seconds: number; leaseSeconds: number };
+export type Claimed = { id: string; claim: string; agent: string; model?: string; prompt: string; repo?: string; readToken?: string; seconds: number; leaseSeconds: number };
 export type Registered = { worker: string; claimSeconds: number; leaseSeconds: number; heartbeatSeconds: number };
 export type Outcome = "ok" | "failed" | "timeout" | "stopped";
 
@@ -68,7 +68,7 @@ export function makeClient(config: Pick<Config, "board" | "token" | "bypass">, o
       const data = await call<{ disabled?: boolean; stop?: string[] }>("/api/worker/heartbeat", { running }, undefined, false);
       return { disabled: data.disabled === true, stop: Array.isArray(data.stop) ? data.stop : [] };
     },
-    claim: (wait, signal) => call("/api/worker/claim", { wait }, signal, false),
+    claim: (wait, signal) => call("/api/worker/claim", { wait, supportsModel: true }, signal, false),
     progress: async (job, claim, text) => void (await call(`/api/worker/jobs/${encodeURIComponent(job)}/progress`, { claim, text }, undefined, false)),
     finish: async (job, claim, result) => void (await call(`/api/worker/jobs/${encodeURIComponent(job)}/finish`, { claim, ...result })),
   };

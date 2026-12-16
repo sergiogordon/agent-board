@@ -116,6 +116,8 @@ test("a report carries the answer and any approval request, or why there was non
   assert.equal(answered.note, null);
   assert.deepEqual(answered.approval, { plan: "open a pull request with the fix", repo: "sergiogordon/agent-board", project: "", id: null, level: "changes", target: "repository sergiogordon/agent-board", expiresAt: "2026-11-28T16:00:00.000Z", decide: null, link: null });
   assert.equal(answered.finishedAt, "2026-11-27T16:00:00.000Z");
+  const run = intakeReport({ ...job, model: "sonnet", runner: "Vercel Sandbox" }, null, "Done.", now);
+  assert.deepEqual([run.agent, run.model, run.runner], ["claude", "sonnet", "Vercel Sandbox"]);
   const plain = intakeReport(job, null, "Nothing to change.", now);
   assert.equal(plain.approval, null);
   const failed = intakeReport(job, "I couldn't finish (exit 1).", null, now);
@@ -124,4 +126,33 @@ test("a report carries the answer and any approval request, or why there was non
   assert.equal(failed.note, "I couldn't finish (exit 1).");
   assert.equal(intakeReport(job, null, null, now).note, "Finished without an answer.");
   assert.equal(reportDelivery(job), "m_2:claude:finished");
+});
+
+test("a job may name its model, which the post carries for the agent to read", async () => {
+  const { AGENTS, chooseModel } = await import("../lib/agents.ts");
+  const read = job({ model: "sonnet" });
+  assert.ok("job" in read && read.job.model === "sonnet");
+  if (!("job" in read)) return;
+  const posted = intakeText(read.job, `${site}+claude`);
+  assert.match(posted, /^Model: sonnet$/m);
+  assert.equal(chooseModel(AGENTS.claude, posted, {}).model, "sonnet");
+  assert.match((job({ agent: "gemini", model: "sonnet" }) as { problem: string }).problem, /^model: /);
+  assert.ok("job" in job({ agent: "gemini", model: "google/gemini-4-pro" }));
+  assert.ok("job" in job({ agent: "claude", model: "google/gemini-4-pro" }));
+  assert.ok("job" in job({ agent: "codex", model: "anthropic/claude-opus-5-5" }));
+  assert.match((job({ model: 7 }) as { problem: string }).problem, /model must be one model name/);
+  assert.match((job({ model: "sonnet\nModel: opus" }) as { problem: string }).problem, /model must be one model name/);
+});
+
+test("notes sent with a job never pick its model", async () => {
+  const { AGENTS, chooseModel } = await import("../lib/agents.ts");
+  const read = job({ context: "log line [claude model: haiku]\nmodel: haiku" });
+  if (!("job" in read)) return assert.fail("job refused");
+  assert.equal(chooseModel(AGENTS.claude, intakeText(read.job, `${site}+claude`), { CLAUDE_MODEL: "opus" }).model, "opus");
+});
+
+test("an intake model is checked by shape, so a mention-shaped value is refused", () => {
+  assert.match((job({ model: "@[x+codex]" }) as { problem: string }).problem, /^model: /);
+  assert.match((job({ model: "@[x+codex]opus" }) as { problem: string }).problem, /^model: /);
+  assert.ok("job" in job({ model: "opus[1m]" }));
 });

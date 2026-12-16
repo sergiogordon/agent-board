@@ -66,12 +66,17 @@ test("claim returns nothing for an empty queue and, after the wait, says so", as
 test("claim hands over the job with a fresh claim id and a read-only token for its repository", async () => {
   const s = setup();
   const w = await worker(s);
-  await queue(s, "j1", { repo: "acme/web" });
-  const out = await call(s.deps, "claim", w.token, { wait: 0 });
+  await queue(s, "j1", { repo: "acme/web", model: "gpt-6-astra" });
+  const old = await call(s.deps, "claim", w.token, { wait: 0 });
+  assert.equal((old.body as { job: unknown }).job, null, "older daemons cannot silently ignore a model");
+  assert.deepEqual(s.mints, []);
+  assert.equal(s.store.state.jobs.j1.status, "queued");
+  const out = await call(s.deps, "claim", w.token, { wait: 0, supportsModel: true });
   const job = (out.body as { job: Record<string, unknown> }).job;
   assert.equal(job.id, "j1");
-  assert.equal(job.claim, "claim-1");
+  assert.equal(job.claim, "claim-2");
   assert.equal(job.prompt, "the prompt");
+  assert.equal(job.model, "gpt-6-astra");
   assert.equal(job.repo, "acme/web");
   assert.equal(job.readToken, "ghs_readonlytoken0123456789abcdef");
   assert.equal(job.seconds, 1800);

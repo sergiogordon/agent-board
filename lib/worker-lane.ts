@@ -4,7 +4,7 @@
  * lib/queue.ts; `real()` wires them to the live store and board. The steps in workflows/agent.ts call these.
  */
 import { accessNote } from "./access.ts";
-import { AGENTS, clip, type AgentKey, LIMITS, took } from "./agents.ts";
+import { AGENTS, chooseModel, viaGateway, clip, type AgentKey, LIMITS, took } from "./agents.ts";
 import { anyEligible, enqueue, requestStop, sweep, withdraw, type QueuedJob } from "./queue.ts";
 import { claimSeconds, configuredStore, type QueueStore } from "./queue-store.ts";
 import { WORKER_AGENTS } from "./worker-api.ts";
@@ -17,6 +17,14 @@ type Asked = { agent: AgentKey; id: string; thread: string; grant?: unknown };
 /** Whether a job may be offered to workers at all. Cheap; no worker being online is checked next, against the store. */
 export function mayOffer(job: Asked, env: Env): boolean {
   return env.WORKER_QUEUE === "on" && !job.grant && WORKER_AGENTS.includes(job.agent) && AGENTS[job.agent].harness === "codex";
+}
+
+/** A native model (empty means CLI default), or null for Sandbox to handle Gateway or post the refusal. */
+export function workerModel(job: Asked, text: string, env: Env): string | null {
+  if (!mayOffer(job, env)) return null;
+  const agent = AGENTS[job.agent];
+  const { model, problem } = chooseModel(agent, text, env);
+  return problem || viaGateway(agent, model) ? null : model;
 }
 
 /** The repository a message names on a `Repository: owner/name` line (what intake writes), from the asked message or the thread's first. */
@@ -76,8 +84,8 @@ export async function peek(store: QueueStore, id: string, stop: boolean, now: nu
 }
 
 /** The prompt and queue entry for a job, and how long it may wait. Offering twice (a replayed step) queues it once. */
-export async function offerJob(store: QueueStore, job: Asked & { channel: string }, status: string, prompt: string, repo: string | undefined, now: number): Promise<void> {
-  await store.update((state) => void enqueue(state, { id: `${job.agent}:${job.id}`, agent: job.agent, thread: job.thread, prompt, repo, statusLine: status, seconds: LIMITS.jobSeconds }, now));
+export async function offerJob(store: QueueStore, job: Asked & { channel: string }, status: string, prompt: string, repo: string | undefined, now: number, model = ""): Promise<void> {
+  await store.update((state) => void enqueue(state, { id: `${job.agent}:${job.id}`, agent: job.agent, model, thread: job.thread, prompt, repo, statusLine: status, seconds: LIMITS.jobSeconds }, now));
 }
 
 /** True when the job may go to a worker now: switched on, eligible, and a worker with room is online. */

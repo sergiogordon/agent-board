@@ -40,6 +40,7 @@ test("register, heartbeat, claim, progress and finish use the protocol's paths a
   assert.equal(b.seen[0].headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(b.seen[0].headers["x-vercel-protection-bypass"], "byp");
   assert.deepEqual(b.seen[1].body, { running: [{ job: "j1", claim: "c1" }] });
+  assert.deepEqual(b.seen[2].body, { wait: 25, supportsModel: true });
   assert.deepEqual(b.seen[4].body, { claim: "c1", outcome: "ok", answer: "done" });
   b.close();
 });
