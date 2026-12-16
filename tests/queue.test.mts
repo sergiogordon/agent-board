@@ -231,3 +231,29 @@ test("an abandoned job is never given out again, even after its lease runs out",
   assert.equal(s.jobs.j1.status, "lost");
   assert.equal(claimNext(s, id, T0 + sec(LEASE_SECONDS + 6), "c2"), null);
 });
+
+
+test("withdraw preserves a result completed after the last queued observation", () => {
+  const { s, id } = fresh();
+  enqueue(s, job(), T0);
+  assert.equal(s.jobs.j1.status, "queued");
+  claimNext(s, id, T0, "c");
+  finish(s, "j1", "c", { outcome: "ok", answer: "done" }, T0 + 1);
+  assert.equal(withdraw(s, "j1", T0 + 2), "finished");
+  assert.deepEqual(s.jobs.j1.result, { outcome: "ok", answer: "done" });
+});
+
+test("retry preserves first execution deadline and expires without a new budget", () => {
+  const { s, id } = fresh();
+  enqueue(s, job(), T0);
+  claimNext(s, id, T0, "first");
+  const deadline = T0 + sec(1800);
+  sweep(s, T0 + sec(91));
+  claimNext(s, id, T0 + sec(100), "second");
+  assert.equal(s.jobs.j1.startedAt, T0);
+  assert.equal(s.jobs.j1.deadline, deadline);
+  sweep(s, deadline);
+  assert.equal(s.jobs.j1.status, "finished");
+  assert.equal(s.jobs.j1.result?.outcome, "timeout");
+  assert.equal(claimNext(s, id, deadline, "third"), null);
+});

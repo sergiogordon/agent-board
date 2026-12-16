@@ -18,6 +18,7 @@ export async function agentJob(input: Job) {
   // Set once the job holds its task, if it has one; `settled` once the task has been given its end.
   let proof: Proof | null = null;
   let settled = false;
+  let executionDeadline: number | undefined;
   // Every exit settles the job's own task: it claims it then, if it hasn't yet, and gives it its end.
   const closeTask = async () => {
     const held = proof ?? (settled ? null : await claim(input));
@@ -37,12 +38,14 @@ export async function agentJob(input: Job) {
         for (let waited = 0; ; waited += 5) {
           const stop = await stopping(input);
           const seen = await look(input, stop);
+          executionDeadline = seen.deadline ?? executionDeadline;
           if (seen.state !== "queued") {
             taken = seen.state === "claimed" || seen.state === "finished";
             break;
           }
           if (stop || waited >= wait) {
-            taken = (await withdraw(input)) === "claimed";
+            const withdrawn = await withdraw(input);
+            taken = withdrawn === "claimed" || withdrawn === "finished";
             if (stop && !taken) {
               await end(input, status, "Stopped before starting.", null, undefined, await closeTask());
               return { outcome: "stopped" };
@@ -53,6 +56,7 @@ export async function agentJob(input: Job) {
         }
         if (taken) {
           const done = await onWorker(input, status, wait);
+          executionDeadline = done.deadline ?? executionDeadline;
           if (done.answer) {
             await end(input, status, done.answer.note, done.answer.text, done.answer.full, await closeTask());
             if (done.answer.text) await remember(input, done.answer.text);
@@ -82,7 +86,11 @@ export async function agentJob(input: Job) {
 
     try {
       // The ticket deadline comes from here, in the run, and is passed to every step: nothing in the sandbox can move it.
-      const began = Math.floor(Date.now() / 1000);
+      if (executionDeadline !== undefined && Date.now() >= executionDeadline) {
+        await end(input, status, "Stopped at the 30-minute limit.", null, undefined, await closeTask());
+        return { outcome: "timeout" };
+      }
+      const began = executionDeadline === undefined ? Math.floor(Date.now() / 1000) : Math.floor(executionDeadline / 1000) - LIMITS.jobSeconds;
       const memory = await recall(input);
       const launched = await launch(input, status, began, memory.notes);
       // Held from here, once the job has started, so none of the lease goes on the queue, recall or launch.
@@ -136,7 +144,7 @@ export async function agentJob(input: Job) {
  * lease that lapses puts the job back in the queue; it gets the same short wait for another worker, and past that the
  * answer is null and the caller runs the job on Sandbox.
  */
-async function onWorker(input: Job, status: string, wait: number): Promise<{ answer: { note: string | null; text: string | null; full?: string } | null }> {
+async function onWorker(input: Job, status: string, wait: number): Promise<{ answer: { note: string | null; text: string | null; full?: string } | null; deadline?: number }> {
   let proof: Proof | null = await claim(input);
   let claimedAt = Date.now();
   await note(input, status, 'On it, on a worker. Reply "stop" to end this.');
@@ -144,6 +152,7 @@ async function onWorker(input: Job, status: string, wait: number): Promise<{ ans
   let stopped = false;
   let requeuedFor = 0;
   let waited = 0;
+  let deadline: number | undefined;
   while (waited < LIMITS.jobSeconds + 120) {
     const pause = waited < 60 ? 5 : 15;
     await sleep(pause * 1000);
@@ -158,13 +167,16 @@ async function onWorker(input: Job, status: string, wait: number): Promise<{ ans
     const stop = await stopping(input);
     if (stop) stopped = true;
     const seen = await look(input, stop);
+    deadline = seen.deadline ?? deadline;
     state = seen.state;
     if (state === "finished" || state === "gone") break;
     if (state === "lost") break;
     if (state === "queued") {
       requeuedFor += pause;
       if (stopped || requeuedFor >= wait) {
-        if ((await withdraw(input)) !== "claimed") return { answer: stopped ? { note: "Stopped before starting.", text: null } : null };
+        const withdrawn = await withdraw(input);
+        if (withdrawn === "finished") { state = "finished"; break; }
+        if (withdrawn !== "claimed") return { answer: stopped ? { note: "Stopped before starting.", text: null } : null, deadline };
       }
     } else requeuedFor = 0;
   }
@@ -172,7 +184,7 @@ async function onWorker(input: Job, status: string, wait: number): Promise<{ ans
     // Ended without a result. A person's stop is an answer; anything else starts over on Sandbox.
     if (stopped) return { answer: await collectWorker(input, "lost", true) };
     await collectWorker(input, "lost", false);
-    return { answer: null };
+    return { answer: null, deadline };
   }
   // Still running past the limit: ask the worker to stop, give it a moment to say so, then take what there is.
   if (state === "claimed") {

@@ -3,7 +3,7 @@ import type { Config } from "./config.mts";
 import type { Logger } from "./log.mts";
 import type { Handle, Runner } from "./runner.mts";
 
-type Running = { job: Claimed; handle: Handle; lastProgress: number; dropped: boolean };
+type Running = { job: Claimed; handle: Handle; lastProgress: number; dropped: boolean; leaseTimer?: ReturnType<typeof setTimeout> };
 type Deps = {
   config: Pick<Config, "name" | "agents" | "maxJobs">;
   client: Client;
@@ -12,6 +12,8 @@ type Deps = {
   version?: string;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  timer?: typeof setTimeout;
+  clearTimer?: typeof clearTimeout;
 };
 
 /** At most one progress line per job in this long. */
@@ -26,7 +28,7 @@ export class Worker {
   private d: Required<Deps>;
 
   constructor(deps: Deps) {
-    this.d = { version: "0.1.0", now: Date.now, sleep: (ms) => new Promise((done) => setTimeout(done, ms)), ...deps };
+    this.d = { version: "0.1.0", timer: setTimeout, clearTimer: clearTimeout, now: Date.now, sleep: (ms) => new Promise((done) => setTimeout(done, ms)), ...deps };
   }
 
   async register() {
@@ -41,7 +43,12 @@ export class Worker {
     const { client, log } = this.d;
     try {
       const running = [...this.jobs.values()].filter((each) => !each.dropped).map((each) => ({ job: each.job.id, claim: each.job.claim }));
+      const sentAt = this.d.now();
       const answer = await client.heartbeat(running);
+      for (const held of running) {
+        const entry = this.jobs.get(held.job);
+        if (entry && !entry.dropped && !answer.disabled && !answer.stop.includes(held.job)) this.armLease(entry, sentAt);
+      }
       if (answer.disabled && !this.disabled) log("disabled from the board: stopping all jobs and claiming nothing");
       if (!answer.disabled && this.disabled) log("enabled again");
       this.disabled = answer.disabled;
@@ -66,9 +73,11 @@ export class Worker {
   async claimOnce(signal?: AbortSignal): Promise<boolean> {
     if (this.disabled || this.stopping || this.jobs.size >= this.d.config.maxJobs) return false;
     try {
+      const sentAt = this.d.now();
       const { job } = await this.d.client.claim(LONG_POLL, signal);
       if (!job) return false;
-      this.begin(job);
+      // Conservatively include transit/long-poll time in the execution budget.
+      this.begin({ ...job, seconds: Math.max(0, job.seconds - (this.d.now() - sentAt) / 1000) }, sentAt);
       return true;
     } catch (error) {
       if (!this.stopping) this.d.log(`claim failed: ${error instanceof Error ? error.message : "unknown error"}`);
@@ -77,12 +86,13 @@ export class Worker {
     }
   }
 
-  private begin(job: Claimed) {
+  private begin(job: Claimed, sentAt: number) {
     const { runner, log } = this.d;
     log(`job ${job.id}: starting (${job.agent}${job.repo ? `, ${job.repo}` : ""})`);
     const entry = { job, lastProgress: 0, dropped: false } as Running;
     entry.handle = runner.start(job, (text) => void this.progress(entry, text));
     this.jobs.set(job.id, entry);
+    this.armLease(entry, sentAt);
     void entry.handle.done
       .catch((error): { outcome: "failed"; problem: string } => ({ outcome: "failed", problem: error instanceof Error ? error.message.slice(0, 300) : "The worker hit an error." }))
       .then(async (result) => {
@@ -94,9 +104,18 @@ export class Worker {
         } catch (error) {
           log(`job ${job.id}: couldn't report the result: ${error instanceof ApiError && error.lost ? "claim lost" : error instanceof Error ? error.message : "error"}`);
         } finally {
+          this.d.clearTimer(entry.leaseTimer);
           this.jobs.delete(job.id);
         }
       });
+  }
+
+  private armLease(entry: Running, sentAt: number) {
+    this.d.clearTimer(entry.leaseTimer);
+    // Use request start, never response arrival: a delayed response cannot extend the lease.
+    const remaining = sentAt + entry.job.leaseSeconds * 1000 - this.d.now();
+    if (remaining <= 0) this.drop(entry, "local lease expired");
+    else entry.leaseTimer = this.d.timer(() => this.drop(entry, "local lease expired"), remaining);
   }
 
   private async progress(entry: Running, text: string) {
@@ -114,6 +133,7 @@ export class Worker {
   private drop(entry: Running, why: string) {
     if (entry.dropped) return;
     entry.dropped = true;
+    this.d.clearTimer(entry.leaseTimer);
     this.d.log(`job ${entry.job.id}: dropped (${why})`);
     entry.handle.kill();
   }

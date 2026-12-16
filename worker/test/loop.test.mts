@@ -30,8 +30,10 @@ function setup(over: { maxJobs?: number; queue?: Claimed[]; beat?: () => Promise
   };
   let time = 1_000_000;
   const logs: string[] = [];
-  const worker = new Worker({ config: { name: "pc", agents: ["codex"], maxJobs: over.maxJobs ?? 1 }, client, runner, log: (m) => logs.push(m), now: () => time, sleep: async () => {} });
-  return { worker, calls, handles, logs, tick: (ms: number) => (time += ms) };
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  let timerId = 0;
+  const worker = new Worker({ config: { name: "pc", agents: ["codex"], maxJobs: over.maxJobs ?? 1 }, client, runner, log: (m) => logs.push(m), now: () => time, timer: ((fn: () => void, ms: number) => { const id = ++timerId; timers.set(id, { at: time + ms, fn }); return id; }) as unknown as typeof setTimeout, clearTimer: ((id: number) => { timers.delete(id); }) as unknown as typeof clearTimeout, sleep: async () => {} });
+  return { worker, calls, handles, logs, tick: (ms: number) => { time += ms; for (const [id, timer] of timers) if (timer.at <= time) { timers.delete(id); timer.fn(); } } };
 }
 const settle = () => new Promise((r) => setImmediate(r));
 
@@ -123,4 +125,32 @@ test("the logger never prints the token", () => {
   log("calling with w_0123456789abcdef0123 now");
   assert.ok(!out[0].includes("w_0123456789abcdef0123"));
   assert.ok(out[0].includes("[removed]"));
+});
+
+
+test("lease deadline kills a disconnected worker even while heartbeat is hung", async () => {
+  const s = setup({ queue: [job("a")], beat: () => new Promise(() => {}) });
+  await s.worker.claimOnce();
+  void s.worker.heartbeatOnce();
+  s.tick(89_999);
+  assert.equal(s.handles.get("a")!.killed, false);
+  s.tick(1);
+  await settle();
+  assert.equal(s.handles.get("a")!.killed, true);
+  assert.ok(!s.calls.some((c) => c.startsWith("finish:")));
+});
+
+test("successful heartbeat renews local lease, failed renewals cannot extend it", async () => {
+  let fail = false;
+  const s = setup({ queue: [job("a")], beat: async () => { if (fail) throw new Error("offline"); return { disabled: false, stop: [] }; } });
+  await s.worker.claimOnce();
+  s.tick(60_000);
+  await s.worker.heartbeatOnce();
+  fail = true;
+  s.tick(30_000);
+  await s.worker.heartbeatOnce();
+  assert.equal(s.handles.get("a")!.killed, false);
+  s.tick(60_000);
+  await settle();
+  assert.equal(s.handles.get("a")!.killed, true);
 });

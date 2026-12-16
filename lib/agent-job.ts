@@ -202,7 +202,7 @@ export async function stopping(input: Job): Promise<boolean> {
 }
 
 function command(agent: Agent, dir: string, work: string): string {
-  const limit = `timeout --kill-after=15 ${LIMITS.jobSeconds}`;
+  const limit = `timeout --kill-after=15 "$remaining"`;
   if (agent.key === "codex") {
     return `setpriv --ambient-caps=-all --inh-caps=-all ${limit} codex exec --ephemeral --skip-git-repo-check --json -C ${work} -o ${dir}/answer.md - < ${dir}/prompt.md > ${dir}/events.jsonl 2> ${dir}/errors.log`;
   }
@@ -304,6 +304,8 @@ echo $$ > ${dir}/pid
 cd ${work} || exit 1
 ${access.github ? "export GH_TOKEN=placeholder-the-firewall-adds-the-real-one" : ""}
 ${brokerUrl(grant) ? `export PUSH_BRANCH_BROKER=${brokerUrl(grant)}` : ""}
+remaining=$(( ${began + LIMITS.jobSeconds} - $(date +%s) ))
+[ "$remaining" -gt 0 ] || { echo 124 > ${dir}/exit; exit 124; }
 ${command(agent, dir, work)}
 echo $? > ${dir}/exit.part && mv ${dir}/exit.part ${dir}/exit
 `;

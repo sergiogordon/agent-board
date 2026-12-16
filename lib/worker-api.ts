@@ -77,7 +77,10 @@ const jobsOf = (value: unknown): { job: string; claim: string }[] | null => {
 async function handOver(deps: Deps, job: QueuedJob) {
   let readToken: string | undefined;
   if (job.repo) readToken = await deps.readToken(job.repo).catch(() => undefined);
-  return { id: job.id, claim: job.claim, agent: job.agent, prompt: job.prompt, ...(job.repo ? { repo: job.repo } : {}), ...(readToken ? { readToken } : {}), seconds: job.seconds, leaseSeconds: LEASE_SECONDS };
+  const now = deps.now();
+  const seconds = Math.max(0, Math.floor(((job.deadline ?? now + job.seconds * 1000) - now) / 1000));
+  const leaseSeconds = Math.max(0, ((job.leaseUntil ?? now) - now) / 1000);
+  return { id: job.id, claim: job.claim, agent: job.agent, prompt: job.prompt, ...(job.repo ? { repo: job.repo } : {}), ...(readToken ? { readToken } : {}), seconds, leaseSeconds };
 }
 
 export async function handleWorker(deps: Deps, call: { op: string; token: string | null; body: unknown; job?: string }): Promise<Reply> {

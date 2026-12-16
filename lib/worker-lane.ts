@@ -61,7 +61,7 @@ export function workerOutcome(job: Pick<QueuedJob, "result" | "startedAt">, stat
   return { note: null, ...shown() };
 }
 
-export type Seen = { state: "queued" | "claimed" | "finished" | "lost" | "gone"; worker: string };
+export type Seen = { state: "queued" | "claimed" | "finished" | "lost" | "gone"; worker: string; deadline?: number };
 
 /** What the queue holds for a job now. A person's stop is passed on to the worker, which hears it on its next heartbeat. */
 export async function peek(store: QueueStore, id: string, stop: boolean, now: number): Promise<Seen> {
@@ -71,7 +71,7 @@ export async function peek(store: QueueStore, id: string, stop: boolean, now: nu
     if (!job) return { state: "gone" as const, worker: "" };
     if (stop && job.status === "claimed") requestStop(state, id);
     const state_ = job.status === "withdrawn" ? "gone" : job.status;
-    return { state: state_, worker: state.workers[job.worker ?? ""]?.name ?? "a worker" };
+    return { state: state_, ...(job.deadline !== undefined ? { deadline: job.deadline } : {}), worker: state.workers[job.worker ?? ""]?.name ?? "a worker" };
   });
 }
 

@@ -76,8 +76,8 @@ export async function look(input: Job, stop: boolean) {
   return peek(store, queueKey(input), stop, Date.now());
 }
 
-/** Takes the job back from the queue. `claimed` means a worker got it first. */
-export async function withdrawJob(input: Job): Promise<"withdrawn" | "claimed" | "gone"> {
+/** Takes back an unclaimed offer; claimed and finished jobs must be handled by the worker lane. */
+export async function withdrawJob(input: Job): Promise<"withdrawn" | "claimed" | "finished" | "gone"> {
   const store = configuredStore(process.env);
   return store ? takeBack(store, queueKey(input), Date.now()) : "gone";
 }

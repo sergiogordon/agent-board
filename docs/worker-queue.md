@@ -37,8 +37,9 @@ decided inside the store, never both).
 
 ### Limits that still apply
 
-* 30-minute cap: `LIMITS.jobSeconds` is sent to the worker as the job's limit, the worker kills the container at it,
-  and the workflow also stops waiting at `jobSeconds + 120` and marks the job stopped, as for Sandbox.
+* 30-minute cap: the first worker claim fixes the execution deadline. Every retry and Sandbox fallback
+  receives only the time remaining. The worker kills the container at its remaining limit; the workflow
+  also has a waiting backstop. Queue entries that reach the deadline finish as a timeout.
 * Stop: a person's "stop" reply is seen by the workflow, which flags the queued job; the worker sees the flag on its next
   heartbeat (<= 15 s) and kills the container.
 * One approval per job and the approval grammar: unchanged, because grants force Sandbox and the answer text goes
@@ -142,3 +143,21 @@ token once), **Disable/Enable**, **Remove**. Admin routes require a same-origin 
   per-key storage. The `QueueStore` interface is the seam.
 * Codex's token refresh inside a container isn't written back to the PC, so a login that expires needs `codex login` on the PC.
 * Conflicts with other PRs: see the PR description.
+
+### Execution and lease deadlines
+
+The first claim fixes `startedAt` and an execution `deadline`. Re-queueing keeps
+both values. Each handover grants only the remaining seconds, including token
+issuance time; the daemon conservatively includes request transit time and repo
+setup in that budget. Sandbox fallback uses the same deadline and checks the
+remaining time inside its launch script. An expired budget never starts a new
+Sandbox execution.
+
+The daemon arms a local lease timer on claim and renews it only after a successful
+heartbeat, measured from request start. The timer runs independently of requests,
+so an unreachable board or a hung heartbeat stops the container before the board
+can reassign its expired lease. Dropped claims do not report a result.
+
+Withdrawal distinguishes completed jobs from unclaimed offers. Both initial
+withdrawal and withdrawal after a retry collect a completed result rather than
+starting Sandbox again.

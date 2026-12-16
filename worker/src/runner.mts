@@ -54,6 +54,7 @@ function run(bin: string, args: string[], input?: string, env?: NodeJS.ProcessEn
 export function dockerRunner(config: Config, log: Logger): Runner {
   return {
     start(job, progress) {
+      const deadline = Date.now() + job.seconds * 1000;
       let killed = false;
       let timedOut = false;
       let child: ReturnType<typeof spawn> | undefined;
@@ -81,6 +82,7 @@ export function dockerRunner(config: Config, log: Logger): Runner {
             chmodSync(work, 0o777);
           }
           if (killed) return { outcome: "stopped" };
+          if (Date.now() >= deadline) return { outcome: "timeout" };
           const args = dockerArgs(config, { name, work, out, login: join(config.home, adapter.login), command: adapter.command });
           let buffer = "";
           let errors = "";
@@ -89,7 +91,7 @@ export function dockerRunner(config: Config, log: Logger): Runner {
             const timer = setTimeout(() => {
               timedOut = true;
               stop();
-            }, job.seconds * 1000);
+            }, Math.max(0, deadline - Date.now()));
             child.stdout?.on("data", (chunk) => {
               buffer += chunk;
               const lines = buffer.split("\n");

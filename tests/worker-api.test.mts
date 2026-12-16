@@ -201,3 +201,24 @@ test("admin: the view shows online state, running jobs and last heartbeat; remov
   assert.equal((await call(s.deps, "heartbeat", w.token, { running: [] })).status, 401);
   assert.equal(s.store.state.jobs.j1.status, "queued");
 });
+
+test("retry handover only grants the time left from the first claim", async () => {
+  const s = setup();
+  const w = await worker(s);
+  await queue(s);
+  await call(s.deps, "claim", w.token);
+  s.tick(100_000);
+  const retry = await call(s.deps, "claim", w.token);
+  assert.equal((retry.body.job as { seconds: number }).seconds, 1700);
+});
+
+test("token issuance time consumes both execution budget and claim lease", async () => {
+  const s = setup();
+  const w = await worker(s);
+  await queue(s, "j1", { repo: "o/r" });
+  s.deps.readToken = async () => { s.tick(20_000); return undefined; };
+  const out = await call(s.deps, "claim", w.token);
+  const job = out.body.job as { seconds: number; leaseSeconds: number };
+  assert.equal(job.seconds, 1780);
+  assert.equal(job.leaseSeconds, 70);
+});

@@ -56,6 +56,8 @@ export type QueuedJob = {
   claim?: string;
   leaseUntil?: number;
   startedAt?: number;
+  /** Fixed on the first claim; retries and fallback share this deadline. */
+  deadline?: number;
   stop: boolean;
   progress?: string;
   progressAt?: number;
@@ -99,7 +101,6 @@ function requeue(job: QueuedJob, now: number) {
   delete job.worker;
   delete job.claim;
   delete job.leaseUntil;
-  delete job.startedAt;
   if (job.attempts >= MAX_ATTEMPTS) end(job, "lost", now);
   else job.status = "queued";
 }
@@ -113,7 +114,10 @@ function end(job: QueuedJob, status: "finished" | "withdrawn" | "lost", now: num
 /** Applies the passage of time: leases that ran out give their jobs back, and old finished jobs go. Run first by every operation. */
 export function sweep(state: State, now: number) {
   for (const job of Object.values(state.jobs)) {
-    if (job.status === "claimed" && (job.leaseUntil ?? 0) <= now) requeue(job, now);
+    if ((job.status === "queued" || job.status === "claimed") && job.deadline !== undefined && job.deadline <= now) {
+      job.result = { outcome: "timeout" };
+      end(job, "finished", now);
+    } else if (job.status === "claimed" && (job.leaseUntil ?? 0) <= now) requeue(job, now);
     else if (job.status === "claimed" && !state.workers[job.worker ?? ""]) requeue(job, now);
     else if (job.endedAt !== undefined && now - job.endedAt > KEEP_MS) delete state.jobs[job.id];
   }
@@ -127,11 +131,12 @@ export function enqueue(state: State, input: { id: string; agent: string; thread
   return job;
 }
 
-/** Takes the job back when no worker claimed it. `claimed` means a worker got there first and keeps it. */
-export function withdraw(state: State, id: string, now: number): "withdrawn" | "claimed" | "gone" {
+/** Takes back an unclaimed offer; claimed or finished jobs stay with the worker lane, including their results. */
+export function withdraw(state: State, id: string, now: number): "withdrawn" | "claimed" | "finished" | "gone" {
   const job = state.jobs[id];
   if (!job) return "gone";
   if (job.status === "claimed") return "claimed";
+  if (job.status === "finished") return "finished";
   if (job.status === "queued") end(job, "withdrawn", now);
   return "withdrawn";
 }
@@ -152,7 +157,8 @@ export function claimNext(state: State, workerId: string, now: number, claim: st
   next.worker = workerId;
   next.claim = claim;
   next.leaseUntil = now + LEASE_SECONDS * 1000;
-  next.startedAt = now;
+  next.startedAt ??= now;
+  next.deadline ??= next.startedAt + next.seconds * 1000;
   return next;
 }
 
