@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
 // Execute the actual workflow with its external steps replaced, without a live board or workflow engine.
 async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | "expired") {
@@ -43,16 +45,23 @@ async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | 
     },
   };
   const key = `__workerWorkflow_${scenario.replaceAll("-", "_")}`;
+  const dir = mkdtempSync(join(tmpdir(), "worker-workflow-"));
   (globalThis as Record<string, unknown>)[key] = deps;
   try {
     const source = readFileSync(new URL("../workflows/agent.ts", import.meta.url), "utf8")
       .replace(/^import .*;\n/gm, "")
       .replaceAll("Date.now()", "clock()")
       .replace('export async function agentJob', `const { now: clock, LIMITS, renewDue, createHook, sleep, lane, job } = globalThis.${key};\nexport async function agentJob`);
-    const mod = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(source)).toString("base64")}`);
+    // Use the same native TypeScript loader that runs this test.
+    const file = join(dir, "agent.mts");
+    writeFileSync(file, source);
+    const mod = await import(pathToFileURL(file).href);
     const result = await mod.agentJob({ agent: "codex", id: "ask", thread: "thread", channel: "inbox" });
     return { launched, answer, result, deadline };
-  } finally { delete (globalThis as Record<string, unknown>)[key]; }
+  } finally {
+    delete (globalThis as Record<string, unknown>)[key];
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 for (const scenario of ["finish-race", "retry-finish-race"] as const) {
