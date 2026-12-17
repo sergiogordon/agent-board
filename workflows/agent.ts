@@ -7,7 +7,7 @@ import * as lane from "@/lib/worker-live";
 import { type Kept, type Proof, renewDue } from "@/lib/tasks";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
-export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
+export type Job = { agent: AgentKey; id: string; thread: string; channel: string; origin?: string; intake?: string; grant?: Grant };
 
 /** One tag of an agent: queue, run in its sandbox, post the answer, stop the sandbox. */
 export async function agentJob(input: Job) {
@@ -29,6 +29,10 @@ export async function agentJob(input: Job) {
   };
 
   try {
+    if (input.origin && await stopping(input)) {
+      await end(input,status,"Review stopped.",null);
+      return { outcome:"stopped" };
+    }
     // A self-hosted worker, when one is online and takes the job in time. Otherwise (and whenever anything about it goes
     // wrong) the job carries on below, on Vercel Sandbox, exactly as it always has. See docs/worker-queue.md.
     if (await onWorkerOpen(input)) {
@@ -283,7 +287,7 @@ async function settle(input: Job, status: string, text: string | null, answer: s
 async function report(input: Job, text: string | null, answer: string | null, answerId: string | null, run?: Run) {
   "use step";
   try {
-    await job.report(input, text, answer, answerId, run);
+    await job.report(input, text, answer, answerId, run).catch(()=>job.report(input,text,answer,answerId,run));
   } catch (error) {
     console.error("The intake report couldn't be sent:", error instanceof Error ? error.message : "unknown error");
   }

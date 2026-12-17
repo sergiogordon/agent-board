@@ -1,3 +1,4 @@
+import { seen } from "@/lib/review";
 import { board } from "@vercel/board";
 import { readEnv, shouldRun } from "@/lib/agents";
 import { readHooks, wake } from "@/lib/wake";
@@ -12,12 +13,19 @@ const base = board({
       tail: "",
       run: async ({ event, board: handle }) => {
         if (event.type !== "message.posted" || !event.message) return;
-        const agents = shouldRun(event.message, readEnv(process.env));
+        if (event.message.labels?.quiet) return;
+        const env = readEnv(process.env);
+        const agents = shouldRun(event.message, env);
         if (agents.length > 0) {
           // Loaded here because the job itself uses this file.
           const { startAgent } = await import("@/lib/agent-start");
           const { id, re, channel } = event.message;
-          for (const agent of agents) await startAgent({ agent, id, thread: re ?? id, channel });
+          const { replies } = await handle.thread(re ?? id);
+          for (const agent of agents) {
+            if (seen(replies,id,"vercel:project:"+env.project+":"+env.environment+"+"+agent)) continue;
+            await startAgent({ agent, id, thread: re ?? id, channel, origin:event.message.labels?.origin, intake:event.message.labels?.intake });
+          }
+          if (event.message.labels?.origin) return;
         }
         const hooks = readHooks(process.env.AGENT_WEBHOOKS);
         console.log(`wake: ${event.message.id} in ${event.message.channel}, ${Object.keys(hooks).length} hooks configured`);
