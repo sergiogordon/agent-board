@@ -238,6 +238,22 @@ test("malformed model and lane directives fail rather than selecting defaults", 
   assert.equal(chooseModel(AGENTS.claude, "fix\nLane: gateway", {}).model, "anthropic/claude-sonnet-4.6");
 });
 
+test("ordinary model prose is not parsed as a directive", () => {
+  for (const text of ["Fix model selection in the picker", "Review model validation", "The model is wrong", "Model the data flow"])
+    assert.deepEqual(chooseModel(AGENTS.codex, text, {}), { model: "", problem: "" }, text);
+});
+
+test("every recognizable model directive is validated before choosing precedence", () => {
+  for (const text of [
+    "[codex model: gpt-6-sol] [model: gpt-typo]",
+    "[model: gpt-6-sol] [model: typo]",
+    "[bogus model: bad value]",
+  ]) assert.ok(chooseModel(AGENTS.codex, text, {}).problem, text);
+  assert.deepEqual(chooseModel(AGENTS.codex, "[model : gpt-6-sol]", {}), { model: "gpt-6-sol", problem: "" });
+  const both = "@[a+claude] @[a+gemini] compare\nmodel: sonnet\ngemini model: google/gemini-4-pro";
+  assert.deepEqual(chooseModel(AGENTS.gemini, both, {}), { model: "google/gemini-4-pro", problem: "" });
+});
+
 test("Claude-specific billing leaves another tagged agent's job alone", () => {
   const text = "@[a+claude] @[a+codex] fix\nClaude lane: gateway\nClaude model: anthropic/claude-sonnet-4.6\nCodex model: gpt-6-sol";
   assert.equal(chooseModel(AGENTS.claude, text, {}).model, "anthropic/claude-sonnet-4.6");

@@ -243,16 +243,20 @@ function directives(text: string): Directive[] {
       }
       const tail = end < 0 ? line.slice(start + 1) : line.slice(start + 1, end);
       const parsed = /^\s*(?:([a-z][\w-]*)[ \t]+)?(model|lane)[ \t]*[:=][ \t]*(.+?)\s*$/i.exec(tail);
-      const who = (parsed?.[1] ?? /^\s*([a-z][\w-]*)[ \t]+/i.exec(tail)?.[1] ?? "").toLowerCase();
+      const who = (parsed ? parsed[1] ?? "" : /^\s*([a-z][\w-]*)[ \t]+/i.exec(tail)?.[1] ?? "").toLowerCase();
       const kind = /\blane\b/i.test(match[0]) ? "lane" : "model";
       found.push({ who, kind, value: parsed?.[3] ?? "", malformed: end < 0 || !parsed || parsed[2].toLowerCase() !== kind });
       bracketed.push(line.slice(start, end < 0 ? undefined : end + 1));
     }
     const bare = bracketed.reduce((rest, value) => rest.replace(value, ""), line).trim();
-    const candidate = /^(?:([a-z][\w-]*)[ \t]+)?(model|lane)\b(.*)$/i.exec(bare);
+    // A plain directive needs a separator. Without one, only a known agent name
+    // identifies it as a directive; ordinary prose often starts with "model".
+    const candidate = /^(?:(codex|claude|gemini|deepseek)[ \t]+)?(model|lane)[ \t]*[:=](.*)$/i.exec(bare)
+      ?? /^(codex|claude|gemini|deepseek)[ \t]+(model|lane)\b(.*)$/i.exec(bare);
     if (candidate) {
-      const value = /^[ \t]*[:=][ \t]*(.+?)\s*$/i.exec(candidate[3]);
-      found.push({ who: (candidate[1] ?? "").toLowerCase(), kind: candidate[2].toLowerCase() as Directive["kind"], value: value?.[1] ?? "", malformed: !value });
+      const value = /^[ \t]*(.+?)\s*$/i.exec(candidate[3].replace(/^[ \t]*[:=]/, ""));
+      const hasSeparator = /^[ \t]*(?:[a-z][\w-]*[ \t]+)?(?:model|lane)[ \t]*[:=]/i.test(bare);
+      found.push({ who: (candidate[1] ?? "").toLowerCase(), kind: candidate[2].toLowerCase() as Directive["kind"], value: value?.[1] ?? "", malformed: !hasSeparator || !value });
     }
   }
   return found;
@@ -274,7 +278,7 @@ export function requestedModel(text: string, agent: Agent): { model: string; nam
 export function chooseModel(agent: Agent, text: string, env: Record<string, string | undefined>): { model: string; problem: string } {
   const vars = modelEnv(agent);
   const found = directives(text);
-  if (found.some((each) => each.who && !Object.hasOwn(AGENTS, each.who) && (each.malformed || /^[\w./\[\]-]+$/.test(each.value))))
+  if (found.some((each) => each.who && !Object.hasOwn(AGENTS, each.who)))
     return { model: "", problem: "Unknown agent in model or billing lane directive." };
   const relevant = found.filter((each) => !each.who || each.who === agent.key);
   if (relevant.some((each) => each.malformed)) return { model: "", problem: "Invalid model or billing lane directive." };
@@ -283,6 +287,12 @@ export function chooseModel(agent: Agent, text: string, env: Record<string, stri
   const bad = {model:"", problem:"Invalid or conflicting Claude billing lane."};
   if (lanes.length && (agent.key !== "claude" || lanes.some((each) => each.value.toLowerCase() !== lane) || !["max","gateway"].includes(lane))) return bad;
   const models = relevant.filter((each) => each.kind === "model");
+  // A plain model may belong to another tagged agent. If it fits none of the
+  // tagged agents, it is an invalid selection even when this job has a named one.
+  const mentions = mentioned(text);
+  const tagged = KEYS.filter((key) => mentions.some((id) => id.endsWith(`+${key}`)));
+  const invalidPlain = models.find((each) => !each.who && !fits(agent, each.value) && !tagged.some((key) => fits(AGENTS[key], each.value)));
+  if (invalidPlain) return { model: "", problem: `I can't run on \`${invalidPlain.value}\`: invalid model directive.` };
   const named = models.filter((each) => each.who === agent.key);
   const plain = models.filter((each) => !each.who);
   const selected = named[0] ?? plain[0];

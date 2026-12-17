@@ -172,3 +172,12 @@ test("intake's selected model cannot be overridden by directives in the ask", as
   assert.match(chooseModel(AGENTS.codex, intakeText(codex.job, `${site}+codex`), {}).problem, /Conflicting model/);
   assert.match(chooseModel(AGENTS.claude, intakeText(claude.job, `${site}+claude`), {}).problem, /Conflicting model/);
 });
+
+test("ordinary model prose in an intake ask preserves the explicit Codex model", async () => {
+  const { AGENTS, chooseModel } = await import("../lib/agents.ts");
+  for (const ask of ["Fix model selection in the picker", "Review model validation", "The model is wrong", "Model the data flow"]) {
+    const read = readIntake({ id: "c1", agent: "codex", ask, model: "gpt-6-astra" });
+    if (!("job" in read)) return assert.fail(`valid intake refused: ${ask}`);
+    assert.deepEqual(chooseModel(AGENTS.codex, intakeText(read.job, `${site}+codex`), {}), { model: "gpt-6-astra", problem: "" }, ask);
+  }
+});
