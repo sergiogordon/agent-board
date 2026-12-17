@@ -259,3 +259,29 @@ test("Claude-specific billing leaves another tagged agent's job alone", () => {
   assert.equal(chooseModel(AGENTS.claude, text, {}).model, "anthropic/claude-sonnet-4.6");
   assert.deepEqual(chooseModel(AGENTS.codex, text, {}), { model: "gpt-6-sol", problem: "" });
 });
+
+test("plain and inline selections require a known agent, one separator and a value", () => {
+  for (const [agent, field, value, typo] of [
+    ["codex", "model", "gpt-6-sol", "Codxe"],
+    ["claude", "lane", "gateway", "Cluade"],
+  ] as const) {
+    for (const body of [
+      `${typo} ${field}: ${value}`, `Bogus ${field}: bad value`, `${agent} ${field}:`,
+      ...["::", ":=", "=:", "==", ": \t =", " : : ", "  "].map(sep => `${agent} ${field}${sep} ${value}`),
+    ]) {
+      for (const ask of [body, `please [${body}] now`, selectedJobText("board/" + agent, body, agent, "gateway", "")])
+        assert.ok(chooseModel(AGENTS[agent], ask, {}).problem, ask);
+    }
+    const valid = `${agent.toUpperCase()}\u00a0${field.toUpperCase()}\t= ${value}`;
+    assert.ok(chooseModel(AGENTS[agent], valid, {}).model);
+    for (const ask of [`[${valid}`, `[[${valid}]]`, `[${valid}]]`])
+      assert.ok(chooseModel(AGENTS[agent], ask, {}).problem, ask);
+  }
+});
+
+test("prose, quotes and unrelated brackets do not select a paid lane", () => {
+  for (const ask of ["The model's wrong", "Model-based testing", "Which model: do you think?",
+    "Claude lane selection is broken", "Codex model validation needs work",
+    "Explain Claude lane: gateway in the docs", "Review [model selection] today", "> [lane: gateway]"])
+    assert.deepEqual(chooseModel(AGENTS.claude, ask, {}), { model: "", problem: "" }, ask);
+});

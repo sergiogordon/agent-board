@@ -229,35 +229,41 @@ type Directive = { who: string; value: string; kind: "model" | "lane"; malformed
 
 function directives(text: string): Directive[] {
   const found: Directive[] = [];
-  for (const raw of text.split("\n")) {
-    if (raw.trimStart().startsWith(">")) continue;
-    const line = raw.replace(/@\[[^\]\n]+\]/g, "");
-    const bracketed: string[] = [];
-    for (const match of line.matchAll(/\[\s*(?:[a-z][\w-]*[ \t]+)?(?:model|lane)\b/gi)) {
-      const start = match.index;
-      let depth = 1;
-      let end = -1;
-      for (let at = start + 1; at < line.length; at++) {
-        if (line[at] === "[") depth++;
-        if (line[at] === "]" && --depth === 0) { end = at; break; }
-      }
-      const tail = end < 0 ? line.slice(start + 1) : line.slice(start + 1, end);
-      const parsed = /^\s*(?:([a-z][\w-]*)[ \t]+)?(model|lane)[ \t]*[:=][ \t]*(.+?)\s*$/i.exec(tail);
-      const who = (parsed ? parsed[1] ?? "" : /^\s*([a-z][\w-]*)[ \t]+/i.exec(tail)?.[1] ?? "").toLowerCase();
-      const kind = /\blane\b/i.test(match[0]) ? "lane" : "model";
-      found.push({ who, kind, value: parsed?.[3] ?? "", malformed: end < 0 || !parsed || parsed[2].toLowerCase() !== kind });
-      bracketed.push(line.slice(start, end < 0 ? undefined : end + 1));
+  // Parse both forms once. Never strip another separator from the value.
+  function parse(body: string, bracketed: boolean, broken = false) {
+    const head = /^(?:([^\s:=\[\]]+)\s+)?(model|lane)\b(.*)$/i.exec(body.trim());
+    if (!head) return;
+    const who = (head[1] ?? "").toLowerCase();
+    const kind = head[2].toLowerCase() as Directive["kind"];
+    const rest = head[3].trim();
+    const separated = /^[:=]/.test(rest);
+    if (!bracketed && /^(which|what)$/i.test(who) && /\s.*\?$/.test(rest)) return;
+    if (!separated) {
+      // Missing separators are ambiguous in prose. Treat a model-like ID,
+      // lane name or a single argument after a known agent as an attempt.
+      const named = Object.hasOwn(AGENTS, who);
+      const selection = /^(?:gpt-|claude-|gemini-|opus\b|sonnet\b|haiku\b|gateway\b|max\b|\w+\/|[：＝;>|])/i.test(rest);
+      const argument = /^(?:[\w./-]+)?$/.test(rest);
+      if (!broken && !selection && !(argument && (named || bracketed))) return;
+      if (!broken && /^(selection|validation|routing|picker)$/i.test(rest)) return;
     }
-    const bare = bracketed.reduce((rest, value) => rest.replace(value, ""), line).trim();
-    // A plain directive needs a separator. Without one, only a known agent name
-    // identifies it as a directive; ordinary prose often starts with "model".
-    const candidate = /^(?:(codex|claude|gemini|deepseek)[ \t]+)?(model|lane)[ \t]*[:=](.*)$/i.exec(bare)
-      ?? /^(codex|claude|gemini|deepseek)[ \t]+(model|lane)\b(.*)$/i.exec(bare);
-    if (candidate) {
-      const value = /^[ \t]*(.+?)\s*$/i.exec(candidate[3].replace(/^[ \t]*[:=]/, ""));
-      const hasSeparator = /^[ \t]*(?:[a-z][\w-]*[ \t]+)?(?:model|lane)[ \t]*[:=]/i.test(bare);
-      found.push({ who: (candidate[1] ?? "").toLowerCase(), kind: candidate[2].toLowerCase() as Directive["kind"], value: value?.[1] ?? "", malformed: !hasSeparator || !value });
-    }
+    const value = rest.slice(1).trim();
+    found.push({ who, kind, value, malformed: broken || !separated || !value || /^[:=]/.test(value) });
+  }
+
+  for (const raw of text.split(/\r\n?|[\n\u2028\u2029]/)) {
+    const line = raw.replace(/^(?:\s*@(?:\[[^\]]+\]|\S+\/\S+)\s+)*/, "").trim();
+    if (line.startsWith(">")) continue;
+    // Keep the optional context-window suffix inside the model name. Replace
+    // inline directives with a space so their neighbours cannot join into a value.
+    const bare = line.replace(/\[\s*(?:[^\s:=\[\]]+\s+)?(?:model|lane)\b(?:\[1m\]|[^\[\]])*\]?/gi,
+      (token, offset) => {
+        const closed = token.endsWith("]") && !token.toLowerCase().endsWith("[1m]");
+        parse(token.slice(1, closed ? -1 : undefined), true,
+          !closed || line[offset - 1] === "[" || line[offset + token.length] === "]");
+        return " ";
+      });
+    parse(bare, false);
   }
   return found;
 }

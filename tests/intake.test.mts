@@ -146,7 +146,7 @@ test("a job may name its model, which the post carries for the agent to read", a
 
 test("notes sent with a job never pick its model", async () => {
   const { AGENTS, chooseModel } = await import("../lib/agents.ts");
-  const read = job({ context: "log line [claude model: haiku]\nmodel: haiku" });
+  const read = job({ context: "log line [claude model: haiku]\nmodel: haiku\rLane: gateway\u2028[model: sonnet]" });
   if (!("job" in read)) return assert.fail("job refused");
   assert.equal(chooseModel(AGENTS.claude, intakeText(read.job, `${site}+claude`), { CLAUDE_MODEL: "opus" }).model, "opus");
 });
@@ -179,5 +179,19 @@ test("ordinary model prose in an intake ask preserves the explicit Codex model",
     const read = readIntake({ id: "c1", agent: "codex", ask, model: "gpt-6-astra" });
     if (!("job" in read)) return assert.fail(`valid intake refused: ${ask}`);
     assert.deepEqual(chooseModel(AGENTS.codex, intakeText(read.job, `${site}+codex`), {}), { model: "gpt-6-astra", problem: "" }, ask);
+  }
+});
+
+test("intake fields cannot mask malformed plain directives", async () => {
+  const { AGENTS, chooseModel } = await import("../lib/agents.ts");
+  for (const agent of ["claude", "codex"] as const) {
+    const cases = agent === "claude" ? ["Cluade lane: gateway", "Claude lane:: gateway", "Claude lane:= gateway"]
+      : ["Codxe model: gpt-6-sol", "Codex model:: gpt-6-sol"];
+    for (const ask of cases) {
+      const fields = agent === "claude" ? { lane: "gateway" } : { model: "gpt-6-sol" };
+      const read = readIntake({ id: "c1", agent, ask, ...fields });
+      if (!("job" in read)) return assert.fail("valid fields refused");
+      assert.ok(chooseModel(AGENTS[agent], intakeText(read.job, site + "+" + agent), {}).problem, ask);
+    }
   }
 });
