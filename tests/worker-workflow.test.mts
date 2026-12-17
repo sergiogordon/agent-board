@@ -12,6 +12,8 @@ async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | 
   const deadline = started + 1800_000;
   let looks = 0;
   let reported, settled;
+  let attempts=0, notice="";
+  let delivery:unknown[]=[];
   let launched: number | undefined;
   let answer: string | null = null;
   const deps = {
@@ -41,8 +43,10 @@ async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | 
       launch: async (_input: unknown, _status: string, began: number) => { launched = began; return { ok: true, model: "gpt-6-sol" }; },
       check: async () => "done",
       collect: async () => ({ note: null, text: "sandbox result" }),
-      settle: async (_input: unknown, _status: string, _note: string, text: string, _proof: unknown, run: unknown) => { settled = run; answer = text; },
-      report: async (...args: unknown[]) => { reported = args[4]; }, remember: async () => {}, shutDown: async () => {},
+      settle: async (_input: unknown, _status: string, _note: string, text: string, _proof: unknown, run: unknown) => { settled = run; answer = text; return "result"; },
+      dispatch: async()=>{attempts++;throw Error("offline");},
+      unconfirmed: async (_:unknown,id:string,s:string)=>{notice=s;throw Error("offline");},
+      report: async (...args: unknown[]) => { delivery=args; reported = args[4]; }, remember: async () => {}, shutDown: async () => {},
     },
   };
   const key = `__workerWorkflow_${scenario.replaceAll("-", "_")}`;
@@ -58,7 +62,7 @@ async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | 
     writeFileSync(file, source);
     const mod = await import(pathToFileURL(file).href);
     const result = await mod.agentJob({ agent: "codex", id: "ask", thread: "thread", channel: "inbox" });
-    return { launched, answer, result, deadline, settled, reported };
+    return { launched, answer, result, deadline, settled, reported, attempts, notice, delivery };
   } finally {
     delete (globalThis as Record<string, unknown>)[key];
     rmSync(dir, { recursive: true, force: true });
@@ -87,4 +91,12 @@ test("an exhausted worker budget cannot start Sandbox", async () => {
   const out = await run("expired");
   assert.equal(out.launched, undefined);
   assert.equal(out.result.outcome, "timeout");
+});
+
+test("two dispatch failures and a failed notice still report the posted answer",async()=>{
+  const {attempts,notice,delivery}=await run("fallback");
+  assert.equal(attempts,2);
+  assert.match(notice,/retry/);
+  assert.deepEqual(delivery.slice(2,4),["sandbox result","result"]);
+  assert.deepEqual(delivery[5],{followUp:[],reviewReason:notice});
 });

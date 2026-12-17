@@ -227,7 +227,7 @@ export function modelEnv(agent: Agent) {
  */
 type Directive = { who: string; value: string; kind: "model" | "lane"; malformed: boolean };
 
-function directives(text: string): Directive[] {
+export function directives(text: string): Directive[] {
   const found: Directive[] = [];
   // Parse both forms once. Never strip another separator from the value.
   function parse(body: string, bracketed: boolean, broken = false) {
