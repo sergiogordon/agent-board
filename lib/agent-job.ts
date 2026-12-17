@@ -423,19 +423,30 @@ export async function settle(input: Job, status: string, text: string | null, an
   );
 }
 
+export type Progress = {followUp:string[]; reviewReason?:string};
+
+export async function dispatch(input:Job, answerId:string, answer:string):Promise<Progress> {
+  if(!input.origin && !managed(answer)) return {followUp:[]};
+  const thread=await lines(agentOf(input),input.thread);
+  const profile=intakeProfile(process.env.INTAKE_PROFILE,siteProfile());
+  let reviewReason:string|undefined;
+  const followUp=await review(thread,input.id,input.agent,answerId,answer,readEnv(process.env),profile,
+    p=>hub.as(profile!).reply(input.thread,p),p=>{ reviewReason=p.text; return me(agentOf(input)).reply(input.thread,p); });
+  return {followUp,reviewReason};
+}
+
+export async function unconfirmed(input:Job,id:string,text:string) {
+  await me(agentOf(input)).reply(input.thread,{id:"end-"+id,text,labels:{quiet:"1"}});
+}
+
 /**
  * Tells an outside caller, such as the owner's Grok bot, that a job it started has ended, when the report hook is set.
  * Only jobs in a thread intake started, or asked for by an intake post, are reported.
  */
-export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null, run?: Run) {
+export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null, run?: Run, {followUp,reviewReason}:Progress={followUp:[]}) {
   const hook = reportHook(process.env.INTAKE_WEBHOOK_URL, process.env.INTAKE_WEBHOOK_SECRET);
-  let reviewReason;
-  const thread = await lines(agentOf(input), input.thread);
-  const profile = intakeProfile(process.env.INTAKE_PROFILE,siteProfile());
-  const followUp = answerId && answer && !note && (input.origin || managed(answer))
-    ? await review(thread,input.id,input.agent,answerId,answer,readEnv(process.env),profile,
-      p=>hub.as(profile!).reply(input.thread,p),p=>{ reviewReason=p.text; return me(agentOf(input)).reply(input.thread,p); }) : [];
   if (!hook) return;
+  const thread = await lines(agentOf(input), input.thread);
   const caller = fromIntake(thread[0], thread.find((line) => line.id === input.id));
   if (!caller) return;
   const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id, ...run };

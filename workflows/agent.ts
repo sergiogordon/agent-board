@@ -287,7 +287,18 @@ async function settle(input: Job, status: string, text: string | null, answer: s
 async function report(input: Job, text: string | null, answer: string | null, answerId: string | null, run?: Run) {
   "use step";
   try {
-    await job.report(input, text, answer, answerId, run).catch(()=>job.report(input,text,answer,answerId,run));
+    let progress:job.Progress={followUp:[]};
+    if(answerId && answer && !text) {
+      const attempt=()=>job.dispatch(input,answerId,answer);
+      try {
+        progress=await attempt().catch(attempt);
+      } catch {
+        const reason="Review dispatch unconfirmed. Check for a follow-up before retrying the review.";
+        progress.reviewReason=reason;
+        await job.unconfirmed(input,answerId,reason).catch(()=>{});
+      }
+    }
+    await job.report(input,text,answer,answerId,run,progress);
   } catch (error) {
     console.error("The intake report couldn't be sent:", error instanceof Error ? error.message : "unknown error");
   }

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { AGENTS, KEYS, directives, isAgent, stopRequested, type Env, type AgentKey, type Line } from "./agents.ts";
+import { AGENTS, KEYS, chooseModel, directives, isAgent, stopRequested, type Env, type AgentKey, type Line } from "./agents.ts";
 import { approvalLine } from "./approval.ts";
 import { fromIntake, untag } from "./intake.ts";
 
@@ -12,7 +12,7 @@ function prose(s:string) {
   return s.replace(/^(?:`{3}|~~~)[\s\S]*?^(?:`{3}|~~~).*$/gm,"").replace(/^>.*$/gm,"").replaceAll("**","").trim();
 }
 function verdict(s:string) {
-  return /^(?:Verdict: )?(PASS|BLOCK)(?: at ([a-f0-9]{7,40}|patch-\w+))?[ \t]*$/m.exec(s.split("\n")[0]);
+  return /^(?:Verdict: )?(PASS|BLOCK)(?: for PR #\d+)?(?: at ([a-f0-9]{7,40}|patch-\w+))?\.?[ \t]*$/m.exec(s.split("\n")[0].replace(/`([a-f0-9]{7,40})`/g,"$1"));
 }
 function pause(s:string) {
   return approvalLine(s) || /^(?:NEEDS HUMAN|NEEDS DECISION|APPROVAL NEEDED)(?::.*)?$/m.test(prose(s));
@@ -20,6 +20,38 @@ function pause(s:string) {
 export function managed(s:string) { return !!(verdict(prose(s)) || pause(s)); }
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex").slice(0,16);
 const head=(s:string)=>/\bhead[: ]+([a-f0-9]{7,40})\b/i.exec(s)?.[1].toLowerCase();
+
+// Consume every hunk by its declared counts, excluding surrounding commentary.
+function patchRef(text:string) {
+  const rows=text.replaceAll("\r\n","\n").split("\n");
+  const patch:string[]=[];
+  let changed=false;
+  for(let i=0;i<rows.length;) {
+    const line=rows[i++];
+    if(!line.startsWith("--- ")) continue;
+    if(!rows[i]?.startsWith("+++ ") || !rows[i+1]?.startsWith("@@ ")) return;
+    patch.push(line,rows[i++]);
+    while(rows[i]?.startsWith("@@ ")) {
+      const m=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(rows[i++]);
+      if(!m) return;
+      patch.push(m[0]);
+      let a=Number(m[1]??1), b=Number(m[2]??1);
+      const before=[], after=[];
+      while(a || b) {
+        const row=rows[i++];
+        if(row===String.raw`\ No newline at end of file`){ patch.push(row); continue; }
+        if(!row || !" +-".includes(row[0])) return;
+        patch.push(row);
+        if(row[0]!=="+"){ before.push(row.slice(1)); a--; }
+        if(row[0]!=="-"){ after.push(row.slice(1)); b--; }
+        if(a<0 || b<0) return;
+      }
+      if(rows[i]===String.raw`\ No newline at end of file`) patch.push(rows[i++]);
+      if(JSON.stringify(before)!==JSON.stringify(after)) changed=true;
+    }
+  }
+  return changed ? "patch-"+hash(patch.join("\n")) : undefined;
+}
 
 export async function review(lines:Line[], id:string, agent:AgentKey, result:string, answer:string,
   env:Env, profile:string|null, post:(p:Post)=>Promise<unknown>, note:(p:Post)=>Promise<unknown>) {
@@ -52,8 +84,7 @@ export async function review(lines:Line[], id:string, agent:AgentKey, result:str
   let findings="";
   if(fixing) {
     const sha=/^Fixed at ([a-f0-9]{7,40})$/m.exec(body)?.[1];
-    const patch=/^--- a\/.*\n\+\+\+ b\/.*\n@@ .*@@[^\n]*\n(?:[ +\-].*\n)*[+-].*$/m.exec(answer);
-    const next=patch && get(result)?.text===answer ? "patch-"+hash(patch[0]) : sha;
+    const next= /^--- /m.test(answer) ? (get(result)?.text===answer ? patchRef(answer) : undefined) : sha;
     if(vote || !next || (!ref && !next.startsWith('patch-')) || history.some(h=>h.ref && (h.ref.startsWith(next)||next.startsWith(h.ref))))
       return end("Missing or stale fix.");
     ref=next;
@@ -63,8 +94,13 @@ export async function review(lines:Line[], id:string, agent:AgentKey, result:str
     const rounds=history.filter(h=>h.role==="fix");
     const n=Number(process.env.REVIEW_MAX_ROUNDS);
     const max=Number.isSafeInteger(n) && n>0 ? n : 3;
-    const keys=Array.from(body.matchAll(/^(?:[-*]|\d+[.)]|Finding:) +(.+)$/gm),m=>
-      hash(m[1].toLowerCase().replace(/:\d+|\b[a-f0-9]{7,40}\b/g,"").replace(/\W+/g," ").trim())).slice(0,12);
+    const rows=body.split("\n").slice(1).map(s=>s.trim()).filter(Boolean);
+    const marked=rows.filter(s=>/^Finding: /i.test(s));
+    // Legacy replies have no section boundary. Only trust the lead finding.
+    const keys=(marked.length ? marked : rows.slice(0,1))
+      .map(s=>s.replace(/^(?:Finding:|[-*]|\d+[.)]) +/i,""))
+      .filter(s=>!/^All checks passed\.?$/i.test(s))
+      .map(s=>hash(s.toLowerCase().replace(/:\d+|\b[a-f0-9]{7,40}\b/g,"").replace(/[^\p{L}\p{N}]+/gu," ").trim())).slice(0,12);
     if(rounds.length>=10 || keys.some(k=>rounds.filter(h=>h.findings?.split(",").includes(k)).length>=max))
       return end("Review limit reached.");
     findings=keys.join(",");
@@ -73,10 +109,13 @@ export async function review(lines:Line[], id:string, agent:AgentKey, result:str
   const selections=(line:Line, plain:boolean)=>directives(line.text).filter(d=>d.who===target || (!d.who && plain));
   const job=source?.labels?.answered && get(source.labels.answered);
   const own=selections(original,fixing || coder===agent);
-  const options=(own.length || fixing || !job || !source || !coder || !isAgent(source.by.actor,AGENTS[coder],env) ? own : selections(job,true))
-    .map(d=>target+" "+d.kind+": "+d.value);
+  const inherited=!fixing && job && source && coder && isAgent(source.by.actor,AGENTS[coder],env) ? selections(job,true) : [];
+  const merged=own.concat(inherited.filter(d=>!own.some(o=>o.kind===d.kind)));
+  const options=merged.map(d=>target+" "+d.kind+": "+d.value);
+  if(merged.some(d=>d.malformed) || chooseModel(AGENTS[target],options.join("\n"),process.env).problem)
+    return end("Invalid review model or lane.");
   const caller=fromIntake(lines[0],request);
-  const text=["@["+site+target+"] "+(fixing ? "Review "+ref+". Lead with PASS at "+ref+" or BLOCK at "+ref+" then bullet findings. Verify head or patch first."
+  const text=["@["+site+target+"] "+(fixing ? "Review "+ref+". Lead with PASS at "+ref+" or BLOCK at "+ref+" then prefix each finding with Finding: on its own line. Verify head or patch first."
     : "Fix on same branch at "+ref+". Post Fixed at <new SHA> on its own line or unified diff."),
     ...options,/^Repository: [\w.-]+\/[\w.-]+$/m.exec(original.text+"\n"+(source?.text||""))?.[0],
     ...[source?.text.slice(0,350)||"",original.text,answer].map(s=>untag(s).replace(/^/gm,"> ").slice(0,3700))].join("\n");

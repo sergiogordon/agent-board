@@ -19,25 +19,44 @@ test("review",async()=>{
   for(const s of ["Pass the file to Claude for testing.","BLOCK - please verify that this never needs human intervention."])
     assert.ok(!managed(s));
   assert.ok(seen([{by:{actor},labels:{answered:"a"}}],"a",actor));
-  await run("BLOCK at abc1234");
+  const verdict="BLOCK for PR #25 at abc1234";
+  assert.ok(managed(verdict));
+  assert.deepEqual(await run(verdict),["claude"]);
   const ask=last();
   const diff="--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b";
+  async function patch(text:string) {
+    const id=last().id;
+    const result=String(lines.length);
+    await post({id:result,text});
+    return review(lines,id,"claude",result,text,env,"grok",post,post);
+  }
+  assert.deepEqual(await patch(diff.replace("+b","+a")),[]);
+  lines.splice(2);
+  const two=diff+"\n@@ -8 +8 @@\n-c\n+d";
+  await patch(two);
+  const first=last().labels!.ref;
+  await run("BLOCK at "+first);
+  assert.deepEqual(await patch(two.replace("+d","+e")),["codex"]);
+  assert.notEqual(last().labels!.ref,first);
+  lines.splice(2);
   await post({id:"3",text:diff});
   await review(lines,ask.id,"claude","3",diff,env,"grok",post,post);
   assert.match(last().labels!.ref,/^patch-/);
   lines.splice(1);
+  for(const finding of ["same","- same","Finding: same\n- different"]) {
   let old="abc1234";
   for(let i=0;i<3;i++){
-    await run("BLOCK at "+old+"\n- same");
+    await run("BLOCK at "+old+"\n"+finding);
     await run("Fixed at abc123"+(5+i));
     old="abc123"+(5+i);
   }
-  await run("BLOCK at abc1237\n- same");
+  await run("BLOCK at abc1237\n"+finding);
   assert.match(last().text,/limit/);
   lines.splice(1);
+  }
   let ref="abc1234";
   for(let i=0;i<4;i++){
-    assert.deepEqual(await run("BLOCK at "+ref+"\n- bug "+i+"\nAll checks passed."),["claude"]);
+    assert.deepEqual(await run("BLOCK at "+ref+"\n- bug "+i+"\n- All checks passed."),["claude"]);
     assert.match(last().text,/^claude lane: gateway/m);
     for(const s of ["Fixed at "+ref,"NEEDS HUMAN","APPROVAL NEEDED: push","No changes"]){
       assert.deepEqual(await run(s),[]);
@@ -52,4 +71,19 @@ test("review",async()=>{
   lines.pop();
   await run("PASS at "+ref);
   assert.match(last().text,/merge/);
+
+  lines.splice(1);
+  lines.unshift({...lines[0],id:"job",text:"Lane: max\nModel: opus"},
+    {...lines[0],id:"code",by:{actor:actor.replace("grok","claude")},labels:{claude:"result",answered:"job"}});
+  const start=last();
+  start.text="Claude model: sonnet";
+  await run("BLOCK");
+  assert.match(last().text,/claude lane: max/);
+  lines.pop();
+  start.text="Claude lane: max";
+  await run("BLOCK");
+  assert.match(last().text,/claude model: opus/);
+  lines.pop();
+  start.text="Claude lane: gateway";
+  assert.deepEqual(await run("BLOCK"),[]);
 });
