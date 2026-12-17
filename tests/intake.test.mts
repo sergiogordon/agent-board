@@ -116,8 +116,8 @@ test("a report carries the answer and any approval request, or why there was non
   assert.equal(answered.note, null);
   assert.deepEqual(answered.approval, { plan: "open a pull request with the fix", repo: "sergiogordon/agent-board", project: "", id: null, level: "changes", target: "repository sergiogordon/agent-board", expiresAt: "2026-11-28T16:00:00.000Z", decide: null, link: null });
   assert.equal(answered.finishedAt, "2026-11-27T16:00:00.000Z");
-  const run = intakeReport({ ...job, model: "sonnet", runner: "Vercel Sandbox" }, null, "Done.", now);
-  assert.deepEqual([run.agent, run.model, run.runner], ["claude", "sonnet", "Vercel Sandbox"]);
+  const run = intakeReport({ ...job, lane: "max", model: "sonnet", runner: "Vercel Sandbox" }, null, "Done.", now);
+  assert.deepEqual([run.lane, run.agent, run.model, run.runner], ["max", "claude", "sonnet", "Vercel Sandbox"]);
   const plain = intakeReport(job, null, "Nothing to change.", now);
   assert.equal(plain.approval, null);
   const failed = intakeReport(job, "I couldn't finish (exit 1).", null, now);
@@ -146,7 +146,7 @@ test("a job may name its model, which the post carries for the agent to read", a
 
 test("notes sent with a job never pick its model", async () => {
   const { AGENTS, chooseModel } = await import("../lib/agents.ts");
-  const read = job({ context: "log line [claude model: haiku]\nmodel: haiku" });
+  const read = job({ context: "log line [claude model: haiku]\nmodel: haiku\rLane: gateway\u2028[model: sonnet]" });
   if (!("job" in read)) return assert.fail("job refused");
   assert.equal(chooseModel(AGENTS.claude, intakeText(read.job, `${site}+claude`), { CLAUDE_MODEL: "opus" }).model, "opus");
 });
@@ -155,4 +155,43 @@ test("an intake model is checked by shape, so a mention-shaped value is refused"
   assert.match((job({ model: "@[x+codex]" }) as { problem: string }).problem, /^model: /);
   assert.match((job({ model: "@[x+codex]opus" }) as { problem: string }).problem, /^model: /);
   assert.ok("job" in job({ model: "opus[1m]" }));
+});
+
+test("Claude billing selection", () => {
+  assert.ok("job" in job({lane:"gateway"}));
+  for (const lane of ["unknown",null,1," gateway"])
+    assert.ok("problem" in job({lane}));
+  assert.ok("problem" in job({lane:"max",model:"openai/gpt-6-astra"}));
+});
+
+test("intake's selected model cannot be overridden by directives in the ask", async () => {
+  const { AGENTS, chooseModel } = await import("../lib/agents.ts");
+  const codex = readIntake({ id: "c1", agent: "codex", ask: "fix [codex model: gpt-6-sol]", model: "gpt-6-astra" });
+  const claude = job({ ask: "fix [model: anthropic/claude-sonnet-4.6]", model: "sonnet" });
+  if (!("job" in codex && "job" in claude)) return assert.fail("valid intake refused");
+  assert.match(chooseModel(AGENTS.codex, intakeText(codex.job, `${site}+codex`), {}).problem, /Conflicting model/);
+  assert.match(chooseModel(AGENTS.claude, intakeText(claude.job, `${site}+claude`), {}).problem, /Conflicting model/);
+});
+
+test("ordinary model prose in an intake ask preserves the explicit Codex model", async () => {
+  const { AGENTS, chooseModel } = await import("../lib/agents.ts");
+  for (const ask of ["Fix model selection in the picker", "Review model validation", "The model is wrong", "Model the data flow"]) {
+    const read = readIntake({ id: "c1", agent: "codex", ask, model: "gpt-6-astra" });
+    if (!("job" in read)) return assert.fail(`valid intake refused: ${ask}`);
+    assert.deepEqual(chooseModel(AGENTS.codex, intakeText(read.job, `${site}+codex`), {}), { model: "gpt-6-astra", problem: "" }, ask);
+  }
+});
+
+test("intake fields cannot mask malformed plain directives", async () => {
+  const { AGENTS, chooseModel } = await import("../lib/agents.ts");
+  for (const agent of ["claude", "codex"] as const) {
+    const cases = agent === "claude" ? ["Cluade lane: gateway", "Claude lane:: gateway", "Claude lane:= gateway"]
+      : ["Codxe model: gpt-6-sol", "Codex model:: gpt-6-sol"];
+    for (const ask of cases) {
+      const fields = agent === "claude" ? { lane: "gateway" } : { model: "gpt-6-sol" };
+      const read = readIntake({ id: "c1", agent, ask, ...fields });
+      if (!("job" in read)) return assert.fail("valid fields refused");
+      assert.ok(chooseModel(AGENTS[agent], intakeText(read.job, site + "+" + agent), {}).problem, ask);
+    }
+  }
 });

@@ -1,3 +1,4 @@
+import { seen } from "@/lib/review";
 import { board } from "@vercel/board";
 import { readEnv, shouldRun } from "@/lib/agents";
 import { readHooks, wake } from "@/lib/wake";
@@ -12,28 +13,20 @@ const base = board({
       tail: "",
       run: async ({ event, board: handle }) => {
         if (event.type !== "message.posted" || !event.message) return;
-        // Review answers may quote tags. Only the dedicated follow-up post wakes anyone.
-        if (event.message.labels?.review_result) return;
+        if (event.message.labels?.quiet) return;
         const env = readEnv(process.env);
         const agents = shouldRun(event.message, env);
         if (agents.length > 0) {
           // Loaded here because the job itself uses this file.
           const { startAgent } = await import("@/lib/agent-start");
           const { id, re, channel } = event.message;
-          // The workflow hook covers concurrent deliveries. Persisted status also
-          // rejects a late redelivery after the hook retention window.
-          if (event.message.labels?.review_origin) {
-            const { replies } = await handle.thread(re ?? id);
-            const actor = `vercel:project:${env.project}:${env.environment}+${agents[0]}`;
-            if (replies.some(line => line.labels?.review_asked === id && line.by.actor === actor)) return;
+          const { replies } = await handle.thread(re ?? id);
+          for (const agent of agents) {
+            if (seen(replies,id,"vercel:project:"+env.project+":"+env.environment+"+"+agent)) continue;
+            await startAgent({ agent, id, thread: re ?? id, channel, origin:event.message.labels?.origin, intake:event.message.labels?.intake });
           }
-          for (const agent of agents) await startAgent({
-            agent, id, thread: re ?? id, channel,
-            reviewOrigin: event.message.labels?.review_origin,
-            intake: event.message.labels?.intake,
-          });
+          if (event.message.labels?.origin) return;
         }
-        if (event.message.labels?.review_origin) return;
         const hooks = readHooks(process.env.AGENT_WEBHOOKS);
         console.log(`wake: ${event.message.id} in ${event.message.channel}, ${Object.keys(hooks).length} hooks configured`);
         if (Object.keys(hooks).length === 0) return;

@@ -49,8 +49,8 @@ test "$(stat -c %u:%a "$auth")" = 1000:600
 grep -q dummy-login-for-test "$auth"
 case " $* " in
   *" -m gpt-6-astra "*) echo ok > "$out/answer.md" ;;
-  *" -m redact "*) cat "$auth" > "$out/answer.md" ;;
-  *" -m link "*) ln -s "$auth" "$out/answer.md" ;;
+  *" -m gpt-6-sol "*) cat "$auth" > "$out/answer.md" ;;
+  *" -m gpt-6-codex "*) ln -s "$auth" "$out/answer.md" ;;
   *" -m unknown "*) echo '{"type":"turn.failed","error":{"message":"unknown model"}}'; exit 1 ;;
   *" -m "*) exit 2 ;;
   *) echo default > "$out/answer.md" ;;
@@ -60,11 +60,18 @@ esac
   const runner = dockerRunner(config, () => {});
   const run = (model?: string) => runner.start({ id: "1", claim: "c", repo: "a/b", agent: "codex", prompt: "", seconds: 60, leaseSeconds: 30, model }, () => {}).done;
   assert.deepEqual(await run("gpt-6-astra"), { outcome: "ok", answer: "ok" });
-  assert.match((await run("redact")).answer ?? "", /\[removed\]/);
-  assert.equal((await run("link")).outcome, "failed");
+  assert.match((await run("gpt-6-sol")).answer ?? "", /\[removed\]/);
+  assert.equal((await run("gpt-6-codex")).outcome, "failed");
   assert.match((await run("unknown")).problem ?? "", /unknown model/);
   assert.equal((await run("--bad")).outcome, "failed");
   assert.equal((await run()).answer, "default");
   assert.deepEqual(readdirSync(config.workRoot), []);
   assert.equal(statSync(login).mode & 0o777, 0o600);
+});
+
+test("worker validates each CLI model", async () => {
+  const {ADAPTERS:a} = await import("../src/adapters.mts");
+  assert.equal(a.antigravity.command("gemini-3.5-flash")?.[0],"agy");
+  assert.equal(a.claude.command("anthropic/claude-sonnet-4.6")?.[0],"claude");
+  for (const adapter of Object.values(a)) assert.equal(adapter.command("bogus"),null);
 });

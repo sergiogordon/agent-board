@@ -6,13 +6,12 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 // Execute the actual workflow with its external steps replaced, without a live board or workflow engine.
-async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | "expired" | "stopped" | "dispatch-failure") {
+async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | "expired") {
   let now = 2_000_000_000_000;
   const started = now - (scenario === "expired" ? 1800 : 1200) * 1000;
   const deadline = started + 1800_000;
   let looks = 0;
   let reported, settled;
-  let progress: { followUp: string[]; reason?: string } | undefined;
   let launched: number | undefined;
   let answer: string | null = null;
   const deps = {
@@ -36,18 +35,14 @@ async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | 
     job: {
       begin: async () => ({ status: "status" }),
       claim: async () => null,
-      stopping: async () => scenario === "stopped",
+      stopping: async () => false,
       recall: async () => null,
       note: async () => {},
       launch: async (_input: unknown, _status: string, began: number) => { launched = began; return { ok: true, model: "gpt-6-sol" }; },
       check: async () => "done",
       collect: async () => ({ note: null, text: "sandbox result" }),
-      settle: async (_input: unknown, _status: string, _note: string, text: string, _proof: unknown, run: unknown) => { settled = run; answer = text; return text ? "result" : null; },
-      review: async () => {
-        if (scenario === "dispatch-failure") throw new Error("dispatch failed");
-        return { followUp: ["claude"] };
-      },
-      report: async (...args: unknown[]) => { reported = args[4]; progress = args[5] as typeof progress; }, remember: async () => {}, shutDown: async () => {},
+      settle: async (_input: unknown, _status: string, _note: string, text: string, _proof: unknown, run: unknown) => { settled = run; answer = text; },
+      report: async (...args: unknown[]) => { reported = args[4]; }, remember: async () => {}, shutDown: async () => {},
     },
   };
   const key = `__workerWorkflow_${scenario.replaceAll("-", "_")}`;
@@ -62,8 +57,8 @@ async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | 
     const file = join(dir, "agent.mts");
     writeFileSync(file, source);
     const mod = await import(pathToFileURL(file).href);
-    const result = await mod.agentJob({ agent: "codex", id: "ask", thread: "thread", channel: "inbox", reviewOrigin: "origin" });
-    return { launched, answer, result, deadline, settled, reported, progress };
+    const result = await mod.agentJob({ agent: "codex", id: "ask", thread: "thread", channel: "inbox" });
+    return { launched, answer, result, deadline, settled, reported };
   } finally {
     delete (globalThis as Record<string, unknown>)[key];
     rmSync(dir, { recursive: true, force: true });
@@ -76,7 +71,6 @@ for (const scenario of ["finish-race", "retry-finish-race"] as const) {
     assert.equal(out.answer, "worker result");
     assert.deepEqual(out.reported, { model: "gpt-6-sol", runner: "gaming-pc" });
     assert.deepEqual(out.settled, out.reported);
-    assert.deepEqual(out.progress, { followUp: ["claude"] });
     assert.equal(out.launched, undefined);
   });
 }
@@ -85,8 +79,7 @@ test("fallback passes the original execution budget to Sandbox", async () => {
   const out = await run("fallback");
   assert.equal(out.launched! + 1800, out.deadline / 1000);
   assert.equal(out.answer, "sandbox result");
-  assert.deepEqual(out.progress, { followUp: ["claude"] });
-  assert.deepEqual(out.reported, { model: "gpt-6-sol", runner: "Vercel Sandbox" });
+  assert.deepEqual(out.reported, { lane: "subscription", model: "gpt-6-sol", runner: "Vercel Sandbox" });
   assert.deepEqual(out.settled, out.reported);
 });
 
@@ -94,18 +87,4 @@ test("an exhausted worker budget cannot start Sandbox", async () => {
   const out = await run("expired");
   assert.equal(out.launched, undefined);
   assert.equal(out.result.outcome, "timeout");
-});
-
-test("a stop before the review job runs prevents either runner from launching", async () => {
-  const out = await run("stopped");
-  assert.equal(out.result.outcome, "stopped");
-  assert.equal(out.launched, undefined);
-  assert.equal(out.answer, null);
-});
-
-test("dispatch failure still reports the already posted answer", async () => {
-  const out = await run("dispatch-failure");
-  assert.equal(out.answer, "sandbox result");
-  assert.deepEqual(out.progress?.followUp, []);
-  assert.match(out.progress?.reason ?? "", /could not confirm/);
 });

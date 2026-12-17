@@ -76,7 +76,7 @@ test("the repository comes from a Repository: line, in the asked message first",
 test("only an unapproved Codex job is offered at all", () => {
   assert.equal(mayOffer(job, on), true);
   assert.equal(mayOffer({ ...job, grant: {} }, on), false);
-  assert.equal(mayOffer({ ...job, agent: "gemini" as never }, on), false);
+  assert.equal(mayOffer({ ...job, agent: "gemini" as never }, on), true);
 });
 
 test("worker results read like Sandbox ones: answer, limit, stop, failure and loss", () => {
@@ -121,4 +121,14 @@ test("only advertised native models reach a PC, and the selected model survives 
   assert.equal(claimNext(store.state, id, NOW, "c"), null);
   store.state.workers[id].agents = ["codex"];
   assert.equal(claimNext(store.state, id, NOW, "c")?.model, model);
+});
+
+test("subscription, gateway and invalid selections", async () => {
+  const {workerModel: pick} = await import("../lib/worker-lane.ts");
+  const claude = {...job, agent:"claude" as const};
+  assert.equal(pick(claude,"Lane: gateway",on),"anthropic/claude-sonnet-4.6");
+  assert.equal(pick(claude,"Lane: max",on),null);
+  assert.equal(pick({...job,agent:"gemini"},"",on),"gemini-3.5-flash");
+  for (const text of ["Model: fake","Model: bad name","[model: ]","Lane: typo"])
+    assert.equal(pick(job,text,on),null);
 });

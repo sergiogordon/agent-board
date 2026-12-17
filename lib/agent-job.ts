@@ -1,13 +1,13 @@
+import { managed, review } from "@/lib/review";
 import { type NetworkPolicyRule, Sandbox } from "@vercel/sandbox";
 import { getVercelOidcToken } from "@vercel/oidc";
 import { getWorkflowMetadata } from "workflow";
 import { type Access, accessRules, type Allowed, mayAccess, PUSH_BRANCH } from "@/lib/access";
 import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
-import { dispatchReview, managed, planReview, type Progress } from "@/lib/review-loop";
 import { hub } from "@/lib/board";
 import { signTicket } from "@/lib/broker";
 import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
-import { type Agent, AGENTS, chooseModel, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took, viaGateway } from "@/lib/agents";
+import { type Agent, AGENTS, chooseModel, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took, viaGateway } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
 import { type Run, fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
@@ -137,8 +137,12 @@ async function network(agent: Agent, access: Access = {}, grant?: Allowed, gatew
   for (const each of agent.hosts) allow[each] = [];
   Object.assign(allow, accessRules(access, grant));
   const bearer = (token: string) => [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
-  if (agent.key === "claude") allow["api.anthropic.com"] = bearer(claudeToken());
-  if (agent.gateway || gateway) allow[GATEWAY] = bearer(await gatewayToken());
+  if (agent.key === "claude" && !gateway) allow["api.anthropic.com"] = bearer(claudeToken());
+  if (gateway) allow[GATEWAY] = bearer(agent.key === "claude" ? process.env.AI_GATEWAY_API_KEY!.trim() : await gatewayToken());
+  if (agent.key === "gemini" && !gateway) {
+    delete allow[GATEWAY];
+    allow["generativelanguage.googleapis.com"] = [{transform:[{headers:{"x-goog-api-key":process.env.GEMINI_API_KEY!}}]}];
+  }
   return { allow };
 }
 
@@ -171,10 +175,7 @@ async function shell(sandbox: Sandbox, script: string) {
 
 export async function begin(input: Job): Promise<{ status: string | null; reason: string }> {
   const agent = agentOf(input);
-  const posted = await me(agent).reply(input.id, {
-    id: `${agent.key}-status-${input.id}`, text: "Starting.",
-    labels: { [label(agent)]: "working", ...(input.reviewOrigin ? { review_asked: input.id } : {}) },
-  });
+  const posted = await me(agent).reply(input.id, { id: `${agent.key}-status-${input.id}`, text: "Starting.", labels: { [label(agent)]: "working", answered:input.id } });
   return { status: posted.id, reason: "" };
 }
 
@@ -201,7 +202,7 @@ export async function note(input: Job, status: string, text: string) {
 }
 
 export async function stopping(input: Job): Promise<boolean> {
-  return stopRequested(await lines(agentOf(input), input.thread), input.reviewOrigin ?? input.id, readEnv(process.env), siteProfile());
+  return stopRequested(await lines(agentOf(input), input.thread), input.origin ?? input.id, readEnv(process.env), siteProfile());
 }
 
 function command(agent: Agent, dir: string, work: string, model: string): string {
@@ -209,6 +210,8 @@ function command(agent: Agent, dir: string, work: string, model: string): string
   // `chooseModel` allows only letters, digits and `._:/-` (and Claude's `[1m]`), so quoting is enough here.
   // A job on AI Gateway gets its model through ANTHROPIC_MODEL below, or Codex's gateway provider.
   const gateway = viaGateway(agent, model);
+  if (agent.key === "gemini" && !gateway)
+    return `GEMINI_API_KEY=placeholder ${limit} npx --yes @google/gemini-cli@0.73.0 -p "Follow the supplied request" --yolo --model '${model}' < ${dir}/prompt.md > ${dir}/answer.md 2> ${dir}/errors.log`;
   const pick = model && !(gateway && agent.harness === "claude-code") ? ` ${agent.harness === "codex" ? "-m" : "--model"} '${model}'` : "";
   if (agent.key === "codex") {
     // On AI Gateway, Codex uses Gateway's Codex endpoint for this run only, with a placeholder key the firewall replaces.
@@ -274,7 +277,9 @@ export async function launch(input: Job, status: string, began: number, memory: 
   const { model, problem } = chooseModel(agent, thread.find((line) => line.id === input.id)?.text ?? "", process.env);
   if (problem) return { ok: false, reason: problem };
   const gateway = viaGateway(agent, model);
-  if (gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
+  if (agent.key === "gemini" && !gateway && !process.env.GEMINI_API_KEY?.trim()) return {ok:false,reason:"Missing GEMINI_API_KEY."};
+  if (gateway && agent.key === "claude" && !process.env.AI_GATEWAY_API_KEY?.trim()) return {ok:false,reason:"Missing AI_GATEWAY_API_KEY."};
+  if (gateway && agent.key !== "claude" && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
   if (agent.key === "claude" && !gateway) {
     const token = claudeToken();
     if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
@@ -338,7 +343,7 @@ export async function check(input: Job, status: string, began: number): Promise<
   // renews them every few minutes. A Claude or Codex job is on AI Gateway when its folder says so.
   const due = agent.gateway || hasApp(process.env) ? renewalDue(dir) : `[ -e ${dir}/gateway ] && { ${renewalDue(dir)}; }; true`;
   if ((await shell(sandbox, due)).out === "due") {
-    const gateway = Boolean(agent.gateway) || (await shell(sandbox, `test -e ${dir}/gateway && echo yes`)).out === "yes";
+    const gateway = agent.key === "deepseek" || (await shell(sandbox, `test -e ${dir}/gateway && echo yes`)).out === "yes";
     // If the approved repository can't be shown to be the same any more, nothing is renewed and the tokens run out.
     await accessFor(agent, input.grant)
       .then(async ({ access, grant }) => sandbox.update({ networkPolicy: await network(agent, access, await allowed(input, status, access.github, grant, began), gateway) }))
@@ -367,11 +372,11 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
   const signIns = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken()];
-  const secrets = [...signIns, await gatewayToken(), vercelToken(agent) ?? ""];
+  const secrets = [...signIns, process.env.GEMINI_API_KEY ?? "", process.env.AI_GATEWAY_API_KEY ?? "", await gatewayToken(), vercelToken(agent) ?? ""];
   const code = await read(`${dir}/exit`, 10);
   let answer = "";
   let problem = "";
-  if (agent.harness === "codex") {
+  if (agent.harness === "codex" || (agent.key === "gemini" && !(await read(`${dir}/result.json`, 10)))) {
     answer = await read(`${dir}/answer.md`, 60_000);
     problem = (await shell(sandbox, `(grep -hoE '"message":"[^"]{1,300}' ${dir}/events.jsonl | tail -1 | cut -c12-; tail -n 3 ${dir}/errors.log) 2>/dev/null | tail -c 500`)).out;
   } else {
@@ -402,27 +407,13 @@ function shown(answer: string): { text: string | null; full?: string } {
  * last, once, whichever way this goes: a result that can't be posted fails it with that as the reason; a status line
  * that can't be cleared doesn't, since the result is out. The error still surfaces.
  */
-export async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null = null, run?: Run, full?: string): Promise<string | null> {
+export async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null = null, run?: Run): Promise<string | null> {
   const agent = agentOf(input);
   return closing(
-    async () => {
-      if (!answer) return null;
-      const controlled = input.reviewOrigin || managed(full ?? answer);
-      const posted = await me(agent).reply(input.id, {
-        id: `${agent.key}-result-${input.id}`, text: answer,
-        labels: {
-          [label(agent)]: "result",
-          ...(controlled ? { review_result: "true" } : {}),
-          // A direct reviewer tag on a coding result may continue an intake
-          // request in a thread whose root was posted by a person.
-          ...(!controlled && input.intake ? { intake: input.intake } : {}),
-        },
-      });
-      return posted.id;
-    },
+    async () => (answer ? ((await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result", answered:input.id, ...(input.origin || managed(answer) ? {quiet:"1"} : {}), ...(input.intake ? {intake:input.intake} : {}) } })).id) : null),
     async () => {
       if (!run && text === null && answer) return void (await me(agent).delete(status));
-      const details = run && `${agent.name} · ${run.model} · ${run.runner}`;
+      const details = run && `${agent.name} · ${run.model} · ${run.lane} · ${run.runner}`;
       await me(agent).edit(status, [details, text].filter(Boolean).join("\n") || "Finished.");
       await me(agent).label(status, { set: { [label(agent)]: "finished" } });
     },
@@ -432,38 +423,23 @@ export async function settle(input: Job, status: string, text: string | null, an
   );
 }
 
-/** Posting a tagged reply is the dispatch, just as for intake. No grant is copied. */
-export async function review(input: Job, result: string, answer: string, note: string | null): Promise<Progress> {
-  if (!input.reviewOrigin && !managed(answer)) {
-    // A coding answer directly tagging its reviewer already goes through the watcher.
-    const env = readEnv(process.env);
-    const actor = `vercel:project:${env.project}:${env.environment}+${input.agent}`;
-    return { followUp: shouldRun({ text: clip(answer), by: { actor } }, env) };
-  }
-  const profile = intakeProfile(process.env.INTAKE_PROFILE, siteProfile());
-  const agent = agentOf(input);
-  const thread = await lines(agent, input.thread);
-  const plan = note ? { followUp: [], reason: "Review stopped because the job did not finish." } : planReview({
-    thread, agent: input.agent, asked: input.id, result, answer, profile, expectedOrigin: input.reviewOrigin,
-    env: readEnv(process.env), siteProfile: siteProfile(), max: process.env.REVIEW_MAX_ROUNDS,
-  });
-  return dispatchReview(plan, result, thread.at(-1)!.id,
-    message => hub.as(profile!).reply(input.thread, message),
-    message => me(agent).reply(input.thread, message));
-}
-
 /**
  * Tells an outside caller, such as the owner's Grok bot, that a job it started has ended, when the report hook is set.
  * Only jobs in a thread intake started, or asked for by an intake post, are reported.
  */
-export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null, run?: Run, progress?: Progress) {
+export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null, run?: Run) {
   const hook = reportHook(process.env.INTAKE_WEBHOOK_URL, process.env.INTAKE_WEBHOOK_SECRET);
-  if (!hook) return;
+  let reviewReason;
   const thread = await lines(agentOf(input), input.thread);
+  const profile = intakeProfile(process.env.INTAKE_PROFILE,siteProfile());
+  const followUp = answerId && answer && !note && (input.origin || managed(answer))
+    ? await review(thread,input.id,input.agent,answerId,answer,readEnv(process.env),profile,
+      p=>hub.as(profile!).reply(input.thread,p),p=>{ reviewReason=p.text; return me(agentOf(input)).reply(input.thread,p); }) : [];
+  if (!hook) return;
   const caller = fromIntake(thread[0], thread.find((line) => line.id === input.id));
   if (!caller) return;
   const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id, ...run };
-  const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink, progress);
+  const body = { ...intakeReport(job, note, answer, new Date(), answerId, approvalLink), followUp, reviewReason, final: !followUp.length };
   for (let attempt = 0; ; attempt += 1) {
     try {
       await send(hook, reportDelivery(job), body, caller);

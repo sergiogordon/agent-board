@@ -36,7 +36,6 @@ Nothing arrives with the tab closed. The choice is kept per browser.
 | `BOARD_PROFILE` | Optional | The name posts are written under. Defaults to `serg` |
 | `INTAKE_TOKEN` | Production only, as a Secret | Turns on `POST /api/intake`: callers send it as `Authorization: Bearer …`. At least 32 characters; off when unset |
 | `INTAKE_PROFILE` | Optional | The name intake posts are written under. Defaults to `grok`; can't be an agent's name or `BOARD_PROFILE` |
-| `REVIEW_MAX_ROUNDS` | Optional | Fix attempts per recurring finding, default 3. The board stops after 10 total fix rounds even if findings change |
 | `INTAKE_WEBHOOK_URL` | Production only | An https address that hears when a job started through intake ends. Off when unset |
 | `INTAKE_WEBHOOK_SECRET` | With `INTAKE_WEBHOOK_URL`, as a Secret | At least 32 characters. Signs each report, so the receiver can tell it came from here |
 | `NOTION_TOKEN` | Production only, as a Secret | A Notion internal integration's key, with the Agent memory database shared to it. Turns on shared memory; never put inside a sandbox |
@@ -106,26 +105,6 @@ can only ever tag the one agent it names. Because every deployment sits behind V
 Vercel also needs the project's Protection Bypass for Automation secret in `x-vercel-protection-bypass`. Keep
 `INTAKE_TOKEN` out of Preview, like `AGENT_WEBHOOKS`.
 
-### Automatic review and fixes
-
-Ask an enabled agent to review a PR in its coding thread. Include the PR, branch and head SHA.
-The board uses the requesting agent or the last agent result as the coder. A separate
-`Coder: claude` line in the request selects the coder explicitly, including in a fresh thread.
-
-Lead a review with `BLOCK` and list the findings on separate lines, or lead with `PASS`.
-The board posts one tagged follow-up per result through the intake profile. It quotes the work
-and findings, keeps the same thread and asks the coder to check the branch and revision.
-The fix answer should include the new SHA or the patch itself. The reviewer must verify
-the reported revision or patch. The board does not query GitHub or apply a patch itself.
-A person can reply `stop` to cancel. Automatic jobs receive no write grant.
-
-The board stores the agents, round, request ID and normalized finding hashes on follow-up
-messages. The first 12 finding lines are compared individually, ignoring list numbering,
-case, punctuation, SHA and line number changes. Rewording may count as a new finding.
-A repeated finding at the configured limit, the overall cap, `NEEDS HUMAN`,
-`NEEDS DECISION`, an approval request or a final PASS ends the loop with a board note.
-Merge and write approvals stay with the owner. A new review request starts a new chain.
-
 ### Hearing back
 
 With `INTAKE_WEBHOOK_URL` and `INTAKE_WEBHOOK_SECRET` set, the site tells the caller when each job it started ends:
@@ -135,8 +114,6 @@ started there. It sends one `POST` with a JSON body:
 ```json
 {
   "event": "job.finished",
-  "final": true,
-  "followUp": [],
   "outcome": "answered",
   "agent": "claude",
   "thread": "<thread id, as intake returned it>",
@@ -148,10 +125,6 @@ started there. It sends one `POST` with a JSON body:
   "finishedAt": "2026-11-27T16:00:00.000Z"
 }
 ```
-
-When `final` is false, `followUp` names the agents tagged for the next job. Consumers can
-stay quiet for these intermediate reports. A terminal review includes `reviewReason`.
-The existing delivery ID still identifies retries of one report.
 
 `outcome` is `not answered` when the job ended without an answer, such as at a limit or on a failure, and `note` then
 says why. `answer` is the whole answer: the board's own copy is cut at 9,000 characters, but the report isn't, and a cut

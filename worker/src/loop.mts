@@ -2,10 +2,23 @@ import { ApiError, type Claimed, type Client } from "./api.mts";
 import type { Config } from "./config.mts";
 import type { Logger } from "./log.mts";
 import type { Handle, Runner } from "./runner.mts";
+import { constants, fstatSync, openSync, closeSync } from "node:fs";
+import { join } from "node:path";
+
+/** Only advertise the subscription CLI when a private, nonempty login can be staged. */
+export function antigravityReady(home: string): boolean {
+  try {
+    const fd = openSync(join(home, ".gemini/antigravity-cli/antigravity-oauth-token"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = fstatSync(fd);
+      return info.isFile() && info.size > 0 && (info.mode & 0o077) === 0;
+    } finally { closeSync(fd); }
+  } catch { return false; }
+}
 
 type Running = { job: Claimed; handle: Handle; lastProgress: number; dropped: boolean; leaseTimer?: ReturnType<typeof setTimeout> };
 type Deps = {
-  config: Pick<Config, "name" | "agents" | "maxJobs">;
+  config: Pick<Config, "name" | "agents" | "maxJobs"> & { home?: string };
   client: Client;
   runner: Runner;
   log: Logger;
@@ -33,7 +46,10 @@ export class Worker {
 
   async register() {
     const { client, config, log } = this.d;
-    const info = await client.register({ name: config.name, version: this.d.version, agents: config.agents, maxJobs: config.maxJobs });
+    const agents = config.agents.filter((agent) => agent !== "antigravity" || (config.home && antigravityReady(config.home)));
+    if (agents.length !== config.agents.length) log("Antigravity login unavailable; omitting it from worker capabilities.");
+    if (!agents.length) throw new Error("No ready worker agents to advertise.");
+    const info = await client.register({ name: config.name, version: this.d.version, agents, maxJobs: config.maxJobs });
     this.heartbeatSeconds = info.heartbeatSeconds || 15;
     log(`registered as ${info.worker}; heartbeat every ${this.heartbeatSeconds}s`);
   }
