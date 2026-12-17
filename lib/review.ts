@@ -12,7 +12,17 @@ function prose(s:string) {
   return s.replace(/^(?:`{3}|~~~)[\s\S]*?^(?:`{3}|~~~).*$/gm,"").replace(/^>.*$/gm,"").replaceAll("**","").trim();
 }
 function verdict(s:string) {
-  return /^(?:Verdict: )?(PASS|BLOCK)(?: for PR #\d+)?(?: at ([a-f0-9]{7,40}|patch-\w+))?\.?[ \t]*$/m.exec(s.split("\n")[0].replace(/`([a-f0-9]{7,40})`/g,"$1"));
+  const line=s.split("\n")[0].replace(/`([a-f0-9]{7,40})`/g,"$1").trimEnd();
+  const lead=line.match(/^(?:Verdict: )?(PASS|BLOCK)(?: for PR #\d+)?(?: at ([a-f0-9]{7,40}|patch-\w+))?/);
+  if(!lead) return null;
+  const tail=line.slice(lead[0].length);
+  if(!tail || tail===".") return lead;
+  return lead[2] && lead[0].includes(" for PR ") && /^\.\s+/.test(tail) ? lead : null;
+}
+
+function sameRef(a:string,b:string) {
+  if(a.startsWith("patch-") || b.startsWith("patch-")) return a===b;
+  return !!a && !!b && (a.startsWith(b) || b.startsWith(a));
 }
 function pause(s:string) {
   return approvalLine(s) || /^(?:NEEDS HUMAN|NEEDS DECISION|APPROVAL NEEDED)(?::.*)?$/m.test(prose(s));
@@ -85,19 +95,22 @@ export async function review(lines:Line[], id:string, agent:AgentKey, result:str
   if(fixing) {
     const sha=/^Fixed at ([a-f0-9]{7,40})$/m.exec(body)?.[1];
     const next= /^--- /m.test(answer) ? (get(result)?.text===answer ? patchRef(answer) : undefined) : sha;
-    if(vote || !next || (!ref && !next.startsWith('patch-')) || history.some(h=>h.ref && (h.ref.startsWith(next)||next.startsWith(h.ref))))
+    if(vote || !next || (!ref && !next.startsWith('patch-')) || history.some(h=>h.ref && sameRef(h.ref,next)))
       return end("Missing or stale fix.");
     ref=next;
   } else {
-    if(!vote || ((state || vote[2]) && vote[2]!==ref)) return end("Missing or stale verdict.");
+    if(!vote || ((state || vote[2]) && (!vote[2] || !sameRef(vote[2],ref)))) return end("Missing or stale verdict.");
+    if(vote[2] && vote[2].length>ref.length) ref=vote[2];
     if(vote[1]==="PASS") return end("PASS. Owner merge approval required.");
     const rounds=history.filter(h=>h.role==="fix");
     const n=Number(process.env.REVIEW_MAX_ROUNDS);
     const max=Number.isSafeInteger(n) && n>0 ? n : 3;
     const rows=body.split("\n").slice(1).map(s=>s.trim()).filter(Boolean);
     const marked=rows.filter(s=>/^Finding: /i.test(s));
-    // Legacy replies have no section boundary. Only trust the lead finding.
-    const keys=(marked.length ? marked : rows.slice(0,1))
+    // For unmarked replies, take the lead finding, skipping section titles.
+    const section=rows.findIndex(s=>/^(?:#{1,6}\s+)?findings\s*:?$/i.test(s));
+    const lead=rows.slice(section+1).find(s=>!/^#{1,6}\s|^[-=]+$/.test(s));
+    const keys=(marked.length ? marked : lead ? [lead] : [])
       .map(s=>s.replace(/^(?:Finding:|[-*]|\d+[.)]) +/i,""))
       .filter(s=>!/^All checks passed\.?$/i.test(s))
       .map(s=>hash(s.toLowerCase().replace(/:\d+|\b[a-f0-9]{7,40}\b/g,"").replace(/[^\p{L}\p{N}]+/gu," ").trim())).slice(0,12);
