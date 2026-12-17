@@ -1,6 +1,7 @@
 "use client";
 
 import {native, gateway, paid} from "@/worker/src/models";
+import { selectedJobText } from "@/lib/job-selection";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "next-themes";
 import { signWithPasskey } from "@/lib/passkey-client";
@@ -280,7 +281,7 @@ function Composer({
     try {
       if (actorId) {
         if (!actor || !key || (model && !models.includes(model))) throw Error("Invalid job selection");
-        value = [`@${actor.handle} ${value}`,key === "claude" && `Claude lane: ${lane}`,model && `${key} model: ${model}`].filter(Boolean).join("\n");
+        value = selectedJobText(actor.handle, value, key, lane, model);
       }
       if (when) await onLater(value, when);
       else await onSend(value, files);

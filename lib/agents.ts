@@ -223,24 +223,47 @@ export function modelEnv(agent: Agent) {
 /**
  * The model a message asks for, for this agent: a line of its own such as `model: sonnet` or `claude model: opus`,
  * or the same in square brackets anywhere, `[claude model: opus]`. A line naming the agent wins over a plain one,
- * and a plain one is skipped for agents whose names it doesn't fit, so one message can tag Claude and Gemini.
+ * and a plain one that cannot run on this agent is skipped when a named directive exists for it.
  */
-export function requestedModel(text: string, agent: Agent): { model: string; named: boolean } | null {
-  const found: { who: string; model: string }[] = [];
-  const add = (who: string | undefined, model: string) => found.push({ who: (who ?? "").toLowerCase(), model });
+type Directive = { who: string; value: string; kind: "model" | "lane"; malformed: boolean };
+
+function directives(text: string): Directive[] {
+  const found: Directive[] = [];
   for (const raw of text.split("\n")) {
-    // Quoted lines are someone else's words, such as notes sent with an intake job: they never pick a model.
     if (raw.trimStart().startsWith(">")) continue;
-    for (const [, who, model] of raw.matchAll(/\[\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*((?:\[1m\]|[^\]])*?)\s*(?:\]|$)/gi)) add(who, model);
-    const match = raw.replace(/@\[[^\]\n]+\]/g, "").match(/^\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*(.*?)\s*$/i);
-    if (match) add(match[1], match[2]);
+    const line = raw.replace(/@\[[^\]\n]+\]/g, "");
+    const bracketed: string[] = [];
+    for (const match of line.matchAll(/\[\s*(?:[a-z][\w-]*[ \t]+)?(?:model|lane)\b/gi)) {
+      const start = match.index;
+      let depth = 1;
+      let end = -1;
+      for (let at = start + 1; at < line.length; at++) {
+        if (line[at] === "[") depth++;
+        if (line[at] === "]" && --depth === 0) { end = at; break; }
+      }
+      const tail = end < 0 ? line.slice(start + 1) : line.slice(start + 1, end);
+      const parsed = /^\s*(?:([a-z][\w-]*)[ \t]+)?(model|lane)[ \t]*[:=][ \t]*(.+?)\s*$/i.exec(tail);
+      const who = (parsed?.[1] ?? /^\s*([a-z][\w-]*)[ \t]+/i.exec(tail)?.[1] ?? "").toLowerCase();
+      const kind = /\blane\b/i.test(match[0]) ? "lane" : "model";
+      found.push({ who, kind, value: parsed?.[3] ?? "", malformed: end < 0 || !parsed || parsed[2].toLowerCase() !== kind });
+      bracketed.push(line.slice(start, end < 0 ? undefined : end + 1));
+    }
+    const bare = bracketed.reduce((rest, value) => rest.replace(value, ""), line).trim();
+    const candidate = /^(?:([a-z][\w-]*)[ \t]+)?(model|lane)\b(.*)$/i.exec(bare);
+    if (candidate) {
+      const value = /^[ \t]*[:=][ \t]*(.+?)\s*$/i.exec(candidate[3]);
+      found.push({ who: (candidate[1] ?? "").toLowerCase(), kind: candidate[2].toLowerCase() as Directive["kind"], value: value?.[1] ?? "", malformed: !value });
+    }
   }
-  if (found.some(x => x.who && !Object.hasOwn(native,x.who))) return {model:"", named:true};
-  const names = [agent.key, agent.profile];
-  const named = found.find((each) => names.includes(each.who as AgentKey));
-  if (named) return { model: named.model, named: true };
-  const plain = found.find((each) => each.who === "");
-  return plain ? { model: plain.model, named: false } : null;
+  return found;
+}
+
+export function requestedModel(text: string, agent: Agent): { model: string; named: boolean } | null {
+  const found = directives(text).filter((each) => each.kind === "model" && (each.who === agent.key || !each.who));
+  const named = found.find((each) => each.who === agent.key);
+  const plain = found.find((each) => !each.who);
+  const selected = named ?? plain;
+  return selected ? { model: selected.value, named: Boolean(named) } : null;
 }
 
 /**
@@ -250,15 +273,28 @@ export function requestedModel(text: string, agent: Agent): { model: string; nam
  */
 export function chooseModel(agent: Agent, text: string, env: Record<string, string | undefined>): { model: string; problem: string } {
   const vars = modelEnv(agent);
-  const lanes = [...text.replace(/@\[[^\]\n]+\]/g,"").matchAll(/^[ \t]*([\w-]+\s+)?lane\s*[:=][ \t]*(.*)$/gim)];
-  const lane = lanes[0]?.[2].trim();
+  const found = directives(text);
+  if (found.some((each) => each.who && !Object.hasOwn(AGENTS, each.who) && (each.malformed || /^[\w./\[\]-]+$/.test(each.value))))
+    return { model: "", problem: "Unknown agent in model or billing lane directive." };
+  const relevant = found.filter((each) => !each.who || each.who === agent.key);
+  if (relevant.some((each) => each.malformed)) return { model: "", problem: "Invalid model or billing lane directive." };
+  const lanes = relevant.filter((each) => each.kind === "lane");
+  const lane = lanes[0]?.value.toLowerCase();
   const bad = {model:"", problem:"Invalid or conflicting Claude billing lane."};
-  if (lanes.length && (agent.key !== "claude" || lanes.length > 1 || (lanes[0][1] && lanes[0][1].trim().toLowerCase() !== "claude") || !["max","gateway"].includes(lane))) return bad;
+  if (lanes.length && (agent.key !== "claude" || lanes.some((each) => each.value.toLowerCase() !== lane) || !["max","gateway"].includes(lane))) return bad;
+  const models = relevant.filter((each) => each.kind === "model");
+  const named = models.filter((each) => each.who === agent.key);
+  const plain = models.filter((each) => !each.who);
+  const selected = named[0] ?? plain[0];
+  // A plain directive for another tagged agent may not fit this one. Any directive that does fit
+  // this job must agree with its selected model, including a field appended by intake or the picker.
+  if (models.some((each) => each.value !== selected?.value && (each.who === agent.key || fits(agent, each.value))))
+    return { model: "", problem: "Conflicting model directives." };
   const builtIn = agent.key === "gemini" ? native.gemini[0] : agent.gateway?.model ?? "";
   const fallback = lane === "gateway" ? paid[0] : env[vars.fallback] ?? builtIn;
-  const asked = requestedModel(text, agent) ?? {model:fallback};
+  const asked = selected ? { model: selected.value } : { model: fallback };
   if (lane === "gateway" && !paid.includes(asked.model) || lane === "max" && viaGateway(agent, asked.model)) return bad;
-  if (!asked.model && !fallback && !requestedModel(text, agent) && env[vars.fallback] === undefined) return {model:"",problem:""};
+  if (!asked.model && !fallback && !selected && env[vars.fallback] === undefined) return {model:"",problem:""};
   if (!fits(agent, asked.model)) {
     const own = agent.gateway ? "" : agent.harness === "claude-code" ? "`opus`, `sonnet`, `haiku`, a full id such as `claude-sonnet-5-5`, or " : "an OpenAI model id, or ";
     const like = `${own}an AI Gateway id such as \`google/gemini-4-pro\``;

@@ -16,7 +16,9 @@ Rebuild the image and restart the service after adding "antigravity" and
 the PC, run agy login --no-browser as the configured home owner, finish
 Google subscription sign-in and check agy login --status and agy models.
 The daemon stages only ~/.gemini/antigravity-cli/antigravity-oauth-token.
-Confirm a fresh container accepts that file before advertising. Sandbox
+It advertises Antigravity only when that file is a nonempty private regular file;
+if it is missing, Gemini jobs fall back to Sandbox. Confirm a fresh container
+accepts the login before enabling it. Sandbox
 uses GEMINI_API_KEY for native Gemini models.
 
 Claude Max stays on Sandbox. For Gateway, AI_GATEWAY_API_KEY belongs

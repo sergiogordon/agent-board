@@ -163,3 +163,12 @@ test("Claude billing selection", () => {
     assert.ok("problem" in job({lane}));
   assert.ok("problem" in job({lane:"max",model:"openai/gpt-6-astra"}));
 });
+
+test("intake's selected model cannot be overridden by directives in the ask", async () => {
+  const { AGENTS, chooseModel } = await import("../lib/agents.ts");
+  const codex = readIntake({ id: "c1", agent: "codex", ask: "fix [codex model: gpt-6-sol]", model: "gpt-6-astra" });
+  const claude = job({ ask: "fix [model: anthropic/claude-sonnet-4.6]", model: "sonnet" });
+  if (!("job" in codex && "job" in claude)) return assert.fail("valid intake refused");
+  assert.match(chooseModel(AGENTS.codex, intakeText(codex.job, `${site}+codex`), {}).problem, /Conflicting model/);
+  assert.match(chooseModel(AGENTS.claude, intakeText(claude.job, `${site}+claude`), {}).problem, /Conflicting model/);
+});

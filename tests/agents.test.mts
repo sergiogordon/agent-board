@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AGENTS, chooseModel, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took, viaGateway, watchesItself } from "../lib/agents.ts";
+import { selectedJobText } from "../lib/job-selection.ts";
 
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude"] };
 const site = "vercel:project:prj_1:production";
@@ -189,7 +190,7 @@ test("a model line naming an agent wins, and a plain one skips agents it doesn't
   assert.equal(chooseModel(AGENTS.claude, text, {}).model, "sonnet");
   assert.equal(chooseModel(AGENTS.gemini, text, {}).model, "google/gemini-4-pro");
   assert.ok(chooseModel(AGENTS.deepseek,text,{}).problem);
-  assert.equal(chooseModel(AGENTS.claude, "[claude model: opus] [model: haiku]", {}).model, "opus");
+  assert.match(chooseModel(AGENTS.claude, "[claude model: opus] [model: haiku]", {}).problem, /Conflicting model/);
 });
 
 test("a model that doesn't fit, or isn't allowed, is refused with a reason", () => {
@@ -220,4 +221,25 @@ test("any agent runs on any AI Gateway model, through AI Gateway", () => {
 test("a bracketed model keeps its [1m] suffix", () => {
   assert.equal(chooseModel(AGENTS.claude, "do it [model: opus[1m]]", {}).model, "opus[1m]");
   assert.equal(chooseModel(AGENTS.claude, "do it [claude model: sonnet]", {}).model, "sonnet");
+});
+
+test("all relevant directives agree, including the composer selection", () => {
+  const codex = selectedJobText("agent-board/codex", "fix [codex model: gpt-6-sol]", "codex", "max", "gpt-6-astra");
+  assert.match(chooseModel(AGENTS.codex, codex, {}).problem, /Conflicting model/);
+  const claude = selectedJobText("agent-board/claude", "fix [model: anthropic/claude-sonnet-4.6]", "claude", "max", "sonnet");
+  assert.match(chooseModel(AGENTS.claude, claude, {}).problem, /Conflicting model/);
+  assert.equal(chooseModel(AGENTS.claude, selectedJobText("agent-board/claude", "fix", "claude", "gateway", "anthropic/claude-sonnet-4.6"), {}).model, "anthropic/claude-sonnet-4.6");
+});
+
+test("malformed model and lane directives fail rather than selecting defaults", () => {
+  for (const text of ["Codex model gpt-typo", "[model: gpt-6-sol", "Codex model: gpt-6-sol\nCodex model gpt-typo", "[codex model: gpt-6-sol"])
+    assert.ok(chooseModel(AGENTS.codex, text, {}).problem, text);
+  assert.ok(chooseModel(AGENTS.claude, "[Claude lane: typo]", {}).problem);
+  assert.equal(chooseModel(AGENTS.claude, "fix\nLane: gateway", {}).model, "anthropic/claude-sonnet-4.6");
+});
+
+test("Claude-specific billing leaves another tagged agent's job alone", () => {
+  const text = "@[a+claude] @[a+codex] fix\nClaude lane: gateway\nClaude model: anthropic/claude-sonnet-4.6\nCodex model: gpt-6-sol";
+  assert.equal(chooseModel(AGENTS.claude, text, {}).model, "anthropic/claude-sonnet-4.6");
+  assert.deepEqual(chooseModel(AGENTS.codex, text, {}), { model: "gpt-6-sol", problem: "" });
 });
