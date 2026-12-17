@@ -11,6 +11,7 @@ async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | 
   const started = now - (scenario === "expired" ? 1800 : 1200) * 1000;
   const deadline = started + 1800_000;
   let looks = 0;
+  let reported, settled;
   let launched: number | undefined;
   let answer: string | null = null;
   const deps = {
@@ -29,7 +30,7 @@ async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | 
         return { state: looks === 1 ? "claimed" : "lost", deadline };
       },
       withdrawJob: async () => "finished",
-      collectFromWorker: async () => ({ note: null, text: "worker result" }),
+      collectFromWorker: async () => ({ note: null, text: "worker result", run: { model: "gpt-6-sol", runner: "gaming-pc" } }),
     },
     job: {
       begin: async () => ({ status: "status" }),
@@ -37,11 +38,11 @@ async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | 
       stopping: async () => false,
       recall: async () => null,
       note: async () => {},
-      launch: async (_input: unknown, _status: string, began: number) => { launched = began; return { ok: true }; },
+      launch: async (_input: unknown, _status: string, began: number) => { launched = began; return { ok: true, model: "gpt-6-sol" }; },
       check: async () => "done",
       collect: async () => ({ note: null, text: "sandbox result" }),
-      settle: async (_input: unknown, _status: string, _note: string, text: string) => { answer = text; },
-      report: async () => {}, remember: async () => {}, shutDown: async () => {},
+      settle: async (_input: unknown, _status: string, _note: string, text: string, _proof: unknown, run: unknown) => { settled = run; answer = text; },
+      report: async (...args: unknown[]) => { reported = args[4]; }, remember: async () => {}, shutDown: async () => {},
     },
   };
   const key = `__workerWorkflow_${scenario.replaceAll("-", "_")}`;
@@ -57,7 +58,7 @@ async function run(scenario: "finish-race" | "retry-finish-race" | "fallback" | 
     writeFileSync(file, source);
     const mod = await import(pathToFileURL(file).href);
     const result = await mod.agentJob({ agent: "codex", id: "ask", thread: "thread", channel: "inbox" });
-    return { launched, answer, result, deadline };
+    return { launched, answer, result, deadline, settled, reported };
   } finally {
     delete (globalThis as Record<string, unknown>)[key];
     rmSync(dir, { recursive: true, force: true });
@@ -68,6 +69,8 @@ for (const scenario of ["finish-race", "retry-finish-race"] as const) {
   test(`${scenario}: workflow collects the completed worker result without Sandbox`, async () => {
     const out = await run(scenario);
     assert.equal(out.answer, "worker result");
+    assert.deepEqual(out.reported, { model: "gpt-6-sol", runner: "gaming-pc" });
+    assert.deepEqual(out.settled, out.reported);
     assert.equal(out.launched, undefined);
   });
 }
@@ -76,6 +79,8 @@ test("fallback passes the original execution budget to Sandbox", async () => {
   const out = await run("fallback");
   assert.equal(out.launched! + 1800, out.deadline / 1000);
   assert.equal(out.answer, "sandbox result");
+  assert.deepEqual(out.reported, { model: "gpt-6-sol", runner: "Vercel Sandbox" });
+  assert.deepEqual(out.settled, out.reported);
 });
 
 test("an exhausted worker budget cannot start Sandbox", async () => {

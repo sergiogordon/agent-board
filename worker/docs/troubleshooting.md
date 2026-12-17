@@ -1,5 +1,15 @@
 # Troubleshooting
 
+After updating, rebuild from the repository root with `docker build -t agent-board-worker:latest worker/` and restart
+the updated daemon. Use a Linux filesystem in WSL. Run as uid 1000 or use the existing root service. The daemon
+must be able to read its own `~/.codex/auth.json` (or the configured home). A root service stages a private copy
+owned by 1000 for each job and changes checkout ownership without following symlinks. No ACL on the original login
+is needed. The container still runs as 1000. If the earlier workaround was applied solely for this worker, the owner
+can remove that one ACL with `setfacl -x u:1000 /root/.codex/auth.json` after verifying the update.
+
+A bubblewrap namespace error usually means the old image is still running. Check the configured image tag and rebuild.
+Keep Docker's default seccomp, dropped capabilities and no-new-privileges.
+
 | Symptom | Likely cause and fix |
 | --- | --- |
 | `worker config problems:` on start | Read the list. Usually `board` isn't https or `WORKER_TOKEN` isn't set. |

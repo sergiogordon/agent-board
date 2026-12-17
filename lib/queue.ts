@@ -42,6 +42,7 @@ export type Result = { outcome: Outcome; answer?: string; problem?: string };
 export type QueuedJob = {
   id: string;
   agent: string;
+  model?: string;
   thread: string;
   /** What the CLI is given. Dropped once the job ends. */
   prompt?: string;
@@ -123,7 +124,7 @@ export function sweep(state: State, now: number) {
   }
 }
 
-export function enqueue(state: State, input: { id: string; agent: string; thread: string; prompt: string; repo?: string; statusLine?: string; seconds: number }, now: number): QueuedJob {
+export function enqueue(state: State, input: { id: string; agent: string; model?: string; thread: string; prompt: string; repo?: string; statusLine?: string; seconds: number }, now: number): QueuedJob {
   const found = state.jobs[input.id];
   if (found) return found;
   const job: QueuedJob = { ...input, status: "queued", attempts: 0, queuedAt: now, stop: false };
@@ -142,7 +143,7 @@ export function withdraw(state: State, id: string, now: number): "withdrawn" | "
 }
 
 /** Gives the worker the oldest queued job its CLIs can run, if it is enabled and has a free slot. One worker wins each job. */
-export function claimNext(state: State, workerId: string, now: number, claim: string): QueuedJob | null {
+export function claimNext(state: State, workerId: string, now: number, claim: string, supportsModel = true): QueuedJob | null {
   sweep(state, now);
   const worker = state.workers[workerId];
   if (!worker) return null;
@@ -150,7 +151,7 @@ export function claimNext(state: State, workerId: string, now: number, claim: st
   if (worker.lastSeen === null || now - worker.lastSeen >= 10_000) worker.lastSeen = now;
   if (worker.disabled || running(state, workerId).length >= worker.maxJobs) return null;
   const next = Object.values(state.jobs)
-    .filter((job) => job.status === "queued" && worker.agents.includes(job.agent))
+    .filter((job) => job.status === "queued" && worker.agents.includes(job.agent) && (!job.model || supportsModel))
     .sort((a, b) => a.queuedAt - b.queuedAt)[0];
   if (!next) return null;
   next.status = "claimed";

@@ -8,7 +8,7 @@ import { hub } from "./board.ts";
 import { githubToken, readEntries } from "./github-auth.ts";
 import { configuredStore, claimSeconds } from "./queue-store.ts";
 import type { Deps } from "./worker-api.ts";
-import { laneOpen, offerJob, peek, queueKey, repoOf, takeBack, workerOutcome, workerPrompt } from "./worker-lane.ts";
+import { laneOpen, offerJob, peek, queueKey, repoOf, takeBack, workerOutcome, workerModel, workerPrompt } from "./worker-lane.ts";
 import { abandon, sweep } from "./queue.ts";
 
 
@@ -60,9 +60,12 @@ export async function offer(input: Job, status: string, notes: { notes: string }
   try {
     const agent = AGENTS[input.agent];
     const thread = await lines(input.agent, input.thread);
+    const asked = thread.find((line) => line.id === input.id)?.text;
+    const model = workerModel(input, asked ?? "", process.env);
+    if (model === null) return null;
     const text = workerPrompt(prompt({ agent, channel: input.channel, thread, asked: input.id, actors: await hub.as(agent.profile).actors(), env: readEnv(process.env), memory: notes ?? undefined }));
-    const repo = repoOf([thread.find((line) => line.id === input.id)?.text, thread[0]?.text]);
-    await offerJob(store, input, status, text, repo, Date.now());
+    const repo = repoOf([asked, thread[0]?.text]);
+    await offerJob(store, input, status, text, repo, Date.now(), model);
     return claimSeconds(process.env);
   } catch (error) {
     console.error("The job couldn't be queued for a worker, so it runs on Sandbox:", error instanceof Error ? error.message : "unknown error");
@@ -85,7 +88,7 @@ export async function withdrawJob(input: Job): Promise<"withdrawn" | "claimed" |
 /** Reads the worker's result as a Sandbox-shaped answer and removes the job from the queue. */
 export async function collectFromWorker(input: Job, state: "running" | "finished" | "lost", stopped: boolean) {
   const store = configuredStore(process.env);
-  if (!store) return { note: "The worker queue isn't available, so the result was lost. Tag me again.", text: null };
+  if (!store) return { run: undefined, note: "The worker queue isn't available, so the result was lost. Tag me again.", text: null };
   const key = queueKey(input);
   const now = Date.now();
   return store.update((s) => {
@@ -94,6 +97,7 @@ export async function collectFromWorker(input: Job, state: "running" | "finished
     const out = workerOutcome(job, state, stopped, now);
     // A job still out with a worker is ended here, so it can't be re-queued once nobody waits for it. Finished ones are pruned later.
     if (state !== "finished") abandon(s, key, now);
-    return out;
+    const runner = s.workers[job.worker ?? ""]?.name ?? "PC worker";
+    return { ...out, run: { runner, model: job.model || "CLI default" } };
   });
 }

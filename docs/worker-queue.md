@@ -73,7 +73,7 @@ behind Vercel Authentication (same as intake). Unknown, malformed or disabled to
 | --- | --- |
 | `POST /api/worker/register` `{ name, version, agents: ["codex"], maxJobs }` | Declares capabilities; idempotent. Returns `{ worker: id, claimSeconds, leaseSeconds, heartbeatSeconds }`. |
 | `POST /api/worker/heartbeat` `{ running: [{ job, claim }] }` | Marks the worker online and **renews the lease** of each running job. Returns `{ disabled, stop: [jobIds] }`. If `disabled` or listed in `stop`, kill that container. |
-| `POST /api/worker/claim` `{ wait: 0..25 }` | Long-poll. Returns `{ job: null }` or `{ job: { id, claim, agent, prompt, repo?, readToken?, seconds, leaseSeconds } }`. Atomic: one worker wins; the job gets a lease. |
+| `POST /api/worker/claim` `{ wait: 0..25, supportsModel: true }` | Long-poll. Returns `{ job: null }` or `{ job: { id, claim, agent, model?, prompt, repo?, readToken?, seconds, leaseSeconds } }`. Atomic: one worker wins; the job gets a lease. |
 | `POST /api/worker/jobs/:id/progress` `{ claim, text }` | Short progress line; edits the job's status line (clipped, redacted, throttled). |
 | `POST /api/worker/jobs/:id/finish` `{ claim, outcome: "ok"\|"failed"\|"timeout"\|"stopped", answer?, problem? }` | Final result. Idempotent for the same claim. |
 
@@ -110,14 +110,26 @@ Node + TypeScript, no runtime dependencies, runs on Node 22. Windows 11 + WSL2 +
 Per job: clone `repo` on the host into a fresh temp directory (token passed through an HTTP header for that one `git`
 call, not stored in the checkout), then `docker run --rm` with:
 
-* only that checkout mounted at `/work` (read-write), nothing else from the host;
-* the CLI login: `~/.codex/auth.json` mounted **read-only** at `/run/login/auth.json`; the container entrypoint copies it
+* the checkout mounted at `/work` and output folder at `/out`, both private and writable by uid 1000;
+* a per-job 0600 copy of `~/.codex/auth.json` mounted **read-only** at `/run/login/auth.json`; the container entrypoint copies it
   into a tmpfs `CODEX_HOME` so token refresh can't write back to the host;
 * `--cap-drop ALL`, `--security-opt no-new-privileges`, memory/CPU/pids limits, non-root user, network egress allowed;
 * the prompt on stdin, the answer read back from a file in the container's output volume.
 
-Codex runs headless: `codex exec --ephemeral --skip-git-repo-check --json -C /work -o /out/answer.md -`. This is the
-same invocation Sandbox uses.
+The entrypoint writes a `board` profile in tmpfs. Docker enforces the read-only root, mounts and network boundary.
+Codex sees unrestricted access inside that boundary so it does not start bubblewrap. Commands inside the container
+can read the staged login. Treat the job and checkout as trusted with that login. The daemon filters known login
+values from results and progress, which cannot prevent arbitrary outbound traffic from job code.
+
+### Picking a model
+
+Tag the agent as usual. Put `Model: gpt-6-astra` on a separate line, use `[codex model: gpt-6-sol]` for a specific tag,
+or send the intake fields `agent` and `model`. Use an ID available to the account. The board applies the same
+`<AGENT>_MODEL` default and optional comma-separated `<AGENT>_MODELS` allowlist as #17. With no override, Codex
+uses its CLI default. Native IDs go to `codex exec -m` as a separate argument. A daemon that omits `supportsModel`
+can only claim jobs without a selection. Unknown well-formed IDs can be refused by the CLI. Errors end that job only.
+Gateway IDs such as `openai/gpt-6-astra` use Vercel Sandbox and can incur Gateway charges. Other agents and approval
+grants also stay on Sandbox. The finished status and intake report identify the agent, model (or CLI default) and runner.
 
 Antigravity: this repository only drives Antigravity through its desktop app (`agentapi new-conversation`, see
 `antigravity/watch.mts`), which starts a GUI conversation and returns no answer. We found no headless, answer-returning

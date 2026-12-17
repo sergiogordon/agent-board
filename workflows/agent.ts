@@ -1,5 +1,6 @@
 import { createHook, sleep } from "workflow";
 import { type AgentKey, LIMITS } from "@/lib/agents";
+import type { Run } from "@/lib/intake";
 import type { Grant } from "@/lib/approval";
 import * as job from "@/lib/agent-job";
 import * as lane from "@/lib/worker-live";
@@ -58,7 +59,7 @@ export async function agentJob(input: Job) {
           const done = await onWorker(input, status, wait);
           executionDeadline = done.deadline ?? executionDeadline;
           if (done.answer) {
-            await end(input, status, done.answer.note, done.answer.text, done.answer.full, await closeTask());
+            await end(input, status, done.answer.note, done.answer.text, done.answer.full, await closeTask(), done.answer.run);
             if (done.answer.text) await remember(input, done.answer.text);
             return { outcome: done.answer.note ?? "answered" };
           }
@@ -100,7 +101,8 @@ export async function agentJob(input: Job) {
         await end(input, status, launched.reason, null, undefined, await closeTask());
         return { outcome: "not started" };
       }
-      await note(input, status, memory.failed ? 'On it, without shared memory: Notion couldn\'t be read. Reply "stop" to end this.' : 'On it. Reply "stop" to end this.');
+      const run = { runner: "Vercel Sandbox", model: launched.model || "CLI default" };
+      await note(input, status, `${input.agent} · ${run.model} · ${run.runner}\n` + (memory.failed ? 'On it, without shared memory: Notion couldn\'t be read. Reply "stop" to end this.' : 'On it. Reply "stop" to end this.'));
 
       let state = "running";
       // Renewed from the end of the lease the board last gave, until the board says the claim is over. A try that failed
@@ -127,7 +129,7 @@ export async function agentJob(input: Job) {
       }
       const answer = await collect(input, state, stopped);
       // The task is settled once: a later failure in this run must not write a second terminal state.
-      await end(input, status, answer.note, answer.text, answer.full, await closeTask());
+      await end(input, status, answer.note, answer.text, answer.full, await closeTask(), run);
       if (answer.text) await remember(input, answer.text);
       return { outcome: answer.note ?? "answered" };
     } finally {
@@ -144,7 +146,7 @@ export async function agentJob(input: Job) {
  * lease that lapses puts the job back in the queue; it gets the same short wait for another worker, and past that the
  * answer is null and the caller runs the job on Sandbox.
  */
-async function onWorker(input: Job, status: string, wait: number): Promise<{ answer: { note: string | null; text: string | null; full?: string } | null; deadline?: number }> {
+async function onWorker(input: Job, status: string, wait: number): Promise<{ answer: { note: string | null; text: string | null; full?: string; run?: Run } | null; deadline?: number }> {
   let proof: Proof | null = await claim(input);
   let claimedAt = Date.now();
   await note(input, status, 'On it, on a worker. Reply "stop" to end this.');
@@ -198,10 +200,10 @@ async function onWorker(input: Job, status: string, wait: number): Promise<{ ans
 }
 
 /** Posts how the job ended, then tells an outside caller that started it, if any. */
-async function end(input: Job, status: string, text: string | null, answer: string | null, full?: string, proof: Proof | null = null) {
-  const posted = await settle(input, status, text, answer, proof);
+async function end(input: Job, status: string, text: string | null, answer: string | null, full?: string, proof: Proof | null = null, run?: Run) {
+  const posted = await settle(input, status, text, answer, proof, run);
   // The caller gets the whole answer even when the board's copy was cut short.
-  await report(input, text, full ?? answer, posted);
+  await report(input, text, full ?? answer, posted, run);
 }
 
 async function begin(input: Job) {
@@ -272,16 +274,16 @@ async function collect(input: Job, state: string, stopped: boolean) {
   return job.collect(input, state, stopped);
 }
 
-async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null) {
+async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null, run?: Run) {
   "use step";
-  return job.settle(input, status, text, answer, proof);
+  return job.settle(input, status, text, answer, proof, run);
 }
 
 /** Never fails the job: the answer is already on the board, which is the record. */
-async function report(input: Job, text: string | null, answer: string | null, answerId: string | null) {
+async function report(input: Job, text: string | null, answer: string | null, answerId: string | null, run?: Run) {
   "use step";
   try {
-    await job.report(input, text, answer, answerId);
+    await job.report(input, text, answer, answerId, run);
   } catch (error) {
     console.error("The intake report couldn't be sent:", error instanceof Error ? error.message : "unknown error");
   }

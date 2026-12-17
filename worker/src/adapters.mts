@@ -8,25 +8,30 @@
  */
 export type Adapter = {
   /** Command and arguments run in the container, reading the prompt on stdin and writing the answer to /out/answer.md. */
-  command: string[];
+  command: (model?: string) => string[] | null;
   /** A short human line for one line of the CLI's stdout, or null for none. Best effort: never throws. */
-  progress: (line: string) => string | null;
+  progress: (line: string) => string | { problem: string } | null;
   /** The login file on the host, relative to the home folder, that is mounted read-only into the container. */
   login: string;
 };
 
-function codexProgress(line: string): string | null {
+const codexProgress: Adapter["progress"] = (line) => {
   try {
-    const event = JSON.parse(line) as { item?: { type?: string; command?: unknown }; type?: string };
+    const event = JSON.parse(line) as { error?: { message?: unknown }; message?: unknown; item?: { type?: string; command?: unknown }; type?: string };
+    const problem = event.type === "turn.failed" ? event.error?.message : event.type === "error" ? event.message : null;
+    if (typeof problem === "string") return { problem: problem.slice(0, 500) };
     if (event.item?.type === "command_execution" && typeof event.item.command === "string") return `Running: ${event.item.command.slice(0, 120)}`;
     if (event.type === "turn.started") return "Thinking.";
   } catch {}
   return null;
-}
+};
 
 export const ADAPTERS: Record<string, Adapter> = {
   codex: {
-    command: ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--json", "-C", "/work", "-o", "/out/answer.md", "-"],
+    command(model) {
+      if (model !== undefined && (typeof model !== "string" || (model && !/^[a-z][\w.:-]*$/i.test(model)))) return null;
+      return ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--json", ...(model ? ["-m", model] : []), "-C", "/work", "-o", "/out/answer.md", "-"];
+    },
     progress: codexProgress,
     login: ".codex/auth.json",
   },

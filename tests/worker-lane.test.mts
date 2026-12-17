@@ -101,3 +101,24 @@ test("a finished job's result survives for the workflow to read, once", async ()
   assert.equal((await peek(store, "codex:m1", false, NOW + 6)).state, "finished");
   assert.equal(store.state.jobs["codex:m1"].prompt, undefined, "the prompt is dropped once the job ends");
 });
+
+test("only advertised native models reach a PC, and the selected model survives the queue", async () => {
+  const { store, id } = withWorker();
+  const { workerModel } = await import("../lib/worker-lane.ts");
+  const env = { ...on, CODEX_MODEL: "gpt-6-sol" };
+  assert.equal(workerModel(job, "", env), "gpt-6-sol");
+  assert.equal(workerModel(job, "", on), "");
+  assert.equal(workerModel(job, "Model: openai/gpt-6-astra", env), null);
+  assert.equal(workerModel(job, "Codex model: --bad", env), null);
+  assert.equal(workerModel(job, "Model: unknown", { ...env, CODEX_MODELS: "gpt-6-sol" }), null);
+  assert.equal(workerModel({ ...job, grant: {} }, "", env), null);
+  assert.equal(workerModel({ ...job, agent: "claude" }, "", env), null);
+  const model = workerModel(job, "Model: gpt-6-astra", env);
+  assert.equal(model, "gpt-6-astra");
+  await offerJob(store, job, "s", "p", undefined, NOW, model);
+  store.state.workers[id].agents = [];
+  assert.equal(await laneOpen(store, job, env, NOW), false);
+  assert.equal(claimNext(store.state, id, NOW, "c"), null);
+  store.state.workers[id].agents = ["codex"];
+  assert.equal(claimNext(store.state, id, NOW, "c")?.model, model);
+});
