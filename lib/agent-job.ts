@@ -3,10 +3,11 @@ import { getVercelOidcToken } from "@vercel/oidc";
 import { getWorkflowMetadata } from "workflow";
 import { type Access, accessRules, type Allowed, mayAccess, PUSH_BRANCH } from "@/lib/access";
 import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
+import { dispatchReview, managed, planReview, type Progress } from "@/lib/review-loop";
 import { hub } from "@/lib/board";
 import { signTicket } from "@/lib/broker";
 import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
-import { type Agent, AGENTS, chooseModel, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took, viaGateway } from "@/lib/agents";
+import { type Agent, AGENTS, chooseModel, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took, viaGateway } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
 import { approvalLink } from "@/lib/approvals";
 import { type Run, fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
@@ -170,7 +171,10 @@ async function shell(sandbox: Sandbox, script: string) {
 
 export async function begin(input: Job): Promise<{ status: string | null; reason: string }> {
   const agent = agentOf(input);
-  const posted = await me(agent).reply(input.id, { id: `${agent.key}-status-${input.id}`, text: "Starting.", labels: { [label(agent)]: "working" } });
+  const posted = await me(agent).reply(input.id, {
+    id: `${agent.key}-status-${input.id}`, text: "Starting.",
+    labels: { [label(agent)]: "working", ...(input.reviewOrigin ? { review_asked: input.id } : {}) },
+  });
   return { status: posted.id, reason: "" };
 }
 
@@ -197,7 +201,7 @@ export async function note(input: Job, status: string, text: string) {
 }
 
 export async function stopping(input: Job): Promise<boolean> {
-  return stopRequested(await lines(agentOf(input), input.thread), input.id, readEnv(process.env), siteProfile());
+  return stopRequested(await lines(agentOf(input), input.thread), input.reviewOrigin ?? input.id, readEnv(process.env), siteProfile());
 }
 
 function command(agent: Agent, dir: string, work: string, model: string): string {
@@ -398,10 +402,24 @@ function shown(answer: string): { text: string | null; full?: string } {
  * last, once, whichever way this goes: a result that can't be posted fails it with that as the reason; a status line
  * that can't be cleared doesn't, since the result is out. The error still surfaces.
  */
-export async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null = null, run?: Run): Promise<string | null> {
+export async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null = null, run?: Run, full?: string): Promise<string | null> {
   const agent = agentOf(input);
   return closing(
-    async () => (answer ? ((await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result" } })).id) : null),
+    async () => {
+      if (!answer) return null;
+      const controlled = input.reviewOrigin || managed(full ?? answer);
+      const posted = await me(agent).reply(input.id, {
+        id: `${agent.key}-result-${input.id}`, text: answer,
+        labels: {
+          [label(agent)]: "result",
+          ...(controlled ? { review_result: "true" } : {}),
+          // A direct reviewer tag on a coding result may continue an intake
+          // request in a thread whose root was posted by a person.
+          ...(!controlled && input.intake ? { intake: input.intake } : {}),
+        },
+      });
+      return posted.id;
+    },
     async () => {
       if (!run && text === null && answer) return void (await me(agent).delete(status));
       const details = run && `${agent.name} · ${run.model} · ${run.runner}`;
@@ -414,18 +432,38 @@ export async function settle(input: Job, status: string, text: string | null, an
   );
 }
 
+/** Posting a tagged reply is the dispatch, just as for intake. No grant is copied. */
+export async function review(input: Job, result: string, answer: string, note: string | null): Promise<Progress> {
+  if (!input.reviewOrigin && !managed(answer)) {
+    // A coding answer directly tagging its reviewer already goes through the watcher.
+    const env = readEnv(process.env);
+    const actor = `vercel:project:${env.project}:${env.environment}+${input.agent}`;
+    return { followUp: shouldRun({ text: clip(answer), by: { actor } }, env) };
+  }
+  const profile = intakeProfile(process.env.INTAKE_PROFILE, siteProfile());
+  const agent = agentOf(input);
+  const thread = await lines(agent, input.thread);
+  const plan = note ? { followUp: [], reason: "Review stopped because the job did not finish." } : planReview({
+    thread, agent: input.agent, asked: input.id, result, answer, profile, expectedOrigin: input.reviewOrigin,
+    env: readEnv(process.env), siteProfile: siteProfile(), max: process.env.REVIEW_MAX_ROUNDS,
+  });
+  return dispatchReview(plan, result, thread.at(-1)!.id,
+    message => hub.as(profile!).reply(input.thread, message),
+    message => me(agent).reply(input.thread, message));
+}
+
 /**
  * Tells an outside caller, such as the owner's Grok bot, that a job it started has ended, when the report hook is set.
  * Only jobs in a thread intake started, or asked for by an intake post, are reported.
  */
-export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null, run?: Run) {
+export async function report(input: Job, note: string | null, answer: string | null, answerId: string | null = null, run?: Run, progress?: Progress) {
   const hook = reportHook(process.env.INTAKE_WEBHOOK_URL, process.env.INTAKE_WEBHOOK_SECRET);
   if (!hook) return;
   const thread = await lines(agentOf(input), input.thread);
   const caller = fromIntake(thread[0], thread.find((line) => line.id === input.id));
   if (!caller) return;
   const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id, ...run };
-  const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink);
+  const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink, progress);
   for (let attempt = 0; ; attempt += 1) {
     try {
       await send(hook, reportDelivery(job), body, caller);

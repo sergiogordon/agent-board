@@ -190,6 +190,9 @@ export type ApprovalDetails = ApprovalRequest & {
 export type Run = { model: string; runner: string };
 
 export type IntakeReport = {
+  final: boolean;
+  followUp: AgentKey[];
+  reviewReason?: string;
   model?: string;
   runner?: string;
   event: "job.finished";
@@ -217,10 +220,14 @@ export function intakeReport(
   now = new Date(),
   answerId: string | null = null,
   link: (request: ApprovalRequest & { id: string; thread: string; expiresAt: string }) => string | null = () => null,
+  progress: { followUp: AgentKey[]; reason?: string } = { followUp: [] },
 ): IntakeReport {
   const request = answer ? approvalRequest(answer) : null;
   return {
     event: "job.finished",
+    final: !progress.followUp.length,
+    followUp: progress.followUp,
+    ...(progress.reason ? { reviewReason: progress.reason } : {}),
     ...(job.runner ? { runner: job.runner, model: job.model } : {}),
     outcome: answer ? "answered" : "not answered",
     agent: job.agent,

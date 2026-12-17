@@ -1,5 +1,6 @@
 import { createHook, sleep } from "workflow";
 import { type AgentKey, LIMITS } from "@/lib/agents";
+import type { Progress } from "@/lib/review-loop";
 import type { Run } from "@/lib/intake";
 import type { Grant } from "@/lib/approval";
 import * as job from "@/lib/agent-job";
@@ -7,7 +8,7 @@ import * as lane from "@/lib/worker-live";
 import { type Kept, type Proof, renewDue } from "@/lib/tasks";
 
 /** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
-export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
+export type Job = { agent: AgentKey; id: string; thread: string; channel: string; reviewOrigin?: string; intake?: string; grant?: Grant };
 
 /** One tag of an agent: queue, run in its sandbox, post the answer, stop the sandbox. */
 export async function agentJob(input: Job) {
@@ -29,6 +30,10 @@ export async function agentJob(input: Job) {
   };
 
   try {
+    if (input.reviewOrigin && await stopping(input)) {
+      await end(input, status, "Review stopped at the owner’s request.", null);
+      return { outcome: "stopped" };
+    }
     // A self-hosted worker, when one is online and takes the job in time. Otherwise (and whenever anything about it goes
     // wrong) the job carries on below, on Vercel Sandbox, exactly as it always has. See docs/worker-queue.md.
     if (await onWorkerOpen(input)) {
@@ -201,9 +206,21 @@ async function onWorker(input: Job, status: string, wait: number): Promise<{ ans
 
 /** Posts how the job ended, then tells an outside caller that started it, if any. */
 async function end(input: Job, status: string, text: string | null, answer: string | null, full?: string, proof: Proof | null = null, run?: Run) {
-  const posted = await settle(input, status, text, answer, proof, run);
+  const posted = await settle(input, status, text, answer, proof, run, full);
+  let progress: Progress | undefined;
+  if (posted && answer) {
+    try {
+      progress = await review(input, posted, full ?? answer, text);
+    } catch {
+      // The result is already settled. Preserve it and its approval link even
+      // when dispatch or posting the notice exhausted the step retries.
+      const reason = "The board could not confirm the review follow-up. Check the thread before retrying.";
+      progress = { followUp: [], reason };
+      await note(input, status, reason).catch(() => {});
+    }
+  }
   // The caller gets the whole answer even when the board's copy was cut short.
-  await report(input, text, full ?? answer, posted, run);
+  await report(input, text, full ?? answer, posted, run, progress);
 }
 
 async function begin(input: Job) {
@@ -274,16 +291,21 @@ async function collect(input: Job, state: string, stopped: boolean) {
   return job.collect(input, state, stopped);
 }
 
-async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null, run?: Run) {
+async function settle(input: Job, status: string, text: string | null, answer: string | null, proof: Proof | null, run?: Run, full?: string) {
   "use step";
-  return job.settle(input, status, text, answer, proof, run);
+  return job.settle(input, status, text, answer, proof, run, full);
+}
+
+async function review(input: Job, posted: string, answer: string, note: string | null): Promise<Progress> {
+  "use step";
+  return job.review(input, posted, answer, note);
 }
 
 /** Never fails the job: the answer is already on the board, which is the record. */
-async function report(input: Job, text: string | null, answer: string | null, answerId: string | null, run?: Run) {
+async function report(input: Job, text: string | null, answer: string | null, answerId: string | null, run?: Run, progress?: Progress) {
   "use step";
   try {
-    await job.report(input, text, answer, answerId, run);
+    await job.report(input, text, answer, answerId, run, progress);
   } catch (error) {
     console.error("The intake report couldn't be sent:", error instanceof Error ? error.message : "unknown error");
   }
