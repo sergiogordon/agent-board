@@ -14,7 +14,7 @@ test("a minimal config gets safe defaults", () => {
 });
 
 test("bad values are all reported together", () => {
-  assert.throws(() => parseConfig({ board: "http://evil.example.com", token: "x", agents: ["antigravity"], maxJobs: 0, memory: "lots" }), (e: Error) => /https/.test(e.message) && /token/.test(e.message) && /agents/.test(e.message) && /maxJobs/.test(e.message) && /memory/.test(e.message));
+  assert.throws(() => parseConfig({ board: "http://evil.example.com", token: "x", agents: ["invalid"], maxJobs: 0, memory: "lots" }), (e: Error) => /https/.test(e.message) && /token/.test(e.message) && /agents/.test(e.message) && /maxJobs/.test(e.message) && /memory/.test(e.message));
 });
 
 test("plain http is allowed only for localhost", () => {

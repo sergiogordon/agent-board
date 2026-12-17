@@ -116,8 +116,8 @@ test("a report carries the answer and any approval request, or why there was non
   assert.equal(answered.note, null);
   assert.deepEqual(answered.approval, { plan: "open a pull request with the fix", repo: "sergiogordon/agent-board", project: "", id: null, level: "changes", target: "repository sergiogordon/agent-board", expiresAt: "2026-11-28T16:00:00.000Z", decide: null, link: null });
   assert.equal(answered.finishedAt, "2026-11-27T16:00:00.000Z");
-  const run = intakeReport({ ...job, model: "sonnet", runner: "Vercel Sandbox" }, null, "Done.", now);
-  assert.deepEqual([run.agent, run.model, run.runner], ["claude", "sonnet", "Vercel Sandbox"]);
+  const run = intakeReport({ ...job, lane: "max", model: "sonnet", runner: "Vercel Sandbox" }, null, "Done.", now);
+  assert.deepEqual([run.lane, run.agent, run.model, run.runner], ["max", "claude", "sonnet", "Vercel Sandbox"]);
   const plain = intakeReport(job, null, "Nothing to change.", now);
   assert.equal(plain.approval, null);
   const failed = intakeReport(job, "I couldn't finish (exit 1).", null, now);
@@ -155,4 +155,11 @@ test("an intake model is checked by shape, so a mention-shaped value is refused"
   assert.match((job({ model: "@[x+codex]" }) as { problem: string }).problem, /^model: /);
   assert.match((job({ model: "@[x+codex]opus" }) as { problem: string }).problem, /^model: /);
   assert.ok("job" in job({ model: "opus[1m]" }));
+});
+
+test("Claude billing selection", () => {
+  assert.ok("job" in job({lane:"gateway"}));
+  for (const lane of ["unknown",null,1," gateway"])
+    assert.ok("problem" in job({lane}));
+  assert.ok("problem" in job({lane:"max",model:"openai/gpt-6-astra"}));
 });

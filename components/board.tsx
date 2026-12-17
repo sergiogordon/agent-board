@@ -1,5 +1,6 @@
 "use client";
 
+import {native, gateway, paid} from "@/worker/src/models";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "next-themes";
 import { signWithPasskey } from "@/lib/passkey-client";
@@ -211,6 +212,13 @@ function Composer({
   const [error, setError] = useState<string | null>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const [actorId,setActor] = useState("");
+  const [lane,setLane] = useState("max");
+  const [model,setModel] = useState("");
+  const choices = actors.filter(a => Object.hasOwn(native,a.id.split("+")[1]));
+  const actor = choices.find(a => a.id === actorId);
+  const key = actor?.id.split("+")[1] as keyof typeof native | undefined;
+  const models = key === "claude" ? lane === "max" ? native.claude : paid : key ? [...native[key], ...gateway] : [];
 
   useEffect(() => {
     if (!seed) return;
@@ -264,14 +272,19 @@ function Composer({
   }
 
   async function send(when?: string) {
-    const value = text.trim();
+    let value = text.trim();
     if ((!value && files.length === 0) || busy) return;
     setBusy(true);
     setError(null);
     setMenu(false);
     try {
+      if (actorId) {
+        if (!actor || !key || (model && !models.includes(model))) throw Error("Invalid job selection");
+        value = [`@${actor.handle} ${value}`,key === "claude" && `Claude lane: ${lane}`,model && `${key} model: ${model}`].filter(Boolean).join("\n");
+      }
       if (when) await onLater(value, when);
       else await onSend(value, files);
+      setActor(""); setModel("");
       setText("");
       setFiles([]);
       setCustom("");
@@ -286,6 +299,18 @@ function Composer({
 
   return (
     <div className="relative">
+      <div className="flex gap-2 text-sm flex-wrap">
+        <select aria-label="Agent" value={actorId} onChange={e => {setActor(e.target.value); setModel(""); setLane("max");}}>
+          <option value="">Tag an agent…</option>
+          {choices.map(a => <option key={a.id} value={a.id}>@{a.handle}</option>)}
+        </select>
+        {key === "claude" && <select aria-label="Billing" value={lane} onChange={e => {setLane(e.target.value); setModel("");}}>
+          <option value="max">Max login</option><option value="gateway">AI Gateway</option>
+        </select>}
+        {key && <select aria-label="Model" value={model} onChange={e => setModel(e.target.value)}>
+          <option value="">Default model</option>{models.map(m => <option key={m}>{m}</option>)}
+        </select>}
+      </div>
       {matches.length > 0 && (
         <ul className="absolute bottom-full left-0 z-10 mb-2 w-72 overflow-hidden rounded-xl border bg-popover p-1 shadow-lg" role="listbox">
           {matches.map((actor, index) => (

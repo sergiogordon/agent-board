@@ -136,8 +136,12 @@ async function network(agent: Agent, access: Access = {}, grant?: Allowed, gatew
   for (const each of agent.hosts) allow[each] = [];
   Object.assign(allow, accessRules(access, grant));
   const bearer = (token: string) => [{ transform: [{ headers: { authorization: `Bearer ${token}` } }] }];
-  if (agent.key === "claude") allow["api.anthropic.com"] = bearer(claudeToken());
-  if (agent.gateway || gateway) allow[GATEWAY] = bearer(await gatewayToken());
+  if (agent.key === "claude" && !gateway) allow["api.anthropic.com"] = bearer(claudeToken());
+  if (gateway) allow[GATEWAY] = bearer(agent.key === "claude" ? process.env.AI_GATEWAY_API_KEY!.trim() : await gatewayToken());
+  if (agent.key === "gemini" && !gateway) {
+    delete allow[GATEWAY];
+    allow["generativelanguage.googleapis.com"] = [{transform:[{headers:{"x-goog-api-key":process.env.GEMINI_API_KEY!}}]}];
+  }
   return { allow };
 }
 
@@ -205,6 +209,8 @@ function command(agent: Agent, dir: string, work: string, model: string): string
   // `chooseModel` allows only letters, digits and `._:/-` (and Claude's `[1m]`), so quoting is enough here.
   // A job on AI Gateway gets its model through ANTHROPIC_MODEL below, or Codex's gateway provider.
   const gateway = viaGateway(agent, model);
+  if (agent.key === "gemini" && !gateway)
+    return `GEMINI_API_KEY=placeholder ${limit} npx --yes @google/gemini-cli@0.73.0 -p "Follow the supplied request" --yolo --model '${model}' < ${dir}/prompt.md > ${dir}/answer.md 2> ${dir}/errors.log`;
   const pick = model && !(gateway && agent.harness === "claude-code") ? ` ${agent.harness === "codex" ? "-m" : "--model"} '${model}'` : "";
   if (agent.key === "codex") {
     // On AI Gateway, Codex uses Gateway's Codex endpoint for this run only, with a placeholder key the firewall replaces.
@@ -270,7 +276,9 @@ export async function launch(input: Job, status: string, began: number, memory: 
   const { model, problem } = chooseModel(agent, thread.find((line) => line.id === input.id)?.text ?? "", process.env);
   if (problem) return { ok: false, reason: problem };
   const gateway = viaGateway(agent, model);
-  if (gateway && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
+  if (agent.key === "gemini" && !gateway && !process.env.GEMINI_API_KEY?.trim()) return {ok:false,reason:"Missing GEMINI_API_KEY."};
+  if (gateway && agent.key === "claude" && !process.env.AI_GATEWAY_API_KEY?.trim()) return {ok:false,reason:"Missing AI_GATEWAY_API_KEY."};
+  if (gateway && agent.key !== "claude" && !(await gatewayToken())) return { ok: false, reason: "The site has no Vercel identity to reach AI Gateway with, so I can't start." };
   if (agent.key === "claude" && !gateway) {
     const token = claudeToken();
     if (!token) return { ok: false, reason: "I don't have a Claude sign-in on the site yet, so I can't start." };
@@ -334,7 +342,7 @@ export async function check(input: Job, status: string, began: number): Promise<
   // renews them every few minutes. A Claude or Codex job is on AI Gateway when its folder says so.
   const due = agent.gateway || hasApp(process.env) ? renewalDue(dir) : `[ -e ${dir}/gateway ] && { ${renewalDue(dir)}; }; true`;
   if ((await shell(sandbox, due)).out === "due") {
-    const gateway = Boolean(agent.gateway) || (await shell(sandbox, `test -e ${dir}/gateway && echo yes`)).out === "yes";
+    const gateway = agent.key === "deepseek" || (await shell(sandbox, `test -e ${dir}/gateway && echo yes`)).out === "yes";
     // If the approved repository can't be shown to be the same any more, nothing is renewed and the tokens run out.
     await accessFor(agent, input.grant)
       .then(async ({ access, grant }) => sandbox.update({ networkPolicy: await network(agent, access, await allowed(input, status, access.github, grant, began), gateway) }))
@@ -363,11 +371,11 @@ export async function collect(input: Job, state: string, stopped: boolean): Prom
   const read = async (path: string, bytes: number) => (await shell(sandbox, `head -c ${bytes} ${path} 2>/dev/null`)).out;
   // Read here and used here: sign-in values never leave this step.
   const signIns = agent.key === "codex" ? secretsIn(await read(`${HOME}/.codex/auth.json`, 40_000)) : [claudeToken()];
-  const secrets = [...signIns, await gatewayToken(), vercelToken(agent) ?? ""];
+  const secrets = [...signIns, process.env.GEMINI_API_KEY ?? "", process.env.AI_GATEWAY_API_KEY ?? "", await gatewayToken(), vercelToken(agent) ?? ""];
   const code = await read(`${dir}/exit`, 10);
   let answer = "";
   let problem = "";
-  if (agent.harness === "codex") {
+  if (agent.harness === "codex" || (agent.key === "gemini" && !(await read(`${dir}/result.json`, 10)))) {
     answer = await read(`${dir}/answer.md`, 60_000);
     problem = (await shell(sandbox, `(grep -hoE '"message":"[^"]{1,300}' ${dir}/events.jsonl | tail -1 | cut -c12-; tail -n 3 ${dir}/errors.log) 2>/dev/null | tail -c 500`)).out;
   } else {
@@ -404,7 +412,7 @@ export async function settle(input: Job, status: string, text: string | null, an
     async () => (answer ? ((await me(agent).reply(input.id, { id: `${agent.key}-result-${input.id}`, text: answer, labels: { [label(agent)]: "result" } })).id) : null),
     async () => {
       if (!run && text === null && answer) return void (await me(agent).delete(status));
-      const details = run && `${agent.name} · ${run.model} · ${run.runner}`;
+      const details = run && `${agent.name} · ${run.model} · ${run.lane} · ${run.runner}`;
       await me(agent).edit(status, [details, text].filter(Boolean).join("\n") || "Finished.");
       await me(agent).label(status, { set: { [label(agent)]: "finished" } });
     },

@@ -32,7 +32,7 @@ export function workerDeps(): Deps | null {
     readToken: readTokenFor,
     post: async (job, text) => {
       if (!job.statusLine) return;
-      await hub.as(AGENTS[job.agent as AgentKey].profile).edit(job.statusLine, text);
+      await hub.as(AGENTS[job.agent === "antigravity" ? "gemini" : job.agent as AgentKey].profile).edit(job.statusLine, text);
     },
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
@@ -98,6 +98,6 @@ export async function collectFromWorker(input: Job, state: "running" | "finished
     // A job still out with a worker is ended here, so it can't be re-queued once nobody waits for it. Finished ones are pruned later.
     if (state !== "finished") abandon(s, key, now);
     const runner = s.workers[job.worker ?? ""]?.name ?? "PC worker";
-    return { ...out, run: { runner, model: job.model || "CLI default" } };
+    return { ...out, run: { runner, lane: input.agent === "claude" ? "gateway" : "subscription", model: job.model || "CLI default" } };
   });
 }

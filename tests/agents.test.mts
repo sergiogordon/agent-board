@@ -43,7 +43,7 @@ test("needs each agent's switch, the owner and the project; Claude also needs it
   assert.deepEqual(readEnv({ ...base, CODEX_RUNNER: "on" }).on, ["codex"]);
   assert.deepEqual(readEnv(base).on, []);
   assert.deepEqual(readEnv({ CODEX_RUNNER: "on", VERCEL_PROJECT_ID: "p" }).on, []);
-  assert.deepEqual(readEnv({ ...base, CLAUDE_RUNNER: "on" }).on, []);
+  assert.deepEqual(readEnv({ ...base, CLAUDE_RUNNER: "on" }).on, ["claude"]);
   assert.deepEqual(readEnv({ ...base, CODEX_RUNNER: "on", CLAUDE_RUNNER: "on", CLAUDE_CODE_OAUTH_TOKEN: "t" }).on, ["codex", "claude"]);
   // Gemini signs in with the site's own Vercel identity, so its switch is all it needs.
   assert.deepEqual(readEnv({ ...base, GEMINI_RUNNER: "on" }).on, ["gemini"]);
@@ -176,8 +176,8 @@ test("a message picks each agent's model, with <KEY>_MODEL as the default", () =
   const { claude, gemini, codex } = AGENTS;
   assert.deepEqual(chooseModel(claude, "fix it", {}), { model: "", problem: "" });
   assert.deepEqual(chooseModel(claude, "fix it", { CLAUDE_MODEL: "sonnet" }), { model: "sonnet", problem: "" });
-  assert.deepEqual(chooseModel(gemini, "fix it", {}), { model: "google/gemini-4-neon", problem: "" });
-  assert.deepEqual(chooseModel(gemini, "fix it", { GEMINI_MODEL: "not a model" }), { model: "google/gemini-4-neon", problem: "" });
+  assert.deepEqual(chooseModel(gemini, "fix it", {}), { model: "gemini-3.5-flash", problem: "" });
+  assert.ok(chooseModel(gemini,"",{GEMINI_MODEL:"not a model"}).problem);
   assert.equal(chooseModel(claude, "@[x+claude] fix it\nmodel: opus", { CLAUDE_MODEL: "sonnet" }).model, "opus");
   assert.equal(chooseModel(claude, "@[x+claude] model: opus[1m]", {}).model, "opus[1m]");
   assert.equal(chooseModel(claude, "@[x+claude] [model: haiku] please fix it", {}).model, "haiku");
@@ -188,7 +188,7 @@ test("a model line naming an agent wins, and a plain one skips agents it doesn't
   const text = "@[a+claude] @[a+gemini] compare\nmodel: sonnet\ngemini model: google/gemini-4-pro";
   assert.equal(chooseModel(AGENTS.claude, text, {}).model, "sonnet");
   assert.equal(chooseModel(AGENTS.gemini, text, {}).model, "google/gemini-4-pro");
-  assert.equal(chooseModel(AGENTS.deepseek, text, {}).model, "deepseek/deepseek-v4.1-flash-1017");
+  assert.ok(chooseModel(AGENTS.deepseek,text,{}).problem);
   assert.equal(chooseModel(AGENTS.claude, "[claude model: opus] [model: haiku]", {}).model, "opus");
 });
 

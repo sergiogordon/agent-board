@@ -79,7 +79,7 @@ export function dockerRunner(config: Config, log: Logger): Runner {
         const adapter = ADAPTERS[job.agent];
         if (!Object.hasOwn(ADAPTERS, job.agent) || !config.agents.includes(job.agent)) return { outcome: "failed", problem: `This worker has no CLI for ${job.agent}.` };
         const command = adapter.command(job.model);
-        if (!command) return { outcome: "failed", problem: "Invalid model for this worker." };
+        if (!command) return { outcome: "failed", problem: "Invalid or unknown model for this worker." };
         mkdirSync(config.workRoot, { recursive: true, mode: 0o700 });
         const root = mkdtempSync(join(config.workRoot, "job-"));
         const work = join(root, "work");
@@ -91,15 +91,20 @@ export function dockerRunner(config: Config, log: Logger): Runner {
           mkdirSync(out, { mode: 0o700 });
           const login = join(root, "auth.json");
           try {
-            const auth = readFileSync(join(config.home, adapter.login), "utf8");
-            // Keep login values out of progress, failures and answers, just as Sandbox does.
-            JSON.parse(auth, (_key, value) => {
-              if (typeof value === "string" && value.length >= 12) secrets.push(value);
-              return value;
+            const key = process.env.AI_GATEWAY_API_KEY?.trim();
+            if (!adapter.login && !key) return {outcome:"failed", problem:"Missing AI_GATEWAY_API_KEY."};
+            const auth = adapter.login ? readFileSync(join(config.home, adapter.login), "utf8") : key!;
+            secrets.push(auth);
+              if (job.agent === "codex" || auth.trimStart().startsWith("{")) {
+              // Keep login values out of progress, failures and answers, just as Sandbox does.
+              JSON.parse(auth, (_key, value) => {
+                if (typeof value === "string" && value.length >= 12) secrets.push(value);
+                return value;
             });
+            }
             writeFileSync(login, auth, { mode: 0o600, flag: "wx" });
           } catch {
-            return { outcome: "failed", problem: "Cannot stage the Codex login. Check the daemon's home and run codex login there." };
+            return { outcome: "failed", problem: `Cannot stage the ${job.agent} login.` };
           }
           giveToWorker(login, false);
           giveToWorker(out);

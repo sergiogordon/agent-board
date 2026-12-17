@@ -2,6 +2,7 @@
  * The rules for the coding agents that run in Vercel Sandboxes when they're tagged. Dependency-free,
  * so tests can run it in plain Node; workflows/agent.ts does the work.
  */
+import { native, gateway, paid } from "../worker/src/models.ts";
 import { type Access, accessNote, type Allowed } from "./access.ts";
 import { approvalLine } from "./approval.ts";
 import { MAX_FACT, MAX_FACTS } from "./memory.ts";
@@ -112,7 +113,7 @@ export function readEnv(env: Record<string, string | undefined>): Env {
     environment: env.VERCEL_ENV ?? "",
     // Every deployment hears every message, so a job would run once per deployment that has a switch on.
     on: base
-      ? KEYS.filter((key) => env[AGENTS[key].switch] === "on" && (key !== "claude" || Boolean(env.CLAUDE_CODE_OAUTH_TOKEN)))
+      ? KEYS.filter((key) => env[AGENTS[key].switch] === "on")
       : [],
   };
 }
@@ -199,16 +200,8 @@ export function shouldRun(message: { text: string; by: { actor: string } }, env:
 /** An AI Gateway model id, `provider/model`. Any agent runs on one through AI Gateway, whatever it signs in with. */
 const GATEWAY_MODEL = /^[\w.-]+\/[\w.:-]+$/;
 
-/**
- * What a model name may look like for each agent. Every agent takes an AI Gateway id (`provider/model`, such as
- * `google/gemini-4-pro` or `openai/gpt-6-astra`), which runs through AI Gateway. Claude also takes Claude Code's own
- * names (`opus`, `sonnet`, `haiku`, `claude-sonnet-5-5`, `opus[1m]`) on its Claude sign-in, and Codex an OpenAI id on
- * its ChatGPT sign-in. Unknown names that fit the shape reach the CLI, which says so in the job's answer.
- */
 function fits(agent: Agent, model: string): boolean {
-  if (GATEWAY_MODEL.test(model)) return true;
-  if (agent.gateway) return false;
-  return (agent.harness === "claude-code" ? /^[a-z][\w.:-]*(\[1m\])?$/i : /^[a-z][\w.:-]*$/i).test(model);
+  return native[agent.key].includes(model) || gateway.includes(model);
 }
 
 /** Whether `model` is a name this agent could run on, by shape alone. Used where the model is a field, not a message. */
@@ -218,7 +211,7 @@ export function fitsModel(agent: Agent, model: string): boolean {
 
 /** Whether a job on this model goes through AI Gateway: always for gateway agents, and for any `provider/model` id. */
 export function viaGateway(agent: Agent, model: string): boolean {
-  return Boolean(agent.gateway) || GATEWAY_MODEL.test(model);
+  return agent.key === "deepseek" || (agent.key === "gemini" && !model) || GATEWAY_MODEL.test(model);
 }
 
 /** The env vars for an agent's model: `<KEY>_MODEL` is its default, `<KEY>_MODELS` (comma-separated) limits what a tag may pick. */
@@ -238,14 +231,15 @@ export function requestedModel(text: string, agent: Agent): { model: string; nam
   for (const raw of text.split("\n")) {
     // Quoted lines are someone else's words, such as notes sent with an intake job: they never pick a model.
     if (raw.trimStart().startsWith(">")) continue;
-    for (const [, who, model] of raw.matchAll(/\[\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*((?:\[1m\]|[^\s\]])+)\s*\]/gi)) add(who, model);
-    const match = raw.replace(/@\[[^\]\n]+\]/g, "").match(/^\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*(\S+)\s*$/i);
+    for (const [, who, model] of raw.matchAll(/\[\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*((?:\[1m\]|[^\]])*?)\s*(?:\]|$)/gi)) add(who, model);
+    const match = raw.replace(/@\[[^\]\n]+\]/g, "").match(/^\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*(.*?)\s*$/i);
     if (match) add(match[1], match[2]);
   }
+  if (found.some(x => x.who && !Object.hasOwn(native,x.who))) return {model:"", named:true};
   const names = [agent.key, agent.profile];
   const named = found.find((each) => names.includes(each.who as AgentKey));
   if (named) return { model: named.model, named: true };
-  const plain = found.find((each) => each.who === "" && fits(agent, each.model));
+  const plain = found.find((each) => each.who === "");
   return plain ? { model: plain.model, named: false } : null;
 }
 
@@ -256,11 +250,15 @@ export function requestedModel(text: string, agent: Agent): { model: string; nam
  */
 export function chooseModel(agent: Agent, text: string, env: Record<string, string | undefined>): { model: string; problem: string } {
   const vars = modelEnv(agent);
-  const builtIn = agent.gateway?.model ?? "";
-  const set = (env[vars.fallback] ?? "").trim();
-  const fallback = fits(agent, set) ? set : builtIn;
-  const asked = requestedModel(text, agent);
-  if (!asked) return { model: fallback, problem: "" };
+  const lanes = [...text.replace(/@\[[^\]\n]+\]/g,"").matchAll(/^[ \t]*([\w-]+\s+)?lane\s*[:=][ \t]*(.*)$/gim)];
+  const lane = lanes[0]?.[2].trim();
+  const bad = {model:"", problem:"Invalid or conflicting Claude billing lane."};
+  if (lanes.length && (agent.key !== "claude" || lanes.length > 1 || (lanes[0][1] && lanes[0][1].trim().toLowerCase() !== "claude") || !["max","gateway"].includes(lane))) return bad;
+  const builtIn = agent.key === "gemini" ? native.gemini[0] : agent.gateway?.model ?? "";
+  const fallback = lane === "gateway" ? paid[0] : env[vars.fallback] ?? builtIn;
+  const asked = requestedModel(text, agent) ?? {model:fallback};
+  if (lane === "gateway" && !paid.includes(asked.model) || lane === "max" && viaGateway(agent, asked.model)) return bad;
+  if (!asked.model && !fallback && !requestedModel(text, agent) && env[vars.fallback] === undefined) return {model:"",problem:""};
   if (!fits(agent, asked.model)) {
     const own = agent.gateway ? "" : agent.harness === "claude-code" ? "`opus`, `sonnet`, `haiku`, a full id such as `claude-sonnet-5-5`, or " : "an OpenAI model id, or ";
     const like = `${own}an AI Gateway id such as \`google/gemini-4-pro\``;

@@ -27,7 +27,7 @@ import {
 import { claimSeconds, type QueueStore } from "./queue-store.ts";
 
 /** The agents a worker may say it can run. v1: Codex only (see docs/worker-queue.md on Antigravity). */
-export const WORKER_AGENTS = ["codex"];
+export const WORKER_AGENTS = ["codex","antigravity","claude"];
 export const MAX_WORKERS = 10;
 const MAX_ANSWER = 60_000;
 const MAX_PROBLEM = 600;
