@@ -79,7 +79,7 @@ test("fallback passes the original execution budget to Sandbox", async () => {
   const out = await run("fallback");
   assert.equal(out.launched! + 1800, out.deadline / 1000);
   assert.equal(out.answer, "sandbox result");
-  assert.deepEqual(out.reported, { model: "gpt-6-sol", runner: "Vercel Sandbox" });
+  assert.deepEqual(out.reported, { lane: "subscription", model: "gpt-6-sol", runner: "Vercel Sandbox" });
   assert.deepEqual(out.settled, out.reported);
 });
 

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AGENTS, chooseModel, clip, pickable, type Env, isStop, type Line, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, shouldRun, slug, stopRequested, took, viaGateway, watchesItself } from "../lib/agents.ts";
+import { selectedJobText } from "../lib/job-selection.ts";
 
 const env: Env = { owner: "vercel:user:u_1", project: "prj_1", environment: "production", on: ["codex", "claude"] };
 const site = "vercel:project:prj_1:production";
@@ -43,7 +44,7 @@ test("needs each agent's switch, the owner and the project; Claude also needs it
   assert.deepEqual(readEnv({ ...base, CODEX_RUNNER: "on" }).on, ["codex"]);
   assert.deepEqual(readEnv(base).on, []);
   assert.deepEqual(readEnv({ CODEX_RUNNER: "on", VERCEL_PROJECT_ID: "p" }).on, []);
-  assert.deepEqual(readEnv({ ...base, CLAUDE_RUNNER: "on" }).on, []);
+  assert.deepEqual(readEnv({ ...base, CLAUDE_RUNNER: "on" }).on, ["claude"]);
   assert.deepEqual(readEnv({ ...base, CODEX_RUNNER: "on", CLAUDE_RUNNER: "on", CLAUDE_CODE_OAUTH_TOKEN: "t" }).on, ["codex", "claude"]);
   // Gemini signs in with the site's own Vercel identity, so its switch is all it needs.
   assert.deepEqual(readEnv({ ...base, GEMINI_RUNNER: "on" }).on, ["gemini"]);
@@ -176,8 +177,8 @@ test("a message picks each agent's model, with <KEY>_MODEL as the default", () =
   const { claude, gemini, codex } = AGENTS;
   assert.deepEqual(chooseModel(claude, "fix it", {}), { model: "", problem: "" });
   assert.deepEqual(chooseModel(claude, "fix it", { CLAUDE_MODEL: "sonnet" }), { model: "sonnet", problem: "" });
-  assert.deepEqual(chooseModel(gemini, "fix it", {}), { model: "google/gemini-4-neon", problem: "" });
-  assert.deepEqual(chooseModel(gemini, "fix it", { GEMINI_MODEL: "not a model" }), { model: "google/gemini-4-neon", problem: "" });
+  assert.deepEqual(chooseModel(gemini, "fix it", {}), { model: "gemini-3.5-flash", problem: "" });
+  assert.ok(chooseModel(gemini,"",{GEMINI_MODEL:"not a model"}).problem);
   assert.equal(chooseModel(claude, "@[x+claude] fix it\nmodel: opus", { CLAUDE_MODEL: "sonnet" }).model, "opus");
   assert.equal(chooseModel(claude, "@[x+claude] model: opus[1m]", {}).model, "opus[1m]");
   assert.equal(chooseModel(claude, "@[x+claude] [model: haiku] please fix it", {}).model, "haiku");
@@ -188,8 +189,8 @@ test("a model line naming an agent wins, and a plain one skips agents it doesn't
   const text = "@[a+claude] @[a+gemini] compare\nmodel: sonnet\ngemini model: google/gemini-4-pro";
   assert.equal(chooseModel(AGENTS.claude, text, {}).model, "sonnet");
   assert.equal(chooseModel(AGENTS.gemini, text, {}).model, "google/gemini-4-pro");
-  assert.equal(chooseModel(AGENTS.deepseek, text, {}).model, "deepseek/deepseek-v4.1-flash-1017");
-  assert.equal(chooseModel(AGENTS.claude, "[claude model: opus] [model: haiku]", {}).model, "opus");
+  assert.ok(chooseModel(AGENTS.deepseek,text,{}).problem);
+  assert.match(chooseModel(AGENTS.claude, "[claude model: opus] [model: haiku]", {}).problem, /Conflicting model/);
 });
 
 test("a model that doesn't fit, or isn't allowed, is refused with a reason", () => {
@@ -220,4 +221,67 @@ test("any agent runs on any AI Gateway model, through AI Gateway", () => {
 test("a bracketed model keeps its [1m] suffix", () => {
   assert.equal(chooseModel(AGENTS.claude, "do it [model: opus[1m]]", {}).model, "opus[1m]");
   assert.equal(chooseModel(AGENTS.claude, "do it [claude model: sonnet]", {}).model, "sonnet");
+});
+
+test("all relevant directives agree, including the composer selection", () => {
+  const codex = selectedJobText("agent-board/codex", "fix [codex model: gpt-6-sol]", "codex", "max", "gpt-6-astra");
+  assert.match(chooseModel(AGENTS.codex, codex, {}).problem, /Conflicting model/);
+  const claude = selectedJobText("agent-board/claude", "fix [model: anthropic/claude-sonnet-4.6]", "claude", "max", "sonnet");
+  assert.match(chooseModel(AGENTS.claude, claude, {}).problem, /Conflicting model/);
+  assert.equal(chooseModel(AGENTS.claude, selectedJobText("agent-board/claude", "fix", "claude", "gateway", "anthropic/claude-sonnet-4.6"), {}).model, "anthropic/claude-sonnet-4.6");
+});
+
+test("malformed model and lane directives fail rather than selecting defaults", () => {
+  for (const text of ["Codex model gpt-typo", "[model: gpt-6-sol", "Codex model: gpt-6-sol\nCodex model gpt-typo", "[codex model: gpt-6-sol"])
+    assert.ok(chooseModel(AGENTS.codex, text, {}).problem, text);
+  assert.ok(chooseModel(AGENTS.claude, "[Claude lane: typo]", {}).problem);
+  assert.equal(chooseModel(AGENTS.claude, "fix\nLane: gateway", {}).model, "anthropic/claude-sonnet-4.6");
+});
+
+test("ordinary model prose is not parsed as a directive", () => {
+  for (const text of ["Fix model selection in the picker", "Review model validation", "The model is wrong", "Model the data flow"])
+    assert.deepEqual(chooseModel(AGENTS.codex, text, {}), { model: "", problem: "" }, text);
+});
+
+test("every recognizable model directive is validated before choosing precedence", () => {
+  for (const text of [
+    "[codex model: gpt-6-sol] [model: gpt-typo]",
+    "[model: gpt-6-sol] [model: typo]",
+    "[bogus model: bad value]",
+  ]) assert.ok(chooseModel(AGENTS.codex, text, {}).problem, text);
+  assert.deepEqual(chooseModel(AGENTS.codex, "[model : gpt-6-sol]", {}), { model: "gpt-6-sol", problem: "" });
+  const both = "@[a+claude] @[a+gemini] compare\nmodel: sonnet\ngemini model: google/gemini-4-pro";
+  assert.deepEqual(chooseModel(AGENTS.gemini, both, {}), { model: "google/gemini-4-pro", problem: "" });
+});
+
+test("Claude-specific billing leaves another tagged agent's job alone", () => {
+  const text = "@[a+claude] @[a+codex] fix\nClaude lane: gateway\nClaude model: anthropic/claude-sonnet-4.6\nCodex model: gpt-6-sol";
+  assert.equal(chooseModel(AGENTS.claude, text, {}).model, "anthropic/claude-sonnet-4.6");
+  assert.deepEqual(chooseModel(AGENTS.codex, text, {}), { model: "gpt-6-sol", problem: "" });
+});
+
+test("plain and inline selections require a known agent, one separator and a value", () => {
+  for (const [agent, field, value, typo] of [
+    ["codex", "model", "gpt-6-sol", "Codxe"],
+    ["claude", "lane", "gateway", "Cluade"],
+  ] as const) {
+    for (const body of [
+      `${typo} ${field}: ${value}`, `Bogus ${field}: bad value`, `${agent} ${field}:`,
+      ...["::", ":=", "=:", "==", ": \t =", " : : ", "  "].map(sep => `${agent} ${field}${sep} ${value}`),
+    ]) {
+      for (const ask of [body, `please [${body}] now`, selectedJobText("board/" + agent, body, agent, "gateway", "")])
+        assert.ok(chooseModel(AGENTS[agent], ask, {}).problem, ask);
+    }
+    const valid = `${agent.toUpperCase()}\u00a0${field.toUpperCase()}\t= ${value}`;
+    assert.ok(chooseModel(AGENTS[agent], valid, {}).model);
+    for (const ask of [`[${valid}`, `[[${valid}]]`, `[${valid}]]`])
+      assert.ok(chooseModel(AGENTS[agent], ask, {}).problem, ask);
+  }
+});
+
+test("prose, quotes and unrelated brackets do not select a paid lane", () => {
+  for (const ask of ["The model's wrong", "Model-based testing", "Which model: do you think?",
+    "Claude lane selection is broken", "Codex model validation needs work",
+    "Explain Claude lane: gateway in the docs", "Review [model selection] today", "> [lane: gateway]"])
+    assert.deepEqual(chooseModel(AGENTS.claude, ask, {}), { model: "", problem: "" }, ask);
 });

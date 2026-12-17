@@ -101,7 +101,7 @@ export async function agentJob(input: Job) {
         await end(input, status, launched.reason, null, undefined, await closeTask());
         return { outcome: "not started" };
       }
-      const run = { runner: "Vercel Sandbox", model: launched.model || "CLI default" };
+      const run = { lane: launched.model.includes("/") ? "gateway" : input.agent === "gemini" ? "api" : input.agent === "claude" ? "max" : "subscription", runner: "Vercel Sandbox", model: launched.model || "CLI default" };
       await note(input, status, `${input.agent} · ${run.model} · ${run.runner}\n` + (memory.failed ? 'On it, without shared memory: Notion couldn\'t be read. Reply "stop" to end this.' : 'On it. Reply "stop" to end this.'));
 
       let state = "running";

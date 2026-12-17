@@ -3,6 +3,10 @@ import { test } from "node:test";
 import { ApiError, type Claimed, type Client } from "../src/api.mts";
 import { makeLogger } from "../src/log.mts";
 import { PROGRESS_EVERY_MS, Worker } from "../src/loop.mts";
+import { antigravityReady } from "../src/loop.mts";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Handle, Result, Runner } from "../src/runner.mts";
 
 const job = (id: string): Claimed => ({ id, claim: `c-${id}`, agent: "codex", prompt: "p", seconds: 1800, leaseSeconds: 90 });
@@ -36,6 +40,31 @@ function setup(over: { maxJobs?: number; queue?: Claimed[]; beat?: () => Promise
   return { worker, calls, handles, logs, tick: (ms: number) => { time += ms; for (const [id, timer] of timers) if (timer.at <= time) { timers.delete(id); timer.fn(); } } };
 }
 const settle = () => new Promise((r) => setImmediate(r));
+
+test("registration omits Antigravity until its private login is ready", async t => {
+  const home = mkdtempSync(join(tmpdir(), "worker-ready-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const s = setup();
+  const d = (s.worker as unknown as { d: { config: { home: string; agents: string[] }; client: Client } }).d;
+  d.config.home = home;
+  d.config.agents = ["codex", "antigravity"];
+  const advertised: string[][] = [];
+  d.client.register = async info => { advertised.push(info.agents); return { worker: "w", claimSeconds: 60, leaseSeconds: 90, heartbeatSeconds: 15 }; };
+  await s.worker.register();
+  assert.deepEqual(advertised[0], ["codex"]);
+  const dir = join(home, ".gemini/antigravity-cli");
+  mkdirSync(dir, { recursive: true });
+  const login = join(dir, "antigravity-oauth-token");
+  writeFileSync(login, "", { mode: 0o600 });
+  assert.ok(!antigravityReady(home), "an empty login is unavailable");
+  writeFileSync(login, "token", { mode: 0o600 });
+  chmodSync(login, 0o644);
+  assert.ok(!antigravityReady(home), "a public login is unavailable");
+  chmodSync(login, 0o600);
+  assert.ok(antigravityReady(home));
+  await s.worker.register();
+  assert.deepEqual(advertised[1], ["codex", "antigravity"]);
+});
 
 test("a claimed job runs and its result is reported", async () => {
   const s = setup({ queue: [job("a")] });

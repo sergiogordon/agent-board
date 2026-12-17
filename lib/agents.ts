@@ -2,6 +2,7 @@
  * The rules for the coding agents that run in Vercel Sandboxes when they're tagged. Dependency-free,
  * so tests can run it in plain Node; workflows/agent.ts does the work.
  */
+import { native, gateway, paid } from "../worker/src/models.ts";
 import { type Access, accessNote, type Allowed } from "./access.ts";
 import { approvalLine } from "./approval.ts";
 import { MAX_FACT, MAX_FACTS } from "./memory.ts";
@@ -112,7 +113,7 @@ export function readEnv(env: Record<string, string | undefined>): Env {
     environment: env.VERCEL_ENV ?? "",
     // Every deployment hears every message, so a job would run once per deployment that has a switch on.
     on: base
-      ? KEYS.filter((key) => env[AGENTS[key].switch] === "on" && (key !== "claude" || Boolean(env.CLAUDE_CODE_OAUTH_TOKEN)))
+      ? KEYS.filter((key) => env[AGENTS[key].switch] === "on")
       : [],
   };
 }
@@ -199,16 +200,8 @@ export function shouldRun(message: { text: string; by: { actor: string } }, env:
 /** An AI Gateway model id, `provider/model`. Any agent runs on one through AI Gateway, whatever it signs in with. */
 const GATEWAY_MODEL = /^[\w.-]+\/[\w.:-]+$/;
 
-/**
- * What a model name may look like for each agent. Every agent takes an AI Gateway id (`provider/model`, such as
- * `google/gemini-4-pro` or `openai/gpt-6-astra`), which runs through AI Gateway. Claude also takes Claude Code's own
- * names (`opus`, `sonnet`, `haiku`, `claude-sonnet-5-5`, `opus[1m]`) on its Claude sign-in, and Codex an OpenAI id on
- * its ChatGPT sign-in. Unknown names that fit the shape reach the CLI, which says so in the job's answer.
- */
 function fits(agent: Agent, model: string): boolean {
-  if (GATEWAY_MODEL.test(model)) return true;
-  if (agent.gateway) return false;
-  return (agent.harness === "claude-code" ? /^[a-z][\w.:-]*(\[1m\])?$/i : /^[a-z][\w.:-]*$/i).test(model);
+  return native[agent.key].includes(model) || gateway.includes(model);
 }
 
 /** Whether `model` is a name this agent could run on, by shape alone. Used where the model is a field, not a message. */
@@ -218,7 +211,7 @@ export function fitsModel(agent: Agent, model: string): boolean {
 
 /** Whether a job on this model goes through AI Gateway: always for gateway agents, and for any `provider/model` id. */
 export function viaGateway(agent: Agent, model: string): boolean {
-  return Boolean(agent.gateway) || GATEWAY_MODEL.test(model);
+  return agent.key === "deepseek" || (agent.key === "gemini" && !model) || GATEWAY_MODEL.test(model);
 }
 
 /** The env vars for an agent's model: `<KEY>_MODEL` is its default, `<KEY>_MODELS` (comma-separated) limits what a tag may pick. */
@@ -230,23 +223,57 @@ export function modelEnv(agent: Agent) {
 /**
  * The model a message asks for, for this agent: a line of its own such as `model: sonnet` or `claude model: opus`,
  * or the same in square brackets anywhere, `[claude model: opus]`. A line naming the agent wins over a plain one,
- * and a plain one is skipped for agents whose names it doesn't fit, so one message can tag Claude and Gemini.
+ * and a plain one that cannot run on this agent is skipped when a named directive exists for it.
  */
-export function requestedModel(text: string, agent: Agent): { model: string; named: boolean } | null {
-  const found: { who: string; model: string }[] = [];
-  const add = (who: string | undefined, model: string) => found.push({ who: (who ?? "").toLowerCase(), model });
-  for (const raw of text.split("\n")) {
-    // Quoted lines are someone else's words, such as notes sent with an intake job: they never pick a model.
-    if (raw.trimStart().startsWith(">")) continue;
-    for (const [, who, model] of raw.matchAll(/\[\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*((?:\[1m\]|[^\s\]])+)\s*\]/gi)) add(who, model);
-    const match = raw.replace(/@\[[^\]\n]+\]/g, "").match(/^\s*(?:([a-z][\w-]*)\s+)?model\s*[:=]\s*(\S+)\s*$/i);
-    if (match) add(match[1], match[2]);
+type Directive = { who: string; value: string; kind: "model" | "lane"; malformed: boolean };
+
+function directives(text: string): Directive[] {
+  const found: Directive[] = [];
+  // Parse both forms once. Never strip another separator from the value.
+  function parse(body: string, bracketed: boolean, broken = false) {
+    const head = /^(?:([^\s:=\[\]]+)\s+)?(model|lane)\b(.*)$/i.exec(body.trim());
+    if (!head) return;
+    const who = (head[1] ?? "").toLowerCase();
+    const kind = head[2].toLowerCase() as Directive["kind"];
+    const rest = head[3].trim();
+    const separated = /^[:=]/.test(rest);
+    if (!bracketed && /^(which|what)$/i.test(who) && /\s.*\?$/.test(rest)) return;
+    if (!separated) {
+      // Missing separators are ambiguous in prose. Treat a model-like ID,
+      // lane name or a single argument after a known agent as an attempt.
+      const named = Object.hasOwn(AGENTS, who);
+      const selection = /^(?:gpt-|claude-|gemini-|opus\b|sonnet\b|haiku\b|gateway\b|max\b|\w+\/|[：＝;>|])/i.test(rest);
+      const argument = /^(?:[\w./-]+)?$/.test(rest);
+      if (!broken && !selection && !(argument && (named || bracketed))) return;
+      if (!broken && /^(selection|validation|routing|picker)$/i.test(rest)) return;
+    }
+    const value = rest.slice(1).trim();
+    found.push({ who, kind, value, malformed: broken || !separated || !value || /^[:=]/.test(value) });
   }
-  const names = [agent.key, agent.profile];
-  const named = found.find((each) => names.includes(each.who as AgentKey));
-  if (named) return { model: named.model, named: true };
-  const plain = found.find((each) => each.who === "" && fits(agent, each.model));
-  return plain ? { model: plain.model, named: false } : null;
+
+  for (const raw of text.split(/\r\n?|[\n\u2028\u2029]/)) {
+    const line = raw.replace(/^(?:\s*@(?:\[[^\]]+\]|\S+\/\S+)\s+)*/, "").trim();
+    if (line.startsWith(">")) continue;
+    // Keep the optional context-window suffix inside the model name. Replace
+    // inline directives with a space so their neighbours cannot join into a value.
+    const bare = line.replace(/\[\s*(?:[^\s:=\[\]]+\s+)?(?:model|lane)\b(?:\[1m\]|[^\[\]])*\]?/gi,
+      (token, offset) => {
+        const closed = token.endsWith("]") && !token.toLowerCase().endsWith("[1m]");
+        parse(token.slice(1, closed ? -1 : undefined), true,
+          !closed || line[offset - 1] === "[" || line[offset + token.length] === "]");
+        return " ";
+      });
+    parse(bare, false);
+  }
+  return found;
+}
+
+export function requestedModel(text: string, agent: Agent): { model: string; named: boolean } | null {
+  const found = directives(text).filter((each) => each.kind === "model" && (each.who === agent.key || !each.who));
+  const named = found.find((each) => each.who === agent.key);
+  const plain = found.find((each) => !each.who);
+  const selected = named ?? plain;
+  return selected ? { model: selected.value, named: Boolean(named) } : null;
 }
 
 /**
@@ -256,11 +283,34 @@ export function requestedModel(text: string, agent: Agent): { model: string; nam
  */
 export function chooseModel(agent: Agent, text: string, env: Record<string, string | undefined>): { model: string; problem: string } {
   const vars = modelEnv(agent);
-  const builtIn = agent.gateway?.model ?? "";
-  const set = (env[vars.fallback] ?? "").trim();
-  const fallback = fits(agent, set) ? set : builtIn;
-  const asked = requestedModel(text, agent);
-  if (!asked) return { model: fallback, problem: "" };
+  const found = directives(text);
+  if (found.some((each) => each.who && !Object.hasOwn(AGENTS, each.who)))
+    return { model: "", problem: "Unknown agent in model or billing lane directive." };
+  const relevant = found.filter((each) => !each.who || each.who === agent.key);
+  if (relevant.some((each) => each.malformed)) return { model: "", problem: "Invalid model or billing lane directive." };
+  const lanes = relevant.filter((each) => each.kind === "lane");
+  const lane = lanes[0]?.value.toLowerCase();
+  const bad = {model:"", problem:"Invalid or conflicting Claude billing lane."};
+  if (lanes.length && (agent.key !== "claude" || lanes.some((each) => each.value.toLowerCase() !== lane) || !["max","gateway"].includes(lane))) return bad;
+  const models = relevant.filter((each) => each.kind === "model");
+  // A plain model may belong to another tagged agent. If it fits none of the
+  // tagged agents, it is an invalid selection even when this job has a named one.
+  const mentions = mentioned(text);
+  const tagged = KEYS.filter((key) => mentions.some((id) => id.endsWith(`+${key}`)));
+  const invalidPlain = models.find((each) => !each.who && !fits(agent, each.value) && !tagged.some((key) => fits(AGENTS[key], each.value)));
+  if (invalidPlain) return { model: "", problem: `I can't run on \`${invalidPlain.value}\`: invalid model directive.` };
+  const named = models.filter((each) => each.who === agent.key);
+  const plain = models.filter((each) => !each.who);
+  const selected = named[0] ?? plain[0];
+  // A plain directive for another tagged agent may not fit this one. Any directive that does fit
+  // this job must agree with its selected model, including a field appended by intake or the picker.
+  if (models.some((each) => each.value !== selected?.value && (each.who === agent.key || fits(agent, each.value))))
+    return { model: "", problem: "Conflicting model directives." };
+  const builtIn = agent.key === "gemini" ? native.gemini[0] : agent.gateway?.model ?? "";
+  const fallback = lane === "gateway" ? paid[0] : env[vars.fallback] ?? builtIn;
+  const asked = selected ? { model: selected.value } : { model: fallback };
+  if (lane === "gateway" && !paid.includes(asked.model) || lane === "max" && viaGateway(agent, asked.model)) return bad;
+  if (!asked.model && !fallback && !selected && env[vars.fallback] === undefined) return {model:"",problem:""};
   if (!fits(agent, asked.model)) {
     const own = agent.gateway ? "" : agent.harness === "claude-code" ? "`opus`, `sonnet`, `haiku`, a full id such as `claude-sonnet-5-5`, or " : "an OpenAI model id, or ";
     const like = `${own}an AI Gateway id such as \`google/gemini-4-pro\``;

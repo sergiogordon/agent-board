@@ -14,9 +14,11 @@ type Env = Record<string, string | undefined>;
 /** What the workflow knows of a job. `grant` set means the owner approved writes, which only Sandbox can do. */
 type Asked = { agent: AgentKey; id: string; thread: string; grant?: unknown };
 
+const cli = (job: Asked) => job.agent === "gemini" ? "antigravity" : job.agent;
+
 /** Whether a job may be offered to workers at all. Cheap; no worker being online is checked next, against the store. */
 export function mayOffer(job: Asked, env: Env): boolean {
-  return env.WORKER_QUEUE === "on" && !job.grant && WORKER_AGENTS.includes(job.agent) && AGENTS[job.agent].harness === "codex";
+  return env.WORKER_QUEUE === "on" && !job.grant && WORKER_AGENTS.includes(cli(job));
 }
 
 /** A native model (empty means CLI default), or null for Sandbox to handle Gateway or post the refusal. */
@@ -24,7 +26,7 @@ export function workerModel(job: Asked, text: string, env: Env): string | null {
   if (!mayOffer(job, env)) return null;
   const agent = AGENTS[job.agent];
   const { model, problem } = chooseModel(agent, text, env);
-  return problem || viaGateway(agent, model) ? null : model;
+  return problem || viaGateway(agent, model) !== (job.agent === "claude") ? null : model;
 }
 
 /** The repository a message names on a `Repository: owner/name` line (what intake writes), from the asked message or the thread's first. */
@@ -85,13 +87,13 @@ export async function peek(store: QueueStore, id: string, stop: boolean, now: nu
 
 /** The prompt and queue entry for a job, and how long it may wait. Offering twice (a replayed step) queues it once. */
 export async function offerJob(store: QueueStore, job: Asked & { channel: string }, status: string, prompt: string, repo: string | undefined, now: number, model = ""): Promise<void> {
-  await store.update((state) => void enqueue(state, { id: `${job.agent}:${job.id}`, agent: job.agent, model, thread: job.thread, prompt, repo, statusLine: status, seconds: LIMITS.jobSeconds }, now));
+  await store.update((state) => void enqueue(state, { id: `${job.agent}:${job.id}`, agent: cli(job), model, thread: job.thread, prompt, repo, statusLine: status, seconds: LIMITS.jobSeconds }, now));
 }
 
 /** True when the job may go to a worker now: switched on, eligible, and a worker with room is online. */
 export async function laneOpen(store: QueueStore | null, job: Asked, env: Env, now: number): Promise<boolean> {
   if (!store || !mayOffer(job, env)) return false;
-  return store.update((state) => anyEligible(state, job.agent, now));
+  return store.update((state) => anyEligible(state, cli(job), now));
 }
 
 export const queueKey = (job: Asked) => `${job.agent}:${job.id}`;
