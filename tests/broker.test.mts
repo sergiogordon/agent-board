@@ -194,3 +194,22 @@ test("the clock is read again after the slow lookups, right before the write", a
   assert.equal((await broker("update", soon, { branch: "fix", sha }, github)).status, 403);
   assert.equal(calls.length, 0, "nothing was written");
 });
+
+test("a round only moves its feature branch and opens or updates its own PR", async () => {
+  const scoped = { ...ticket, round: { branch: "fix/a", asked: "a" } };
+  const { github, calls } = fake();
+  for (const op of ["create", "update", "replace"]) {
+    assert.equal((await broker(op, scoped, { ref: "refs/heads/fix/b", branch: "fix/b", sha, expected: old }, github)).status, 403);
+  }
+  assert.equal(calls.length, 0);
+  for (let i = 0; i < 2; i++) assert.equal((await broker("update", scoped, { branch: "fix/a", sha }, github)).status, 200);
+  assert.equal((await broker("pull", scoped, { title: "Fix", body: "Summary" }, github)).status, 200);
+  assert.deepEqual(calls.at(-1), ["POST", "/repos/o/r/pulls", { title: "Fix", body: "Summary", head: "fix/a", base: "main" }]);
+  for (const body of [{ head: "other" }, { base: "other" }, { merge: true }, { state: "closed" }])
+    assert.ok((await broker("pull", scoped, { title: "Fix", ...body }, github)).status >= 400);
+  const original = github.rest;
+  for (const [ref, id, status] of [["fix/b", 42, 403], ["fix/a", 99, 403], ["fix/a", 42, 200]] as const) {
+    github.rest = async (m,p,b) => m === "GET" && p.endsWith("/pulls/2") ? { status: 200, json: { head: { ref, repo: { id } } } } : original(m,p,b);
+    assert.equal((await broker("pull", scoped, { number: 2, body: "Update" }, github)).status, status);
+  }
+});

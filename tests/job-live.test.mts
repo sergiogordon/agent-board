@@ -42,3 +42,12 @@ test("the owner's stop after the request ends the job; another's, or one before 
   assert.equal(await jobActive(ticket, env, probe(thread(line("s", owner, "stop")))), false);
   assert.equal(await jobActive(ticket, env, probe(thread(line("s", "vercel:user:u_2", "stop")))), true);
 });
+
+test("a live job loses its round ticket on a reviewer handback, including tagged verdicts", async () => {
+  const scoped = { ...ticket, round: { asked: "ask", branch: "fix/a" } };
+  assert.ok(await jobActive(scoped, env, probe(thread())));
+  for (const verdict of ["BLOCK for PR #3", "@[site+codex] **BLOCK** — fix it", "Review verdict: BLOCK", "REQUEST_CHANGES", "PASS at abc1234"]) {
+    assert.equal(await jobActive(scoped, env, probe(thread(line("review", "reviewer", verdict)))), false, verdict);
+  }
+  assert.equal(await jobActive({ ...scoped, round: { ...scoped.round, asked: "missing" } }, env, probe(thread())), false);
+});

@@ -8,6 +8,7 @@
  * branch, then sends the write to GitHub with a token that never entered the sandbox. Dependency-free: the route supplies GitHub as `Github`, so tests run in plain Node.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any -- request bodies and GitHub answers are untrusted JSON, checked field by field */
+import type { Round } from "./approval.ts";
 import { sign } from "./github-auth.ts";
 
 /**
@@ -15,7 +16,7 @@ import { sign } from "./github-auth.ts";
  * ticket: `job` is the id of the message that asked, `status` the board's own id for the job's status line (not the key
  * it was posted under), and `run` the workflow run that owns the job.
  */
-export type Ticket = { repo: string; repoId: string; agent: string; thread: string; job: string; status: string; run: string; exp: number };
+export type Ticket = { round?: Round; repo: string; repoId: string; agent: string; thread: string; job: string; status: string; run: string; exp: number };
 
 /** One branch name: plain segments, nothing that could be decoded into another name. Same shape as the firewall's. */
 export const BRANCH = /^[A-Za-z0-9_-][A-Za-z0-9._-]*(\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/;
@@ -94,14 +95,41 @@ async function recheck(ticket: Ticket, github: Github, active: (ticket: Ticket) 
  */
 export async function broker(op: string, ticket: Ticket, body: Record<string, any> | null, github: Github, active: (ticket: Ticket) => Promise<boolean>): Promise<Answer> {
   if (!body || typeof body !== "object") return no(400, "Send a JSON body.");
-  if (!["create", "update", "replace"].includes(op)) return no(404, "Unknown operation.");
-  if (!SHA.test(String(body.sha))) return no(400, "sha must be a full, nonzero commit id.");
+  if (!["create", "update", "replace"].includes(op) && !(op === "pull" && ticket.round)) return no(404, "Unknown operation.");
+  if (op !== "pull" && !SHA.test(String(body.sha))) return no(400, "sha must be a full, nonzero commit id.");
   if (op === "replace" && !SHA.test(String(body.expected))) return no(400, "expected must be the full, nonzero commit the branch is at now.");
   if (!(await active(ticket))) return no(403, "This job has ended, so its branch access is over.");
   // The repository as it is now: still the approved one (by id, whatever its name), and which branch is its default now.
   const first = await current(ticket, github);
   if ("status" in first) return first;
   const { repo, main } = first;
+  if (ticket.round) {
+    const { branch } = ticket.round;
+    const problem = branchProblem(branch, main);
+    if (problem) return no(403, problem);
+    if (op === "pull") {
+      // Never forward arbitrary fields (base, state, head_repo, etc.) from the sandbox.
+      const { number, title, body: description } = body;
+      if (Object.keys(body).some(key => !["number", "title", "body"].includes(key)) ||
+          (title !== undefined && (typeof title !== "string" || !title.trim())) ||
+          (description !== undefined && typeof description !== "string") ||
+          (number === undefined ? !title : !Number.isSafeInteger(number) || number < 1 || (!title && description === undefined))) {
+        return no(400, "Send a title and optional body to open a PR, or its number and a title or body to update it.");
+      }
+      const path = number ? `${repo}/pulls/${number}` : `${repo}/pulls`;
+      if (number) {
+        const pull = await github.rest("GET", path);
+        const head = pull.json?.head;
+        if (pull.status !== 200 || head?.ref !== branch || String(head?.repo?.id) !== ticket.repoId) return no(403, "This PR is outside the approved branch.");
+      }
+      const late = await recheck(ticket, github, active, first);
+      if (late) return late;
+      const fields = { ...(title ? { title } : {}), ...(description !== undefined ? { body: description } : {}) };
+      const written = number ? await github.rest("PATCH", path, fields) : await github.rest("POST", path, { ...fields, head: branch, base: main });
+      return written.status < 300 ? { status: 200, body: { ok: true, number: written.json?.number, url: written.json?.html_url } } : no(written.status, "GitHub refused the PR change.");
+    }
+    if (op === "create" ? body.ref !== "refs/heads/" + branch : body.branch !== branch) return no(403, "Use only the approved branch.");
+  }
   if (op === "create") {
     const ref = typeof body.ref === "string" ? body.ref : "";
     if (!ref.startsWith("refs/heads/")) return no(400, "Only branches can be created here, under refs/heads/.");

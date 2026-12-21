@@ -107,9 +107,12 @@ Vercel also needs the project's Protection Bypass for Automation secret in `x-ve
 
 ### Hearing back
 
-With `INTAKE_WEBHOOK_URL` and `INTAKE_WEBHOOK_SECRET` set, the site tells the caller when each job it started ends:
-any job in a thread intake started, or asked for by an intake post, including jobs another agent or an approval
-started there. It sends one `POST` with a JSON body:
+With `INTAKE_WEBHOOK_URL` and `INTAKE_WEBHOOK_SECRET` set, the site reports failures (including timeouts with
+partial output), approval requests and final review outcomes for intake jobs and their threads. Routine updates,
+local commits and review handbacks stay on the board. Lead reviews with `PASS` or `BLOCK`. For escalation use
+`NEEDS HUMAN` or `NEEDS DECISION`. A repeated `Finding:` on a BLOCK after three previous rounds also escalates
+(`REVIEW_MAX_ROUNDS` overrides the default). A result such as `PR #12 is ready to merge.` also triggers delivery.
+The signed `POST` includes the following fields.
 
 ```json
 {
@@ -145,7 +148,7 @@ change:
 }
 ```
 
-`level` is what a yes grants for one job: `production` when a Vercel project is named, otherwise `changes`. `expiresAt`
+`level` is the approved access level, `production` when a Vercel project is named, otherwise `changes`. `expiresAt`
 is 24 hours after the request; the approvals route is the final check.
 
 Each call carries `x-board-delivery` (the same on every retry of one report, so drop repeats), `x-board-timestamp`
@@ -266,7 +269,13 @@ The rules in `lib/access.ts` refuse everything that isn't a read, for every job:
 deployment and log routes of the Vercel API answer, and package hosts take no uploads.
 
 To change something, an agent ends its answer with an `APPROVAL NEEDED:` line. The board shows it with a **Review**
-button. Approving starts one more job with write access to the repository (and Vercel project) you confirm:
+button. Approving starts a job with the access you confirm.
+
+For feature work, request `APPROVAL NEEDED: repo=owner/name branch=fix/example — push and update the PR`.
+The signed plan includes the exact branch. The same agent can continue in this thread until a review verdict or stop.
+Each job gets a new short-lived broker ticket. The broker checks the round again before writing and restricts PR
+creation and title/body edits to that branch in that repository. The next fix round needs fresh approval. Requests
+without a branch and all production grants still cover only one job.
 
 - **Changes**: pull requests and issues, and code on branches other than main, never tags. Raw `git push` can land on
   any branch, so a `changes` job never has it, whatever GitHub guards. The agent runs `/vercel/bin/push-branch <branch>`:

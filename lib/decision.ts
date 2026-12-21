@@ -17,7 +17,7 @@ export type Asked = { id: string; text: string; createdAt: string; labels?: Reco
 /** What a decision does to the board and the job. `note` posts in the thread without tagging anyone. */
 export type Store = {
   note(id: string, text: string): Promise<string>;
-  label(state: "given" | "rejected"): Promise<void>;
+  label(state: "given" | "rejected", grant?: Grant): Promise<void>;
   /** Starts the one job the grant allows: the same continuation the Review button starts. False if already started. */
   start(grant: Grant, noteId: string): Promise<boolean>;
   /** Looks up the repository and Vercel project by name, for the ids a grant is held to. */
@@ -78,16 +78,16 @@ export async function decide(
   }
 
   const level = defaultLevel(request);
-  const checked = checkGrant({ level, plan: request.plan, repo: request.repo, project: request.project, confirm: input.confirm }, input.own);
+  const checked = checkGrant({ asked: asked.id, level, plan: request.plan, repo: request.repo, project: request.project, confirm: input.confirm }, input.own);
   if ("problem" in checked) return problem(400, checked.problem.startsWith("Type") ? 'This request can change the live site. Send confirm: "prod" only if the owner approved production.' : checked.problem);
   const bound = await bindGrant(checked.grant, input.own, store.lookup);
   if ("problem" in bound) return problem(400, bound.problem);
   const { grant } = bound;
   const where = [grant.repo && `repository ${grant.repo}`, grant.project && `Vercel project ${grant.project}`].filter(Boolean).join(" and ");
-  const note = `Approved **${grant.level}** access for ${untag(input.agent)}, for one job, on ${where}:\n\n> ${untag(grant.plan)}\n\n${stamp}`;
+  const note = `Approved **${grant.level}** access for ${untag(input.agent)}, for ${grant.round ? "this review round on " + grant.round.branch : "one job"}, on ${where}:\n\n> ${untag(grant.plan)}\n\n${stamp}`;
   // The note is posted under a fixed id, so a retry after a failure part-way posts it once.
   const noteId = await store.note(`approval-${asked.id}`, note);
   const started = await store.start(grant, noteId);
-  await store.label("given");
+  await store.label("given", started ? grant : undefined);
   return say(200, { ok: true, state: "approved", already: !started, level: grant.level, target: where, by });
 }
