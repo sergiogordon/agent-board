@@ -1,4 +1,5 @@
 import { AGENTS, type AgentKey, label, type Line, readEnv, stopRequested } from "./agents.ts";
+import { stillOpen } from "./round.ts";
 import type { Ticket } from "./broker.ts";
 
 /** Where the facts come from: the job's thread on the board, and the state of the workflow run that owns the job. */
@@ -31,6 +32,7 @@ export async function jobActive(ticket: Ticket, env: NodeJS.ProcessEnv = process
     if (!agent) return false;
     if ((await probe.run(ticket.run)) !== "running") return false;
     const thread = await probe.thread(ticket);
+    if (ticket.round && !stillOpen(thread, ticket.round)) return false;
     const status = thread.find((line) => line.id === ticket.status);
     if (status?.labels?.[label(agent)] !== "working") return false;
     return !stopRequested(thread, ticket.job, readEnv(env), env.BOARD_PROFILE ?? "serg");

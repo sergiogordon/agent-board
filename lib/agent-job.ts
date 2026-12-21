@@ -4,16 +4,16 @@ import { getWorkflowMetadata } from "workflow";
 import { type Access, accessRules, type Allowed, mayAccess, PUSH_BRANCH } from "@/lib/access";
 import { PUSH_BRANCH_SCRIPT } from "@/lib/push-branch";
 import { hub } from "@/lib/board";
+import { stillOpen } from "@/lib/round";
 import { signTicket } from "@/lib/broker";
 import { canonicalRepo, githubToken, hasApp } from "@/lib/github-auth";
 import { type Agent, AGENTS, chooseModel, clip, CODEX_CONFIG, label, type Line, LIMITS, prompt, readClaude, readEnv, redact, renewalDue, secretsIn, slug, stopRequested, took, viaGateway } from "@/lib/agents";
 import type { Grant } from "@/lib/approval";
-import { approvalLink } from "@/lib/approvals";
-import { type Run, fromIntake, intakeProfile, intakeReport, reportDelivery, reportHook } from "@/lib/intake";
+import { agentOf as resultAgent, approvalLink } from "@/lib/approvals";
+import { type Run, fromIntake, intakeProfile, intakeReport, deliverReport, reportHook } from "@/lib/intake";
 import { claimTask, claimToken, closing, keepTask, type Kept, LEASE_SECONDS, ownTask, type Proof } from "@/lib/tasks";
 import { memoryBlock, memoryConfig, memoryLines, pageBody, pickNotes, projectOf, readNotes, recallQueries, summaryTitle, writtenIds, writtenQuery } from "@/lib/memory";
 import { notion } from "@/lib/notion";
-import { send } from "@/lib/wake";
 import type { Job } from "@/workflows/agent";
 
 const HOME = "/vercel";
@@ -123,7 +123,7 @@ async function allowed(input: Job, status: string, token: string | undefined, gr
   const host = brokerHost();
   if (!main || !secret || !host) return { ...grant, push: false };
   if (!grant.repoId) return { ...grant, push: false };
-  const ticket = signTicket({ repo: grant.repo, repoId: grant.repoId, agent: input.agent, thread: input.thread, job: input.id, status, run: getWorkflowMetadata().workflowRunId, exp: began + TICKET_SECONDS }, secret);
+  const ticket = signTicket({ round: grant.round, repo: grant.repo, repoId: grant.repoId, agent: input.agent, thread: input.thread, job: input.id, status, run: getWorkflowMetadata().workflowRunId, exp: began + TICKET_SECONDS }, secret);
   return { ...grant, push: false, branches: { main, broker: { host, ticket, bypass: process.env.VERCEL_AUTOMATION_BYPASS_SECRET?.trim() || undefined } } };
 }
 
@@ -294,6 +294,7 @@ export async function launch(input: Job, status: string, began: number, memory: 
   // Brings the firewall and timeout up to date, including a sign-in replaced since the last job.
   let bound: Awaited<ReturnType<typeof accessFor>>;
   try {
+    if (input.grant?.round && !stillOpen(thread, input.grant.round)) return { ok: false, reason: "The review round ended. Ask for a new approval." };
     bound = await accessFor(agent, input.grant);
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : "I couldn't set up GitHub access, so I can't start." };
@@ -434,15 +435,12 @@ export async function report(input: Job, note: string | null, answer: string | n
   if (!caller) return;
   const job = { agent: input.agent, thread: input.thread, channel: input.channel, asked: input.id, ...run };
   const body = intakeReport(job, note, answer, new Date(), answerId, approvalLink);
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await send(hook, reportDelivery(job), body, caller);
-      return;
-    } catch (error) {
-      if (attempt >= 2) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
-    }
-  }
+  const result = thread.findIndex(line => line.id === answerId);
+  const env = readEnv(process.env);
+  const history = thread.slice(0, result < 0 ? thread.length : result)
+    .filter(line => resultAgent(line, env) !== null)
+    .map(line => line.text);
+  await deliverReport(hook, body, caller, history);
 }
 
 export async function shutDown(input: Job) {

@@ -1,5 +1,6 @@
 "use client";
 
+import { roundBranch } from "@/lib/approval";
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { KeyRound, ShieldCheck } from "lucide-react";
@@ -41,7 +42,7 @@ export function LinkApproval() {
     try {
       const passkey = decision === "approve" ? (shown.passkey ? await signWithPasskey(shown.passkey) : undefined) : undefined;
       const result = await post({ token, decision, passkey, ...(shown.level === "production" ? { confirm: "prod" } : {}) });
-      setDone(result.state === "rejected" ? "Rejected. No access was given." : "Approved. The agent starts one job with this access.");
+      setDone(result.state === "rejected" ? "Rejected. No access was given." : "Approved. The agent can start.");
     } catch (failure) {
       setProblem(failure instanceof Error ? failure.message : "That didn't work. Try again.");
     } finally {
@@ -51,6 +52,7 @@ export function LinkApproval() {
 
   if (!shown) return <p className="text-sm text-muted-foreground">{problem || "Loading…"}</p>;
   const production = shown.level === "production";
+  const branch = !production && roundBranch(shown.plan);
   const open = shown.state === "pending" && !done;
   return (
     <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm dark:border-amber-900 dark:bg-amber-950/40">
@@ -59,7 +61,7 @@ export function LinkApproval() {
       </p>
       <p className="mt-2 break-words text-foreground/90">{shown.plan}</p>
       <p className="mt-2 text-xs text-muted-foreground">
-        {production ? "Production" : "Changes"} access, for one job, on {shown.target}. In #{shown.channel}.
+        {production ? "Production" : "Changes"} access, for {branch ? `this review round on ${branch} only` : "one job"}, on {shown.target}. In #{shown.channel}.
       </p>
       {production && <p className="mt-2 text-xs font-medium text-destructive">This can change your live site.</p>}
       {open ? (

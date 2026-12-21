@@ -149,3 +149,10 @@ test("the Vercel examples keep the team id, for rollback as for the others", () 
   assert.match(note, /rollback\/\{deploymentId\}\?teamId=team_9/);
   assert.match(note, /promote\/\{deploymentId\}\?teamId=team_9/);
 });
+
+test("round PR writes require the branch broker", () => {
+  const rules = accessRules({ github: "token" }, { ...approvedGrant, round: { asked: "a", branch: "fix/a" } });
+  for (const [method,path] of [["POST","pulls"],["PATCH","pulls/1"],["PUT","pulls/1/merge"],["POST","issues/1/comments"],["POST","actions/workflows/a/dispatches"]])
+    assert.equal(decide(rules["api.github.com"], method, "/repos/o/r/" + path), "blocked");
+  assert.equal(decide(rules[broker.host], "POST", "/api/broker/pull"), "signed");
+});

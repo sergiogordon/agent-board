@@ -6,7 +6,7 @@ import * as job from "@/lib/agent-job";
 import * as lane from "@/lib/worker-live";
 import { type Kept, type Proof, renewDue } from "@/lib/tasks";
 
-/** `grant` is set only for a job the owner approved on the site: write access, for that job alone. */
+/** `grant` is set only for a job the owner approved on the site: each continuation gets its own job ticket. */
 export type Job = { agent: AgentKey; id: string; thread: string; channel: string; grant?: Grant };
 
 /** One tag of an agent: queue, run in its sandbox, post the answer, stop the sandbox. */

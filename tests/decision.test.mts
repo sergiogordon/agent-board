@@ -231,3 +231,18 @@ test("a long answer keeps its approval request when the board's copy is cut", ()
   const early = `APPROVAL NEEDED: repo=acme/app — fix\n\n${"word ".repeat(3000)}`;
   assert.equal(clip(early).match(/APPROVAL NEEDED/g)?.length, 1);
 });
+
+test("the approved plan binds the exact branch and request to the round", async () => {
+  const { store, calls } = fake();
+  await run(ask("APPROVAL NEEDED: repo=acme/app branch=fix/a — push"), "approve", store);
+  assert.match(calls.notes[0].text, /review round/);
+  assert.deepEqual((calls.starts[0] as { grant: import("../lib/approval.ts").Grant }).grant.round, { asked: "msg_9", branch: "fix/a" });
+});
+
+test("invalid or ambiguous branch scopes fail closed instead of granting repo-wide access", async () => {
+  for (const name of ["main", "Master", "fix//a", "fix/../b", "x%2fy", "x.lock", "a branch=b"]) {
+    const { store, calls } = fake();
+    assert.equal((await run(ask("APPROVAL NEEDED: repo=acme/app branch=" + name + " — push"), "approve", store)).status, 400);
+    assert.deepEqual(calls.starts, []);
+  }
+});

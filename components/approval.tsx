@@ -3,13 +3,13 @@
 import { useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { ApprovalRequest, Level } from "@/lib/approval";
+import { roundBranch, type ApprovalRequest, type Level } from "@/lib/approval";
 
 export type Choice = { plan: string; level: Level; repo: string; project: string; confirm: string };
 
 const field = "h-8 w-full rounded-lg border bg-background px-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring/40";
 
-/** An agent's request to change something, which you review and approve for one job. */
+/** An agent's request to change something, for one job or a feature branch review round. */
 export function Approval({ request, onApprove }: { request: ApprovalRequest; onApprove: (choice: Choice) => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const [repo, setRepo] = useState(request.repo);
@@ -18,6 +18,7 @@ export function Approval({ request, onApprove }: { request: ApprovalRequest; onA
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
+  const branch = level === "changes" && roundBranch(request.plan);
   const ready = (repo.trim() || project.trim()) && (level === "changes" || confirm === "prod");
 
   return (
@@ -55,7 +56,7 @@ export function Approval({ request, onApprove }: { request: ApprovalRequest; onA
             <legend className="text-xs text-muted-foreground">How far it can go</legend>
             <label className="flex gap-2">
               <input type="radio" checked={level === "changes"} onChange={() => setLevel("changes")} />
-              <span>Changes: pull requests and issues. Pushes code only if GitHub protects main.</span>
+              <span>{branch ? `Changes on ${branch} only, including pushes and PR edits until the review verdict.` : "Changes for one job on feature branches, pull requests and issues."}</span>
             </label>
             <label className="flex gap-2">
               <input type="radio" checked={level === "production"} onChange={() => setLevel("production")} />
@@ -70,7 +71,7 @@ export function Approval({ request, onApprove }: { request: ApprovalRequest; onA
           )}
           <div className="flex gap-2">
             <Button type="submit" size="sm" variant={level === "production" ? "destructive" : "default"} disabled={!ready || busy}>
-              {busy ? "Approving…" : "Approve one job"}
+              {busy ? "Approving…" : branch ? "Approve review round" : "Approve one job"}
             </Button>
             <Button type="button" size="sm" variant="ghost" onClick={() => setOpen(false)}>
               Cancel

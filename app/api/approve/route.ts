@@ -2,7 +2,7 @@ import { mayAccess } from "@/lib/access";
 import { AGENTS, KEYS, label, readEnv } from "@/lib/agents";
 import { APPROVAL_HOURS, approvalRequest, bindGrant, checkGrant } from "@/lib/approval";
 import { readAssertion, reviewPurpose, type Scope } from "@/lib/approval-link";
-import { checkPasskey, lookup, passkeyRequest, passkeyRequired } from "@/lib/approvals";
+import { checkPasskey, lookup, markApproved, passkeyRequest, passkeyRequired } from "@/lib/approvals";
 import { fail, sameOrigin, team } from "@/lib/board";
 
 type Body = { id?: unknown; thread?: unknown; plan?: unknown; level?: unknown; repo?: unknown; project?: unknown; confirm?: unknown; passkey?: unknown };
@@ -61,7 +61,7 @@ export async function POST(request: Request) {
     const owner = process.env.VERCEL_GIT_REPO_OWNER;
     const slug = process.env.VERCEL_GIT_REPO_SLUG;
     if (!owner || !slug) return fail(new Error("The site can't tell which repository is its own, so it won't grant write access."), 500);
-    const checked = checkGrant({ level: body.level, plan: wanted.plan, repo: body.repo, project: body.project, confirm: body.confirm }, { repo: `${owner}/${slug}`, project: env.project });
+    const checked = checkGrant({ asked: asked.id, level: body.level, plan: wanted.plan, repo: body.repo, project: body.project, confirm: body.confirm }, { repo: `${owner}/${slug}`, project: env.project });
     if ("problem" in checked) return fail(new Error(checked.problem), 400);
     const bound = await bindGrant(checked.grant, { repo: `${owner}/${slug}`, project: env.project, repoId: process.env.VERCEL_GIT_REPO_ID }, lookup);
     if ("problem" in bound) return fail(new Error(bound.problem), 400);
@@ -71,13 +71,13 @@ export async function POST(request: Request) {
     // No tags in this note: the approved job is started here, not by the board's watcher.
     const posted = await team.reply(asked.id, {
       id: `approval-${asked.id}`,
-      text: `Approved **${grant.level}** access for ${AGENTS[key].name}, for one job, on ${where}:\n\n> ${grant.plan.replace(/@/g, "(at)")}`,
+      text: `Approved **${grant.level}** access for ${AGENTS[key].name}, for ${grant.round ? "this review round on " + grant.round.branch : "one job"}, on ${where}:\n\n> ${grant.plan.replace(/@/g, "(at)")}`,
     });
     // Loaded here because the job itself uses the board.
     const { startApproved } = await import("@/lib/agent-start");
     const started = await startApproved({ agent: key, id: posted.id, thread: message.id, channel: message.channel, grant }, asked.id);
     if (!started) return fail(new Error("That request was already approved."), 409);
-    await team.label(asked.id, { set: { approval: "given" } });
+    await markApproved(asked.id, message.id, key, grant);
     return Response.json({ ok: true });
   } catch (error) {
     return fail(error);

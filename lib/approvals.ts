@@ -1,9 +1,10 @@
 import { mayAccess } from "@/lib/access";
 import { AGENTS, type AgentKey, KEYS, label, readEnv } from "@/lib/agents";
-import { approvalRequest, approvalState, type Lookup } from "@/lib/approval";
+import { approvalRequest, approvalState, type Grant, type Lookup } from "@/lib/approval";
 import { canonicalRepo, githubToken } from "@/lib/github-auth";
 import { type Assertion, challengeFor, linkSetup, linkUrl, signLink, verifyAssertion } from "@/lib/approval-link";
 import { fail, team } from "@/lib/board";
+import { roundLabel } from "@/lib/round";
 import type { Store } from "@/lib/decision";
 import { checkToken, intakeProfile } from "@/lib/intake";
 
@@ -70,12 +71,21 @@ export async function loadAsked(id: string, thread: string | undefined) {
   return { message, asked };
 }
 
+/** Publish the decision and its signed scope together. Only the winning start can issue a receipt. */
+export async function markApproved(id: string, thread: string, agent: AgentKey, grant?: Grant) {
+  const round = grant && roundLabel(grant, thread, agent, process.env.BROKER_SECRET?.trim() ?? "");
+  await team.label(id, { set: { approval: "given", ...(round ? { round } : {}) } });
+}
+
 /** What a decision does here: notes in the thread, the label, and starting the approved job. */
 export function boardStore(asked: { id: string }, root: { id: string; channel: string }, agent: AgentKey): Store {
   return {
     // No tags in these notes: the approved job is started here, not by the board's watcher.
     note: async (noteId, text) => (await team.reply(asked.id, { id: noteId, text })).id,
-    label: async (state) => void (await team.label(asked.id, { set: { approval: state } })),
+    label: async (state, grant) => {
+      if (state === "given") await markApproved(asked.id, root.id, agent, grant);
+      else await team.label(asked.id, { set: { approval: state } });
+    },
     start: async (grant, noteId) => {
       // Loaded here because the job itself uses the board.
       const { startApproved } = await import("@/lib/agent-start");

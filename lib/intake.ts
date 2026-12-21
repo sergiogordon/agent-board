@@ -9,7 +9,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { AGENTS, type AgentKey, fitsModel, KEYS } from "./agents.ts";
 import { type ApprovalRequest, approvalRequest, defaultLevel, expiresAt, type Level, targetOf } from "./approval.ts";
-import type { Hook } from "./wake.ts";
+import { send, type Hook } from "./wake.ts";
+import { news } from "./round.ts";
 
 /** A token shorter than this is a mistake, not a choice: the route stays off. */
 export const MIN_TOKEN = 32;
@@ -210,7 +211,7 @@ export type IntakeReport = {
   asked: string;
   /** The agent's whole answer, or null. The board's copy may be cut short at a length limit; this one isn't. */
   answer: string | null;
-  /** The job's status line when it ended without an answer, such as a limit or a failure. */
+  /** The job's status line on failure, including a limit with partial output. */
   note: string | null;
   /** Set when the answer asks the owner to approve a change. Only the owner can decide it; see `decide`. */
   approval: ApprovalDetails | null;
@@ -236,7 +237,7 @@ export function intakeReport(
     channel: job.channel,
     asked: job.asked,
     answer,
-    note: answer ? null : note ?? "Finished without an answer.",
+    note: note ?? (answer ? null : "Finished without an answer."),
     approval: request && {
       ...request,
       id: answerId,
@@ -253,4 +254,19 @@ export function intakeReport(
 /** The delivery id: the same for every retry of one job's report, so the receiver can drop repeats. */
 export function reportDelivery(job: { agent: AgentKey; asked: string }): string {
   return `${job.asked}:${job.agent}:finished`;
+}
+
+/** Suppress routine updates before entering the signed delivery and retry path. */
+export async function deliverReport(hook: Hook, body: IntakeReport, caller: string, history: string[], fetcher: typeof fetch = fetch) {
+  const max = Number(process.env.REVIEW_MAX_ROUNDS);
+  if (!news(body, history, Number.isSafeInteger(max) && max > 0 ? max : 3)) return;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await send(hook, reportDelivery(body), body, caller, fetcher);
+      return;
+    } catch (error) {
+      if (attempt >= 2) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
+    }
+  }
 }

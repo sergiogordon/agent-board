@@ -6,9 +6,20 @@
 /** `changes` can't reach production. `production` can. */
 export type Level = "changes" | "production";
 
-/** Write access for one job: to one GitHub repository, one Vercel project, or both. */
+export type Round = { asked: string; branch: string };
+
+/** Keep branch= in the plan so the passkey and approval link both bind it. */
+export function roundBranch(plan: string): string | undefined {
+  const name = /^branch=([^ ]+) +(?:—|–|-) +.+/.exec(plan)?.[1];
+  if (!name || name.length > 240 || /^(main|master|production|HEAD)$/i.test(name) ||
+      name.includes("..") || /\bbranch=/i.test(plan.slice(7))) return;
+  return name.split("/").every(part => /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(part) && !/\.lock$|\.$/.test(part)) ? name : undefined;
+}
+
+/** Only an explicit feature branch can carry changes access across jobs. */
 export type Grant = {
   level: Level;
+  round?: Round;
   plan: string;
   repo?: string;
   project?: string;
@@ -53,7 +64,7 @@ const PROJECT = /^(?!\.)[A-Za-z0-9_.-]{1,100}$/;
  * Checks what the owner chose. `own` is this site's repository and project. The repository may be given `changes`
  * (feature branches and pull requests, which the owner still reviews and merges), never `production`; the project gets no write grant at all.
  */
-export function checkGrant(input: { level: unknown; plan: string; repo: unknown; project: unknown; confirm: unknown }, own: { repo: string; project: string }): { grant: Grant } | { problem: string } {
+export function checkGrant(input: { level: unknown; asked?: string; plan: string; repo: unknown; project: unknown; confirm: unknown }, own: { repo: string; project: string }): { grant: Grant } | { problem: string } {
   const level = input.level === "production" ? "production" : input.level === "changes" ? "changes" : null;
   if (!level) return { problem: "Choose changes or production." };
   const repo = typeof input.repo === "string" ? input.repo.trim() : "";
@@ -67,7 +78,9 @@ export function checkGrant(input: { level: unknown; plan: string; repo: unknown;
   const same = (a: string, b: string) => Boolean(b) && a.toLowerCase() === b.toLowerCase();
   if (level === "production" && repo && same(repo, own.repo.replace(/\.git$/i, ""))) return { problem: "Agents can't be given production access to this board's own code." };
   if (project && (same(project, own.project) || same(project, own.repo.split("/")[1] ?? ""))) return { problem: "Agents can't be given write access to this board's own project." };
-  return { grant: { level, plan: input.plan, ...(repo ? { repo } : {}), ...(project ? { project } : {}) } };
+  const branch = level === "changes" && roundBranch(input.plan);
+  if (level === "changes" && /\bbranch=/i.test(input.plan) && (!branch || !input.asked)) return { problem: "Use branch=feature/name — plan for one feature branch." };
+  return { grant: { level, plan: input.plan, ...(branch && input.asked ? { round: { branch, asked: input.asked } } : {}), ...(repo ? { repo } : {}), ...(project ? { project } : {}) } };
 }
 
 /** Where a grant's repository and project are looked up: by their names, as GitHub and Vercel know them. Null if not found. */
