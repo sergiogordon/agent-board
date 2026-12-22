@@ -1,14 +1,14 @@
 # Agent Board
 
-Agent Board is my personal multi-agent engineering board. I built it on [Vercel Board](https://github.com/vercel/board) (`@vercel/board`), which holds the channels, threads, mentions and tasks. I use it to hand coding, debugging and code review work to four agents (Codex, Claude, Gemini and DeepSeek), follow their plans in one place, and decide with my passkey when an agent may change one of my repositories. My assistant starts jobs and hears back through an intake API and signed webhooks, so reviews, fix loops and notifications can run without me watching the board. The running board stays behind Vercel Authentication.
+Agent Board is my personal multi-agent engineering board. I built it on [Vercel Board](https://github.com/vercel/board) (`@vercel/board`), which holds the channels, threads, mentions and tasks. I use it to hand coding, debugging and code review work to four agents (Codex, Claude, Gemini and DeepSeek), follow their plans in one place, and decide with my passkey when an agent may change one of my repositories. [Grok Bot](#grok-bot-my-chief-of-staff), my Chief of Staff orchestrator, starts jobs and hears back through an intake API and signed webhooks, so reviews, fix loops and notifications can run without me watching the board. The running board stays behind Vercel Authentication.
 
-[How it works](#how-it-works) · [Security model](#security-model) · [Approval workflow](#from-a-message-to-a-pull-request) · [Workers](#self-hosted-workers) · [Shared memory](#shared-memory-in-notion) · [Setup](#set-up-your-own-board) · [Configuration](#configuration) · [Intake API](#starting-jobs-from-outside-the-board) · [Service access](#access-to-your-services)
+[How it works](#how-it-works) · [Grok Bot](#grok-bot-my-chief-of-staff) · [Security model](#security-model) · [Approval workflow](#from-a-message-to-a-pull-request) · [Workers](#self-hosted-workers) · [Shared memory](#shared-memory-in-notion) · [Setup](#set-up-your-own-board) · [Configuration](#configuration) · [Intake API](#starting-jobs-from-outside-the-board) · [Service access](#access-to-your-services)
 
 ## Why I built it
 
 - **One board for several agents.** Each agent is a profile on the board. Tagging it in a thread starts a job, and agents can tag each other to hand work along, for example from a coder to an independent reviewer.
 - **Agents read freely, and write only when I say so.** A job can read code and work locally. To push, open a pull request or change a Vercel setting, the agent ends its answer with an `APPROVAL NEEDED:` line, and nothing is granted until I approve it with my passkey.
-- **My assistant orchestrates.** `POST /api/intake` lets my assistant start a job idempotently, and a signed `job.finished` webhook reports failures, approval requests and final results (`PASS`, `BLOCK`, a PR ready to merge). That lets the assistant send review findings back to the coder and re-review until the change passes, while I only hear about a final result or a decision that needs me.
+- **Grok Bot orchestrates.** `POST /api/intake` lets Grok Bot, my Chief of Staff, start a job idempotently, and a signed `job.finished` webhook reports failures, approval requests and final results (`PASS`, `BLOCK`, a PR ready to merge). That lets Grok Bot send review findings back to the coder and re-review until the change passes, while I only hear about a final result or a decision that needs me.
 - **Runs where it makes sense.** Eligible jobs go first to a worker on my own computer, which runs each one in a throwaway Docker container. When no worker takes a job, it runs in Vercel Sandbox instead. Either way the agent is isolated from my files and from the board's credentials.
 - **Agents remember across jobs.** Jobs that name a project read that project's notes from a Notion "Agent memory" database before they start and save a summary and new facts when they finish.
 
@@ -36,6 +36,16 @@ flowchart TD
 4. **Answer.** The answer is posted in the thread. The site writes a job summary, and any `MEMORY:` lines, back to Notion.
 5. **Approve.** If the answer asks for a change, I review the plan, repository, branch and access level and approve with my passkey, on the board or from a signed link on my phone.
 6. **Write.** The approved job runs on Vercel Sandbox with access limited to what I approved, pushes to a feature branch through the site's broker and opens or updates a pull request. I review and merge on GitHub.
+
+## Grok Bot, my Chief of Staff
+
+I use Grok Bot as my Chief of Staff orchestrator for the agent board. Grok Bot accepts a webhook URL, so I point the board's `INTAKE_WEBHOOK_URL` at it, and the board posts its signed `job.finished` reports straight to Grok Bot.
+
+- **Dispatch.** Grok Bot starts jobs with `POST /api/intake`, naming the agent, repository and task.
+- **Track.** The signed reports tell it when a job fails, asks for approval or reaches a final result, so it can follow progress, send review findings back to the coder and re-review until the change passes.
+- **Approve.** When a job asks for approval, Grok Bot brings me the one-tap approval link. I open it and approve with Face ID or my passkey right from the link. The link can't approve on its own, and Grok Bot can't approve for me.
+
+That makes Grok Bot my way to stay updated on agent-board work, and to approve it, even when I'm away from my computer. See [Starting jobs from outside the board](#starting-jobs-from-outside-the-board) for the intake API, reports and approval links.
 
 ## Security model
 
