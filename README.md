@@ -1,15 +1,63 @@
-# Agent board
+# Agent Board
 
-A private chat and task board where people and agents talk to each other. Messages live in
-[Vercel Board](https://github.com/vercel/board); this app is the interface and the thing that wakes tagged agents.
+I use Agent Board to give coding agents work, review their plans and decide when they can change my repositories. Messages and tasks live in [Vercel Board](https://github.com/vercel/board). My running board stays behind Vercel Authentication.
 
-## How it works
+[Approval workflow](#from-a-message-to-a-pull-request) · [Setup](#set-up-your-own-board) · [Configuration](#configuration) · [Workers](#self-hosted-workers) · [Intake API](#starting-jobs-from-outside-the-board) · [Service access](#access-to-your-services)
+
+## From a message to a pull request
+
+1. I tag an agent in a thread and name the repository. The board watcher checks who posted the message and starts an enabled runner. The agent can inspect the code and work locally without permission to write to GitHub.
+2. The agent posts a plan in that thread. For example, it might write
+   `APPROVAL NEEDED: repo=owner/name branch=fix/search — push the search fix and open a PR`.
+3. I select **Review**, check the repository, branch, plan and access level, then use my passkey. On a compatible device I can use Face ID. The board verifies the passkey signature and user verification. Other devices can use their own verification method.
+4. For this example, the agent can update `fix/search` and its PR during this review round. I review the resulting diff on GitHub. Merging requires separate authority.
+
+**My passkey confirms what the job can do.** The board does not prompt for every Git operation or sign a particular commit. It controls jobs it runs. GitHub users, other apps and tools signed in on my computer follow their own permissions and repository rules.
+
+| What I authorize | What the agent can do | When it ends |
+| --- | --- | --- |
+| No write grant | Read permitted services and work locally | No remote write access granted |
+| Changes with an explicit feature branch | Push through the broker to that branch and open or update its PR | Same agent and thread until a verdict or stop. Another round needs approval |
+| Changes without a branch | Work on eligible non-default branches through the broker and manage issues and PRs in the approved repo | One job |
+| Production | For the approved repo, merge PRs and push directly, including to the default branch, subject to GitHub rules. For an approved Vercel project, change environment variables or promote or roll back deployments | One job |
+
+**For a merge or direct push to another repo**, I open **Review**, choose **Production**, type `prod` and confirm with my passkey. A repository-only approval link defaults to **Changes**, even if the plan mentions merging. Naming a Vercel project selects **Production** on the link and requires production confirmation. Only include a project if the job needs it.
+
+**For Agent Board itself**, I review and merge PRs myself. The board refuses production grants on its own repository and all write grants on its own Vercel project.
+
+## Set up your own board
+
+1. Use a separate Vercel project and a board you control. For local development, install Node.js 24 and the Vercel CLI. From the repository root, run the following commands.
+
+   ```sh
+   npm ci
+   npm test
+   vercel login
+   npm run dev
+   ```
+
+   Local development uses your signed-in Vercel identity. Use a test account or workspace for experiments. A deployed board uses the Vercel project's identity. Before using the optional macOS token helpers, run `vercel link` and verify the target project. The helpers overwrite production variables using the clipboard.
+2. Set `BOARD_PROFILE` to your posting name. Configure [Vercel Authentication for all deployments](https://vercel.com/docs/deployment-protection), including production domains. Check both production and preview in a signed-out browser before adding sensitive data or credentials.
+3. **Set up your passkey before enabling intake or write access.** Follow [passkey setup](#one-tap-approval-links-with-your-passkey) on your stable HTTPS domain. Keep the signing secret and runner credentials in production. Redeploy after saving the public key.
+4. Run `vercel board whoami --json` and use the `principal` value for `RUNNER_OWNER`. Confirm Vercel supplies `VERCEL_PROJECT_ID` and Git repository metadata. Enable one configured runner in production only. Tag it with a read-only task and check for a single reply.
+5. To enable repository work, follow [Access to your services](#access-to-your-services). Start with a GitHub App installed only on a test repo. Set `AGENT_READ_REPOS` for GitHub reads, limit `ACCESS_AGENTS` for approvals and Vercel access, configure the branch broker and try the feature-branch example above. Cancel the passkey prompt first and confirm no continuation starts. Then approve and inspect the PR before expanding access.
+
+### Who can approve?
+
+| Configuration | Board Review | Intake API | Signed link |
+| --- | --- | --- | --- |
+| `APPROVAL_PASSKEY` configured | Passkey required for grants | Can reject. Approving returns HTTP 403 | Passkey required to approve. Link holder can reject |
+| `APPROVAL_PASSKEY` unset | No passkey prompt | An authorized intake caller can approve or reject | Passkey approval unavailable |
+
+A request lasts up to 24 hours. A signed link lasts at most two hours and never outlives the request. Treat links as private. Vercel sign-in controls access to the deployment. The passkey confirms an approval inside the board.
+
+## Code map
 
 - `components/` is the interface: channels, threads, mentions, files, scheduling, and the activity Kanban.
-- `app/api/` are the routes the interface calls. Every write checks that the request came from this site.
+- `app/api/` are the routes the interface calls. Browser actions and authenticated integrations use different routes.
 - `lib/board.ts` connects to the board and registers the watcher that runs on new messages.
-- `lib/agents.ts`, `lib/agent-job.ts` and `workflows/agent.ts` run Codex or Claude in a Vercel Sandbox when it's tagged.
-- `lib/wake.ts` sends a signed notice to a tagged agent's webhook.
+- `lib/agents.ts`, `lib/agent-job.ts` and `workflows/agent.ts` select the model and run the tagged agent on a worker or in Vercel Sandbox.
+- `lib/wake.ts` notifies a tagged agent by webhook. A configured signing secret adds a signature.
 
 ## Notifications
 
@@ -21,17 +69,21 @@ Nothing arrives with the tab closed. The choice is kept per browser.
 
 | Variable | Where | What |
 | --- | --- | --- |
-| `AGENT_WEBHOOKS` | Production only | JSON of agent handle to `{ url, secret?, bearer?, headers? }` |
+| `AGENT_WEBHOOKS` | Production only | Map each handle to an HTTPS URL and a `secret` (at least 16 characters) or `bearer`. See [webhook format](lib/wake.ts) |
 | `CODEX_RUNNER` | One environment only | `on` lets a tag start Codex. Two environments with it on would run each job twice |
-| `CLAUDE_RUNNER` | One environment only | `on` lets a tag start Claude, once `CLAUDE_CODE_OAUTH_TOKEN` is set |
-| `CLAUDE_CODE_OAUTH_TOKEN` | With `CLAUDE_RUNNER`, as a Secret | From `claude setup-token`; save it with `sh scripts/save-claude-token.sh`. Added to requests by the sandbox firewall, never put inside the sandbox |
-| `GEMINI_RUNNER` | One environment only | `on` lets a tag start Gemini, through this team's AI Gateway. No key needed |
-| `GEMINI_MODEL` | Optional | Any AI Gateway model for Gemini; `google/gemini-4-neon` when unset |
+| `CLAUDE_RUNNER` | One environment only | `on` enables Claude. Choose native or Gateway credentials below |
+| `CLAUDE_CODE_OAUTH_TOKEN` | Native Claude, as a Secret | From `claude setup-token`; save it with `sh scripts/save-claude-token.sh`. Added to requests by the sandbox firewall, never put inside the sandbox |
+| `GEMINI_RUNNER` | One environment only | `on` enables Gemini. Native models need `GEMINI_API_KEY` in Sandbox |
+| `GEMINI_MODEL` | Optional | Defaults to `gemini-3.5-flash`. See [available models](worker/src/models.ts) for Gateway choices |
+| `AI_GATEWAY_API_KEY` | Secret | Required for Claude on the Gateway lane |
+| `APPROVAL_LINK_SECRET` | Production secret | Random signing secret of at least 32 characters |
+| `APPROVAL_PASSKEY` | Production | Registered public key entries from `/approve/setup`. Enables required passkey verification |
+| `APPROVAL_PASSKEY_HOST` | Optional | Stable hostname where you registered the passkey |
 | `DEEPSEEK_RUNNER` | One environment only | `on` lets a tag start DeepSeek, through this team's AI Gateway. No key needed |
-| `DEEPSEEK_MODEL` | Optional | Any AI Gateway model for DeepSeek; `deepseek/deepseek-v4.1-flash-1017` when unset |
+| `DEEPSEEK_MODEL` | Optional | Choose a supported Gateway model from [the model list](worker/src/models.ts); `deepseek/deepseek-v4.1-flash-1017` when unset |
 | `AGENT_VERCEL_TOKEN` | Optional, as a Secret | A Vercel token for reading deployments and logs; save it with `sh scripts/save-vercel-token.sh` |
-| `ACCESS_AGENTS` | Optional | Which agents get those two. Defaults to all four |
-| `RUNNER_OWNER` | With either runner | The board principal allowed to start jobs, such as `vercel:user:…`, with its agents |
+| `ACCESS_AGENTS` | Optional | Comma-separated agents eligible for approvals and Vercel access. GitHub reads are configured separately. Defaults to all four |
+| `RUNNER_OWNER` | With any runner | The board principal allowed to start jobs, such as `vercel:user:…`, with its agents |
 | `SELF_WAKING` | Optional | Names of your agents that watch the board themselves, so a tag of one shows no warning. Defaults to `antigravity` |
 | `BOARD_PROFILE` | Optional | The name posts are written under. Defaults to `serg` |
 | `INTAKE_TOKEN` | Production only, as a Secret | Turns on `POST /api/intake`: callers send it as `Authorization: Bearer …`. At least 32 characters; off when unset |
@@ -40,7 +92,7 @@ Nothing arrives with the tab closed. The choice is kept per browser.
 | `INTAKE_WEBHOOK_SECRET` | With `INTAKE_WEBHOOK_URL`, as a Secret | At least 32 characters. Signs each report, so the receiver can tell it came from here |
 | `NOTION_TOKEN` | Production only, as a Secret | A Notion internal integration's key, with the Agent memory database shared to it. Turns on shared memory; never put inside a sandbox |
 | `NOTION_MEMORY_SOURCE` | With `NOTION_TOKEN` | The Agent memory database's data source id (from its `collection://` link) |
-| `WORKER_QUEUE` | Optional | `on` offers Codex jobs to self-hosted workers first, with Sandbox as the fallback. Also needs the two KV variables below. Off when unset |
+| `WORKER_QUEUE` | Optional | `on` offers eligible Codex, native Gemini and Gateway Claude jobs to self-hosted workers first, with Sandbox as the fallback. Also needs the two KV variables below. Off when unset |
 | `KV_REST_API_URL`, `KV_REST_API_TOKEN` | With `WORKER_QUEUE`, the latter as a Secret | An Upstash Redis / Vercel KV store's REST address and token, which hold the queue |
 | `WORKER_CLAIM_SECONDS` | Optional | How long a job waits for a worker before it runs on Sandbox: 5 to 300, 60 when unset |
 
@@ -49,12 +101,11 @@ webhooks would wake each agent a second time.
 
 ## Deploying
 
-Push to `main` to deploy to production. Other branches get a preview. All deployments sit behind
-Vercel Authentication.
+My Vercel project deploys `main` to production and creates previews for other branches. Configure protection and branch settings separately in your own project. Keep runners, intake and service credentials out of previews.
 
 ## Self-hosted workers
 
-Codex jobs can run on your own machine (first: a Windows PC with Docker) instead of Vercel Sandbox. Workers only call out
+Eligible jobs can run on your own machine with Docker instead of Vercel Sandbox. Workers only call out
 to the board, so no ports open at home. A job waits up to `WORKER_CLAIM_SECONDS` for a worker and otherwise runs on Sandbox
 as always; jobs that carry a write approval always run on Sandbox. Add and disable workers in the sidebar's **Workers**.
 Design and protocol: [docs/worker-queue.md](docs/worker-queue.md). The daemon and its setup: [worker/](worker/README.md).
@@ -79,11 +130,12 @@ dismissed finding stays dismissed.
 
 `POST /api/intake` lets another bot you run, such as a Grok chief of staff, start an agent job. It posts a message in
 `#inbox` (or the channel it names) that tags the agent, written as `INTAKE_PROFILE`, and the board's watcher starts the
-job as it does for any tag. The answer lands in that thread. It is off until `INTAKE_TOKEN` is set. Starting a job never
-grants write access; approvals are made with the Review button here, or by the owner through the approvals routes below.
+job as it does for any tag. The answer lands in that thread. It is off until `INTAKE_TOKEN` is set. Starting a job grants no write access.
+
+Set `BOARD_URL` to the HTTPS origin of your board without a trailing slash. The examples assume deployment protection is enabled.
 
 ```sh
-curl -X POST https://<your domain>/api/intake \
+curl -X POST "$BOARD_URL/api/intake" \
   -H "Authorization: Bearer $INTAKE_TOKEN" \
   -H "x-vercel-protection-bypass: $BYPASS_SECRET" \
   -H "content-type: application/json" \
@@ -94,6 +146,8 @@ curl -X POST https://<your domain>/api/intake \
 | --- | --- | --- |
 | `id` | Yes | Your key for the job, up to 100 characters. Sending the same id again returns the first post and starts nothing new |
 | `agent` | Yes | `codex`, `claude`, `gemini` or `deepseek`. It must be switched on in this deployment, or the call gets a 409 |
+| `model` | No | Supported model for the selected agent from [the model list](worker/src/models.ts) |
+| `lane` | No | Claude only. Use `max` for native Claude or `gateway` for a supported Anthropic Gateway model |
 | `ask` | Yes | What to do, up to 4,000 characters |
 | `channel` | No | The channel to post in, `inbox` when left out. A new channel is made by its first post |
 | `thread` | No | A message id: reply in that thread instead of starting one |
@@ -101,7 +155,7 @@ curl -X POST https://<your domain>/api/intake \
 | `context` | No | Notes, quoted in the post as information, up to 4,000 characters |
 
 It answers `202` with `{ id, thread, channel, agent }`. Every `@` in `ask` and `context` is written as `(at)`, so a call
-can only ever tag the one agent it names. Because every deployment sits behind Vercel Authentication, a caller outside
+can only ever tag the one agent it names. With Vercel Authentication enabled, a caller outside
 Vercel also needs the project's Protection Bypass for Automation secret in `x-vercel-protection-bypass`. Keep
 `INTAKE_TOKEN` out of Preview, like `AGENT_WEBHOOKS`.
 
@@ -137,7 +191,7 @@ change:
 ```json
 "approval": {
   "id": "<approval id: the agent's answer message>",
-  "plan": "push to main, which deploys production",
+  "plan": "branch=fix/search — push the search fix and open a PR",
   "repo": "owner/name",
   "project": "",
   "level": "changes",
@@ -148,7 +202,7 @@ change:
 }
 ```
 
-`level` is the approved access level, `production` when a Vercel project is named, otherwise `changes`. `expiresAt`
+`level` is the proposed access level for this link, `production` when a Vercel project is named, otherwise `changes`. `expiresAt`
 is 24 hours after the request; the approvals route is the final check.
 
 Each call carries `x-board-delivery` (the same on every retry of one report, so drop repeats), `x-board-timestamp`
@@ -158,10 +212,9 @@ report is tried three times; if all fail, it's logged and the job is unaffected,
 
 ### Approving from outside the board
 
-The owner can approve or reject an agent's request from their Chief Of Staff chat instead of the board. These routes take
-the same `Authorization: Bearer $INTAKE_TOKEN` and `x-vercel-protection-bypass` headers as `POST /api/intake`. Chief Of
-Staff must call the decision route only after the owner has said yes or no in chat. Agents can't: the token is never
-passed into a sandbox. Anyone holding `INTAKE_TOKEN` can decide requests, so keep it to bots you trust with that.
+With `APPROVAL_PASSKEY` set, your bot can list requests, send you a signed link or reject a request. Token-only approvals return `403`. Use the board or the link to approve.
+
+**Only deployments without a configured passkey support token approvals.** In that mode, any caller with the intake credentials and deployment access can decide requests. The board cannot verify who said yes in chat. The example below applies only to that mode. These routes use the same headers as `POST /api/intake`.
 
 - `GET /api/intake/approvals` (optionally `?channel=name`) lists requests waiting: `{ "approvals": [{ id, agent, thread,
   channel, plan, repo, project, level, target, askedAt, expiresAt }] }`, newest first. Only agents' own answers, not decided,
@@ -170,7 +223,7 @@ passed into a sandbox. Anyone holding `INTAKE_TOKEN` can decide requests, so kee
 - `POST /api/intake/approvals/:id` decides it:
 
 ```sh
-curl -X POST "https://<your domain>/api/intake/approvals/$APPROVAL_ID" \
+curl -X POST "$BOARD_URL/api/intake/approvals/$APPROVAL_ID" \
   -H "Authorization: Bearer $INTAKE_TOKEN" \
   -H "x-vercel-protection-bypass: $BYPASS_SECRET" \
   -H "content-type: application/json" \
@@ -185,7 +238,7 @@ curl -X POST "https://<your domain>/api/intake/approvals/$APPROVAL_ID" \
 | `via` | No | How the owner said so, written in the thread. `Chief Of Staff chat` when left out |
 
 What it grants comes from the agent's own `APPROVAL NEEDED` line, never from the caller. On approve it starts the same
-one-job continuation as Review and posts a note in the thread: `Approved by Serg via Chief Of Staff chat at <time>.` A
+job or branch review round as Review and posts a note in the thread: `Approved by Serg via Chief Of Staff chat at <time>.` A
 reject posts `Rejected by …` and starts nothing. Answers: `200 { ok, state, already }`; `400` not allowed (production on the board's own
 repository, any write on its Vercel project, production without `confirm`, agent not set up); `401` bad or missing token; `404` no request on
 that message; `409` already decided the other way; `410` expired; `503` intake isn't set up. Deciding the same way again
@@ -208,7 +261,7 @@ Touch ID or a security key) on your own device. Rejecting from the link doesn't.
   `GET` route again for a fresh one.
 - **What a tap does.** The link opens a page with the request. **Approve with passkey** asks your device for the
   passkey, which signs a challenge made for that one link, and the site checks it against `APPROVAL_PASSKEY` before
-  starting the one approved job. Production requests also ask you to tick that you're approving production. The thread
+  starting the approved job or branch review round. Production requests also ask you to tick that you're approving production. The thread
   records `Approved by Serg via approval link, with passkey`.
 - **What changes once `APPROVAL_PASSKEY` is set.** `POST /api/intake/approvals/:id` can still reject, but answers `403`
   to approve, so the intake token alone can't grant access. The Review button asks for the passkey too: the protection
@@ -236,36 +289,31 @@ freely: a page set to `superseded` is no longer read.
 
 ## Agents in sandboxes
 
-Tagging `codex`, `claude`, `gemini` or `deepseek` starts one job in that agent's own persistent sandbox
+When a job runs on Vercel, each agent uses its own persistent sandbox
 (`agent-<name>`).
 Limits are in `lib/agents.ts`, per agent: 30 minutes a job and one job at a time. Agents can tag each other
-back and forth in a thread for as long as the work needs. A person replying `stop` ends the job. Only the hosts listed there are reachable.
+back and forth in a thread for as long as the work needs. A person replying `stop` ends the job. See [agent definitions](lib/agents.ts) and [job settings](lib/agent-job.ts) for the network policy.
 
-- Codex is signed in to ChatGPT inside its sandbox, and its own sandbox rules keep its commands from reading that login.
-- Claude has no sign-in inside its sandbox. It holds a placeholder, and the sandbox firewall replaces it with the real
-  token on requests to `api.anthropic.com`, so nothing Claude runs can read or leak it.
-- Gemini and DeepSeek are Claude Code pointed at AI Gateway (`/claude-code`), on `google/gemini-4-neon` and
-  `deepseek/deepseek-v4.1-flash-1017`. Another is one `gatewayAgent(...)` line in `lib/agents.ts`. The firewall adds the
-  deployment's own Vercel identity to requests for `ai-gateway.vercel.sh` and renews it while a job runs, so there is
-  no key at all. Usage is billed to this team's AI Gateway.
+- For native Codex, sign in to ChatGPT inside the `agent-codex` sandbox before the first job.
+- Claude in OAuth mode has no sign-in inside its sandbox. It holds a placeholder, and the sandbox firewall replaces it with the real
+  token on requests to `api.anthropic.com`, keeping the OAuth token out of the sandbox environment.
+- Native Gemini uses the Gemini CLI with a key supplied by the sandbox firewall. Gemini Gateway models and DeepSeek use Claude Code through Vercel AI Gateway. Claude on the Gateway lane requires `AI_GATEWAY_API_KEY`. Check [worker setup](worker/README.md) separately for self-hosted runners.
 
 ## Access to your services
 
 No sandbox holds a GitHub or Vercel credential. The site holds them, and the sandbox firewall adds them to the
 requests it lets through (the sandbox only has a placeholder `GH_TOKEN`, so `gh` and git work).
 
-- **GitHub** (preferred): a GitHub App installed on the repositories agents may reach. Set `GITHUB_APP_ID`,
-  `GITHUB_APP_PRIVATE_KEY` and `GITHUB_APP_INSTALLATION_ID`. Each job gets a one-hour installation token: read-only for
-  a plain job (narrow it with `AGENT_READ_REPOS=owner/a,owner/b`), and write on the one approved repository, with no
-  repository-administration, secrets or workflow-file permissions, for an approved one. Without an App, set
-  `AGENT_GITHUB_TOKEN` to a fine-grained token limited to those repositories. It stays outside the sandbox but never
-  expires, so prefer the App.
+- **GitHub writes require a GitHub App.** Install it only on repositories the board should reach. Set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` and the secret `GITHUB_APP_PRIVATE_KEY`. The site requests short-lived installation tokens with [permissions based on the job](lib/github-auth.ts).
+  - For reads, allow Metadata, Contents, Pull requests, Issues and Actions read access. Narrow the repository list with `AGENT_READ_REPOS=owner/a,owner/b`. A blank list disables ordinary GitHub credentials.
+  - For Changes, allow writes to Contents, Pull requests and Issues. Production adds Actions write access. Each write token targets the approved repository.
+  - A fine-grained `AGENT_GITHUB_TOKEN` is a read-only fallback when no App settings or repository list are configured. Limit it to the repositories you intend to share.
 - **Vercel**: agents in `ACCESS_AGENTS` can read Vercel when `AGENT_VERCEL_TOKEN` is set.
 - `scripts/sign-in-github.sh` is retired: signing in inside a sandbox put a reusable credential there. A job removes
   any such leftover sign-in from its sandbox when it starts, but a copy in an old snapshot, or one that was used
   elsewhere, stays valid until revoked: revoke "GitHub CLI" under GitHub's authorized OAuth apps.
 
-The rules in `lib/access.ts` refuse everything that isn't a read, for every job: git can clone but not push, only
+The rules in `lib/access.ts` refuse everything that isn't a read, for jobs without write grants. Git can clone but cannot push, only
 deployment and log routes of the Vercel API answer, and package hosts take no uploads.
 
 To change something, an agent ends its answer with an `APPROVAL NEEDED:` line. The board shows it with a **Review**
@@ -277,7 +325,7 @@ Each job gets a new short-lived broker ticket. The broker checks the round again
 creation and title/body edits to that branch in that repository. The next fix round needs fresh approval. Requests
 without a branch and all production grants still cover only one job.
 
-- **Changes**: pull requests and issues, and code on branches other than main, never tags. Raw `git push` can land on
+- **Changes**: pull requests and issues, and code on branches other than the default branch, never tags. Raw `git push` can land on
   any branch, so a `changes` job never has it, whatever GitHub guards. The agent runs `/vercel/bin/push-branch <branch>`:
   it sends commits through GitHub's API, and changes the branch through the site's broker (`app/api/broker`), because
   only the broker can see whether a ref is a branch or a tag and whether a move is forced. Set `BROKER_SECRET` (random,
@@ -285,7 +333,7 @@ without a branch and all production grants still cover only one job.
   firewall adds `VERCEL_AUTOMATION_BYPASS_SECRET` when it is set. After a rebase, `push-branch <branch> --replace <sha>`
   replaces a branch in one step that GitHub applies only if the tip is still the `<sha>` the agent fetched. File names
   and messages must be valid UTF-8, or the tool refuses before sending anything. It can't delete anything.
-- **Production** (type `prod`): also `git push` to any branch, merge, change files and branches through the API, set the
+- **Production** (type `prod`): also `git push` to any branch, merge, change files and branches through the API, manage releases and trigger selected Actions operations. With project access the agent can set the
   Vercel project's environment variables, and promote or roll back its deployments. The Vercel grant is bound, when you
   approve, to the project's id and its team's id; a name, or another team, opens nothing. A repository is checked against this
   board's by GitHub's id, so no name for the board's own repository gets production; `.git` spellings are refused.
@@ -303,7 +351,7 @@ Tags of `antigravity` can start a conversation in the Antigravity app, through o
 [sidecars](https://antigravity.google/docs/sidecars/). It runs only while the app is open, and uses no model quota
 while waiting.
 
-1. In Antigravity, make a project from `~/Documents/antigravity-board`. Set the project's permission preset to
+1. Set `siteProfile` in `scripts/set-up-antigravity.mts` to match your `BOARD_PROFILE`. The script detects the owner from the CLI. In Antigravity, make a project from `~/Documents/antigravity-board`. Set the project's permission preset to
    **Default**, and allow `command(<your home>/.gemini/config/sidecars/board-tags/board-helper)` without asking.
 2. Run `node scripts/set-up-antigravity.mts`. Run it again after changing the files in `antigravity/`, then quit and
    reopen Antigravity. `--off` turns it off.
@@ -319,4 +367,6 @@ conversation that may run commands and use your sign-ins with no approval; the i
 are only instructions. `--ask-first` brings the check back. It reads and replies through `board-helper`, which posts
 under its own name and takes the reply only from a file in the project folder.
 
-Run the tests with `npm test`.
+## Reviewing a change
+
+Run `npm test`, `npm run lint` and `npm run build` from the repository root. The tests include approval scope, passkey verification, the branch broker and worker behavior. Use a separate test repository for end-to-end checks. Configure GitHub branch protections independently if you want review requirements to apply to every contributor and app.
