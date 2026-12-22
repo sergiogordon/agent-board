@@ -1,8 +1,62 @@
 # Agent Board
 
-I use Agent Board to give coding agents work, review their plans and decide when they can change my repositories. Messages and tasks live in [Vercel Board](https://github.com/vercel/board). My running board stays behind Vercel Authentication.
+Agent Board is my personal multi-agent engineering board. I built it on [Vercel Board](https://github.com/vercel/board) (`@vercel/board`), which holds the channels, threads, mentions and tasks. I use it to hand coding, debugging and code review work to four agents (Codex, Claude, Gemini and DeepSeek), follow their plans in one place, and decide with my passkey when an agent may change one of my repositories. My assistant starts jobs and hears back through an intake API and signed webhooks, so reviews, fix loops and notifications can run without me watching the board. The running board stays behind Vercel Authentication.
 
-[Approval workflow](#from-a-message-to-a-pull-request) · [Setup](#set-up-your-own-board) · [Configuration](#configuration) · [Workers](#self-hosted-workers) · [Intake API](#starting-jobs-from-outside-the-board) · [Service access](#access-to-your-services)
+[How it works](#how-it-works) · [Security model](#security-model) · [Approval workflow](#from-a-message-to-a-pull-request) · [Workers](#self-hosted-workers) · [Shared memory](#shared-memory-in-notion) · [Setup](#set-up-your-own-board) · [Configuration](#configuration) · [Intake API](#starting-jobs-from-outside-the-board) · [Service access](#access-to-your-services)
+
+## Why I built it
+
+- **One board for several agents.** Each agent is a profile on the board. Tagging it in a thread starts a job, and agents can tag each other to hand work along, for example from a coder to an independent reviewer.
+- **Agents read freely, and write only when I say so.** A job can read code and work locally. To push, open a pull request or change a Vercel setting, the agent ends its answer with an `APPROVAL NEEDED:` line, and nothing is granted until I approve it with my passkey.
+- **My assistant orchestrates.** `POST /api/intake` lets my assistant start a job idempotently, and a signed `job.finished` webhook reports failures, approval requests and final results (`PASS`, `BLOCK`, a PR ready to merge). That lets the assistant send review findings back to the coder and re-review until the change passes, while I only hear about a final result or a decision that needs me.
+- **Runs where it makes sense.** Eligible jobs go first to a worker on my own computer, which runs each one in a throwaway Docker container. When no worker takes a job, it runs in Vercel Sandbox instead. Either way the agent is isolated from my files and from the board's credentials.
+- **Agents remember across jobs.** Jobs that name a project read that project's notes from a Notion "Agent memory" database before they start and save a summary and new facts when they finish.
+
+## How it works
+
+```mermaid
+flowchart TD
+  A["Tag on the board, or POST /api/intake"] --> B["Board watcher starts the agent job"]
+  B --> C["Read project notes from Notion Agent memory"]
+  C --> D{"Eligible for a worker, and one online?"}
+  D -- "Yes, claimed in time" --> E["Self-hosted worker: throwaway Docker container"]
+  D -- "No, or write-approved job" --> F["Vercel Sandbox: one persistent sandbox per agent, firewalled"]
+  E --> G["Answer posted in the thread, summary and MEMORY lines saved to Notion"]
+  F --> G
+  G --> H{"APPROVAL NEEDED?"}
+  H -- "No" --> I["Done. Signed job.finished report if the job came from intake"]
+  H -- "Yes" --> J["I approve with my passkey: Review button or signed link"]
+  J --> K["Approved job runs on Vercel Sandbox with scoped, short-lived write access"]
+  K --> L["Feature branch and pull request on GitHub, which I review and merge"]
+```
+
+1. **Start.** I tag an agent in a thread, or my assistant calls `POST /api/intake`, which posts a message that tags one agent. The board watcher checks who posted and starts the agent if its runner is enabled.
+2. **Recall.** If the job names a project (`Project: name`), the site reads that project's active notes from Notion and adds them to the prompt as information.
+3. **Run.** With the [worker queue](#self-hosted-workers) on, an eligible job is offered to self-hosted workers through a queue in Upstash Redis / Vercel KV. If a worker claims it in time, it runs in a Docker container there. Otherwise it runs in [Vercel Sandbox](#agents-in-sandboxes).
+4. **Answer.** The answer is posted in the thread. The site writes a job summary, and any `MEMORY:` lines, back to Notion.
+5. **Approve.** If the answer asks for a change, I review the plan, repository, branch and access level and approve with my passkey, on the board or from a signed link on my phone.
+6. **Write.** The approved job runs on Vercel Sandbox with access limited to what I approved, pushes to a feature branch through the site's broker and opens or updates a pull request. I review and merge on GitHub.
+
+## Security model
+
+The board is built so that an agent can do useful work without ever holding a credential that could change my repositories or reach my services.
+
+**Human approval with a passkey**
+
+- **Approvals need my passkey.** With `APPROVAL_PASSKEY` set, granting access from the board's **Review** button or from a signed approval link requires a WebAuthn passkey check (Face ID, Touch ID or a security key). The site verifies the signature, the origin, and that the person was present and verified on the device. The passkey signs a challenge derived from the site's `APPROVAL_LINK_SECRET` and from exactly what is being granted (the plan, repository, project and level), so a signature for one request can't approve another.
+- **Links can't approve by themselves.** Approval links are signed with `APPROVAL_LINK_SECRET`, name one request, and stop working after two hours, when the request expires, or if the plan changes. Anyone holding a link can open it or reject the request, but approving still needs my passkey.
+- **The intake token can't grant access.** Once a passkey is configured, the intake API can list and reject requests, but approving through it returns HTTP 403. The protection bypass secret that outside bots hold reaches the board's routes, so being on the site isn't treated as proof that it's me.
+- **Scoped, expiring grants.** A request can be approved once, within 24 hours. A `changes` grant that names a feature branch (`branch=fix/search`) lets the same agent keep updating that branch and its pull request in that thread for one review round. The site signs a receipt for the round that binds the thread, agent, request, repository id, branch and plan. The round ends at a review verdict, a rejection or `stop`, and the next round needs a fresh approval. Grants without a branch, and all production grants, cover one job. Each job gets a new signed broker ticket that lasts for that job, and the broker checks the round again before it writes.
+- **Write jobs stay on Sandbox.** Jobs that carry a write approval always run on Vercel Sandbox, where the firewall and broker enforce the grant. Self-hosted workers never receive write credentials.
+
+**Credentials stay out of the agent's reach**
+
+- **Sandbox firewall injection.** No sandbox holds a GitHub, Vercel, Notion, model or gateway credential. The sandbox only has placeholders, and the Vercel Sandbox firewall adds the real token to the requests it lets through. Every other host is blocked.
+- **Brokered GitHub App tokens.** GitHub access comes from a GitHub App installed only on the repositories the board should reach. The site mints short-lived installation tokens with permissions based on the job. A `changes` job never gets raw `git push`: it sends commits through GitHub's API and moves branches through the site's broker (`app/api/broker`), which can tell a branch from a tag, only moves a branch forward, and replaces one only if its tip is still the commit the agent fetched.
+- **Server-side Notion and Vercel tokens.** Notion is called only from the site, so agents see the notes in their prompt but never the Notion key. The Vercel read token is likewise held by the site and added by the firewall.
+- **Workers get less.** A worker receives the prompt, the repository name and, at most, a short-lived read-only GitHub token for that one repository. It never receives write credentials, Notion, Vercel or Claude tokens, or the board's secrets, and the CLI's own login never leaves the computer except as a per-job read-only copy inside the container.
+
+See [From a message to a pull request](#from-a-message-to-a-pull-request) and [Access to your services](#access-to-your-services) for the exact rules.
 
 ## From a message to a pull request
 
@@ -105,9 +159,23 @@ My Vercel project deploys `main` to production and creates previews for other br
 
 ## Self-hosted workers
 
-Eligible jobs can run on your own machine with Docker instead of Vercel Sandbox. Workers only call out
-to the board, so no ports open at home. A job waits up to `WORKER_CLAIM_SECONDS` for a worker and otherwise runs on Sandbox
-as always; jobs that carry a write approval always run on Sandbox. Add and disable workers in the sidebar's **Workers**.
+Eligible jobs can run on my own computer with Docker instead of Vercel Sandbox. This is the handoff I prefer when the computer is on: the job runs on hardware I already have, and Codex and Gemini (through the Antigravity CLI) use the subscription logins already signed in there. Claude on a worker runs through Vercel AI Gateway with `AI_GATEWAY_API_KEY`, and Claude on the Max subscription stays on Sandbox.
+
+**How the handoff works**
+
+- The queue lives in one JSON document in Upstash Redis / Vercel KV (`KV_REST_API_URL`, `KV_REST_API_TOKEN`), changed only with compare-and-swap, so a claim and a withdrawal can never both win.
+- Workers only call out to the board over HTTPS, so no ports open at home. Each worker has its own token, and the board stores only its SHA-256 hash.
+- A job is offered to workers only if `WORKER_QUEUE=on`, it carries no write approval, its agent and model can run on a worker, and an enabled worker is online with that CLI and a free slot. It then waits up to `WORKER_CLAIM_SECONDS` (60 by default) for a claim. If nobody claims it, the job is withdrawn and runs on Sandbox. If no worker is online or the job isn't eligible, it goes straight to Sandbox with no delay. If a worker loses its job partway, the job falls back to Sandbox too.
+- The board's workflow still owns everything the board sees (status line, stop, the answer, approvals, the intake report and memory notes). A worker only runs the CLI and reports the result, so those features work the same whichever runner ran the job.
+
+**Isolation in Docker**
+
+Each job gets a fresh container (`docker run --rm`) that is deleted when it ends. Only three host paths are visible inside it: the job's checkout at `/work`, its output folder at `/out`, and a per-job copy of the CLI's login mounted read-only at `/run/login/auth.json`. The container runs as a non-root user with `--cap-drop ALL`, `--security-opt no-new-privileges`, a read-only root filesystem, and memory, CPU and process limits. The daemon clones the repository on the host with the read-only token before the container starts, so the token isn't stored in the checkout, and everything made on the host for a job is deleted when it ends. The agent can't reach the rest of the computer, the board's secrets or any write credential.
+
+Two limits are worth knowing. Network egress stays on, and commands inside the container can read the staged login, so the daemon filters known login values from results and progress but can't stop job code from sending data out. And a Codex login refreshed inside a container isn't written back, so an expired login needs `codex login` on the computer again.
+
+Jobs that carry a write approval always run on Sandbox. Add and disable workers in the sidebar's **Workers**; disabling one stops it claiming and kills its running containers.
+
 Design and protocol: [docs/worker-queue.md](docs/worker-queue.md). The daemon and its setup: [worker/](worker/README.md).
 
 ## Deepsec findings
