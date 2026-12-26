@@ -7,7 +7,7 @@
 import { createHash, randomBytes } from "node:crypto";
 
 /** A worker is online when it was heard from this recently. */
-export const ONLINE_SECONDS = 45;
+export const ONLINE_SECONDS = 90;
 /** How long a claim lasts without a heartbeat from the worker that holds it. */
 export const LEASE_SECONDS = 90;
 /** How often a worker heartbeats, told to it at registration. */
@@ -147,8 +147,8 @@ export function claimNext(state: State, workerId: string, now: number, claim: st
   sweep(state, now);
   const worker = state.workers[workerId];
   if (!worker) return null;
-  // A long-polling worker asks every few seconds; only a stale mark is rewritten, so polling doesn't write the store each time.
-  if (worker.lastSeen === null || now - worker.lastSeen >= 10_000) worker.lastSeen = now;
+  // Idle claims replace heartbeats. At a 25s cadence, refresh presence every other claim.
+  if (worker.lastSeen === null || now - worker.lastSeen >= 30_000) worker.lastSeen = now;
   if (worker.disabled || running(state, workerId).length >= worker.maxJobs) return null;
   const next = Object.values(state.jobs)
     .filter((job) => job.status === "queued" && worker.agents.includes(job.agent) && (!job.model || supportsModel))

@@ -1,6 +1,8 @@
+import { Worker } from "../worker/src/loop.mts";
+import type { Registered } from "../worker/src/api.mts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { enqueue, requestStop } from "../lib/queue.ts";
+import { anyEligible, enqueue, requestStop } from "../lib/queue.ts";
 import { memoryStore } from "../lib/queue-store.ts";
 import { createWorker, handleWorker, removeWorkerById, setWorkerDisabled, workersView, type Deps } from "../lib/worker-api.ts";
 
@@ -101,16 +103,21 @@ test("a job with no repository gets no token, and a token that can't be minted j
   assert.equal(got.job.readToken, undefined);
 });
 
-test("a long poll picks up a job that arrives while it waits", async () => {
+test("a job offered during the hold is picked up on the next claim", async () => {
   const s = setup();
   const w = await worker(s);
   let polls = 0;
   const sleep = s.deps.sleep;
   s.deps.sleep = async (ms) => {
+    polls++;
+    await queue(s);
     await sleep(ms);
-    if (++polls === 2) await queue(s);
   };
-  const out = await call(s.deps, "claim", w.token, { wait: 20 });
+  const start = s.now();
+  assert.equal((await call(s.deps, "claim", w.token, { wait: 60 })).body.job, null);
+  assert.equal(polls, 1);
+  assert.equal(s.now() - start, 25_000);
+  const out = await call(s.deps, "claim", w.token, { wait: 25 });
   assert.equal((out.body as { job: { id: string } }).job.id, "j1");
 });
 
@@ -119,7 +126,8 @@ test("a disabled worker claims nothing and is told it is disabled", async () => 
   const w = await worker(s);
   await queue(s);
   await setWorkerDisabled(s.deps, w.id, true);
-  assert.deepEqual((await call(s.deps, "claim", w.token, { wait: 0 })).body, { job: null, disabled: true });
+  s.deps.sleep = async () => assert.fail("disabled claims must return immediately");
+  assert.deepEqual((await call(s.deps, "claim", w.token, { wait: 25 })).body, { job: null, disabled: true });
   assert.equal((await call(s.deps, "heartbeat", w.token, { running: [] })).body.disabled, true);
 });
 
@@ -199,9 +207,9 @@ test("admin: the view shows online state, running jobs and last heartbeat; remov
   assert.equal(row.online, true);
   assert.equal(row.jobs.length, 1);
   assert.equal(row.jobs[0].id, "j1");
-  s.tick(60_000);
+  s.tick(90_000);
   [row] = await workersView(s.deps);
-  assert.equal(row.online, false, "no heartbeat for a minute");
+  assert.equal(row.online, false, "no contact for 90 seconds");
   await removeWorkerById(s.deps, w.id);
   assert.equal((await call(s.deps, "heartbeat", w.token, { running: [] })).status, 401);
   assert.equal(s.store.state.jobs.j1.status, "queued");
@@ -226,4 +234,67 @@ test("token issuance time consumes both execution budget and claim lease", async
   const job = out.body.job as { seconds: number; leaseSeconds: number };
   assert.equal(job.seconds, 1780);
   assert.equal(job.leaseSeconds, 70);
+});
+
+test("one idle worker stays online under 400 Redis commands per hour", async (t) => {
+  const s = setup();
+  const w = await worker(s);
+  const abort = new AbortController();
+  const wakeups: { at: number; wake: () => void }[] = [];
+  const sleep = (ms: number) => new Promise<void>((wake) => wakeups.push({ at: s.now() + ms, wake }));
+  s.deps.sleep = sleep;
+  let reads = 0, writes = 0, beats = 0;
+  s.deps.store = {
+    async update(change) {
+      reads++;
+      const before = JSON.stringify(s.store.state);
+      const result = change(s.store.state);
+      if (JSON.stringify(s.store.state) !== before) writes++;
+      return result;
+    },
+  };
+  const daemon = new Worker({
+    config: { name: "pc", agents: ["codex"], maxJobs: 1 },
+    now: s.now, sleep, log: () => {},
+    runner: { start: () => assert.fail("idle") },
+    client: {
+      async register(info) {
+        const response = await call(s.deps, "register", w.token, info);
+        reads = writes = 0; // Exclude one-time registration.
+        return response.body as Registered;
+      },
+      async heartbeat(running) {
+        beats++;
+        return (await call(s.deps, "heartbeat", w.token, { running })).body as { disabled: boolean; stop: string[] };
+      },
+      async claim(wait) {
+        const response = await call(s.deps, "claim", w.token, { wait });
+        assert.equal(response.body.job, null);
+        return { job: null };
+      },
+      progress: async () => assert.fail("idle"),
+      finish: async () => assert.fail("idle"),
+    },
+  });
+  const end = s.now() + 3_600_000;
+  const run = daemon.run(abort.signal);
+  for (;;) {
+    await new Promise((resolve) => setImmediate(resolve));
+    const next = Math.min(...wakeups.map(({ at }) => at));
+    assert.ok(Number.isFinite(next));
+    s.tick(Math.min(end, next) - s.now());
+    assert.ok(anyEligible(s.store.state, "codex", s.now()));
+    if (next >= end) break;
+    for (const entry of wakeups.filter(({ at }) => at === next)) {
+      wakeups.splice(wakeups.indexOf(entry), 1);
+      entry.wake();
+    }
+  }
+  const commands = reads + 3 * writes; // GET plus EVAL and its internal GET/SET.
+  t.diagnostic(JSON.stringify({ reads, writes, beats, commands }));
+  abort.abort();
+  for (const entry of wakeups) entry.wake();
+  await run;
+  assert.equal(beats, 0);
+  assert.ok(commands <= 400);
 });

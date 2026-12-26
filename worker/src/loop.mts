@@ -50,7 +50,7 @@ export class Worker {
     if (agents.length !== config.agents.length) log("Antigravity login unavailable; omitting it from worker capabilities.");
     if (!agents.length) throw new Error("No ready worker agents to advertise.");
     const info = await client.register({ name: config.name, version: this.d.version, agents, maxJobs: config.maxJobs });
-    this.heartbeatSeconds = info.heartbeatSeconds || 15;
+    this.heartbeatSeconds = Math.min(15, info.heartbeatSeconds || 15);
     log(`registered as ${info.worker}; heartbeat every ${this.heartbeatSeconds}s`);
   }
 
@@ -90,12 +90,20 @@ export class Worker {
     if (this.disabled || this.stopping || this.jobs.size >= this.d.config.maxJobs) return false;
     try {
       const sentAt = this.d.now();
-      const { job } = await this.d.client.claim(LONG_POLL, signal);
-      if (!job) return false;
+      const { job, disabled } = await this.d.client.claim(LONG_POLL, signal);
+      if (disabled) {
+        this.disabled = true;
+        for (const each of this.jobs.values()) this.drop(each, "worker disabled");
+      }
+      if (!job || this.disabled || this.stopping || signal?.aborted) return false;
       // Conservatively include transit/long-poll time in the execution budget.
       this.begin({ ...job, seconds: Math.max(0, job.seconds - (this.d.now() - sentAt) / 1000) }, sentAt);
       return true;
     } catch (error) {
+      if (error instanceof ApiError && error.denied) {
+        this.disabled = true;
+        for (const each of this.jobs.values()) this.drop(each, "token refused");
+      }
       if (!this.stopping) this.d.log(`claim failed: ${error instanceof Error ? error.message : "unknown error"}`);
       await this.d.sleep(5000);
       return false;
@@ -164,8 +172,13 @@ export class Worker {
   async run(signal: AbortSignal) {
     await this.register();
     const beat = (async () => {
+      let nextCheck = 0;
       while (!signal.aborted) {
-        await this.heartbeatOnce();
+        // Idle claims refresh presence. Disabled workers have to check for re-enablement.
+        if (this.jobs.size || (this.disabled && this.d.now() >= nextCheck)) {
+          await this.heartbeatOnce();
+          nextCheck = this.d.now() + 45_000;
+        }
         await this.d.sleep(this.heartbeatSeconds * 1000);
       }
     })();
