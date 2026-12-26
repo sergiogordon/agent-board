@@ -11,7 +11,7 @@ import type { Handle, Result, Runner } from "../src/runner.mts";
 
 const job = (id: string): Claimed => ({ id, claim: `c-${id}`, agent: "codex", prompt: "p", seconds: 1800, leaseSeconds: 90 });
 
-function setup(over: { maxJobs?: number; queue?: Claimed[]; beat?: () => Promise<{ disabled: boolean; stop: string[] }> } = {}) {
+function setup(over: { sleep?: (ms: number) => Promise<void>; maxJobs?: number; queue?: Claimed[]; beat?: () => Promise<{ disabled: boolean; stop: string[] }> } = {}) {
   const calls: string[] = [];
   const queue = [...(over.queue ?? [])];
   const handles = new Map<string, { resolve(r: Result): void; killed: boolean; progress: (t: string) => void }>();
@@ -36,8 +36,8 @@ function setup(over: { maxJobs?: number; queue?: Claimed[]; beat?: () => Promise
   const logs: string[] = [];
   const timers = new Map<number, { at: number; fn: () => void }>();
   let timerId = 0;
-  const worker = new Worker({ config: { name: "pc", agents: ["codex"], maxJobs: over.maxJobs ?? 1 }, client, runner, log: (m) => logs.push(m), now: () => time, timer: ((fn: () => void, ms: number) => { const id = ++timerId; timers.set(id, { at: time + ms, fn }); return id; }) as unknown as typeof setTimeout, clearTimer: ((id: number) => { timers.delete(id); }) as unknown as typeof clearTimeout, sleep: async () => {} });
-  return { worker, calls, handles, logs, tick: (ms: number) => { time += ms; for (const [id, timer] of timers) if (timer.at <= time) { timers.delete(id); timer.fn(); } } };
+  const worker = new Worker({ config: { name: "pc", agents: ["codex"], maxJobs: over.maxJobs ?? 1 }, client, runner, log: (m) => logs.push(m), now: () => time, timer: ((fn: () => void, ms: number) => { const id = ++timerId; timers.set(id, { at: time + ms, fn }); return id; }) as unknown as typeof setTimeout, clearTimer: ((id: number) => { timers.delete(id); }) as unknown as typeof clearTimeout, sleep: over.sleep ?? (async () => {}) });
+  return { worker, client, calls, handles, logs, tick: (ms: number) => { time += ms; for (const [id, timer] of timers) if (timer.at <= time) { timers.delete(id); timer.fn(); } } };
 }
 const settle = () => new Promise((r) => setImmediate(r));
 
@@ -182,4 +182,54 @@ test("successful heartbeat renews local lease, failed renewals cannot extend it"
   s.tick(60_000);
   await settle();
   assert.equal(s.handles.get("a")!.killed, true);
+});
+
+test("a disabled claim pauses requests until a heartbeat confirms re-enablement", async () => {
+  const s = setup();
+  let claims = 0;
+  s.client.claim = async () => {
+    claims++;
+    return { job: null, disabled: true };
+  };
+  await s.worker.claimOnce();
+  assert.equal(s.worker.disabled, true);
+  await s.worker.claimOnce();
+  assert.equal(claims, 1);
+  await s.worker.heartbeatOnce();
+  assert.equal(s.worker.disabled, false);
+  await s.worker.claimOnce();
+  assert.equal(claims, 2);
+});
+
+test("a delayed claim cannot start a job after a disabling heartbeat", async () => {
+  const s = setup({ beat: async () => ({ disabled: true, stop: [] }) });
+  s.client.claim = async () => {
+    await s.worker.heartbeatOnce();
+    return { job: job("late") };
+  };
+  assert.equal(await s.worker.claimOnce(), false);
+  assert.equal(s.handles.size, 0);
+});
+
+test("the first active heartbeat sends the claim within 15 seconds of leaving idle", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const abort = new AbortController();
+  const s = setup({ queue: [job("a")], sleep: (ms) => new Promise((done) => setTimeout(done, ms)) });
+  const beats: { job: string; claim: string }[][] = [];
+  s.client.heartbeat = async (running) => {
+    beats.push(running);
+    return { disabled: true, stop: [] };
+  };
+  const run = s.worker.run(abort.signal);
+  await settle();
+  assert.equal(beats.length, 0);
+  t.mock.timers.tick(15_000);
+  await settle();
+  assert.deepEqual(beats, [[{ job: "a", claim: "c-a" }]]);
+  assert.ok(s.handles.get("a")!.killed);
+  abort.abort();
+  t.mock.timers.tick(15_000);
+  await settle();
+  t.mock.timers.tick(5000);
+  await run;
 });

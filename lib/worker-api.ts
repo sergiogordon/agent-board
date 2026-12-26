@@ -13,6 +13,7 @@ import {
   LEASE_SECONDS,
   online,
   type Outcome,
+  type State,
   progress,
   PROGRESS_MAX,
   type QueuedJob,
@@ -32,8 +33,6 @@ export const MAX_WORKERS = 10;
 const MAX_ANSWER = 60_000;
 const MAX_PROBLEM = 600;
 const MAX_WAIT = 25;
-/** How often a long poll looks again. Each look reads the store, so this is a cost knob. */
-const POLL_MS = 4000;
 
 export type Deps = {
   store: QueueStore;
@@ -83,12 +82,21 @@ async function handOver(deps: Deps, job: QueuedJob) {
   return { id: job.id, claim: job.claim, agent: job.agent, ...(job.model ? { model: job.model } : {}), prompt: job.prompt, ...(job.repo ? { repo: job.repo } : {}), ...(readToken ? { readToken } : {}), seconds, leaseSeconds };
 }
 
-export async function handleWorker(deps: Deps, call: { op: string; token: string | null; body: unknown; job?: string }): Promise<Reply> {
+type WorkerCall = { op: string; token: string | null; body: unknown; job?: string };
+
+export async function handleWorker(deps: Deps, call: WorkerCall): Promise<Reply> {
   if (!call.token) return refused();
   const hash = hashToken(call.token);
-  const known = await deps.store.update((state) => workerFor(state, hash)?.id ?? null);
-  if (!known) return refused();
-  const id: string = known;
+  const claimId = call.op === "claim" ? deps.id() : "";
+  const result = await deps.store.update((state) => {
+    const worker = workerFor(state, hash);
+    return worker ? applyCall(state, worker.id, deps, call, claimId) : refused();
+  });
+  // A CAS retry must never repeat an external side effect or sleep inside the update.
+  return typeof result === "function" ? result() : result;
+}
+
+function applyCall(state: State, id: string, deps: Deps, call: WorkerCall, claimId: string): Reply | (() => Promise<Reply>) {
   const body = object(call.body);
 
   switch (call.op) {
@@ -99,42 +107,45 @@ export async function handleWorker(deps: Deps, call: { op: string; token: string
       const maxJobs = body.maxJobs;
       if (!agents || version === null || name === null) return bad("Send agents, version and maxJobs.");
       if (typeof maxJobs !== "number" || !Number.isInteger(maxJobs) || maxJobs < 1 || maxJobs > 8) return bad("maxJobs must be 1 to 8.");
-      await deps.store.update((state) => registerWorker(state, id, { version, agents, maxJobs }, deps.now()));
+      registerWorker(state, id, { version, agents, maxJobs }, deps.now());
       return reply(200, { worker: id, claimSeconds: claimSeconds(process.env), leaseSeconds: LEASE_SECONDS, heartbeatSeconds: HEARTBEAT_SECONDS });
     }
     case "heartbeat": {
       const running = jobsOf(body.running ?? []);
       if (!running) return bad("running must be a list of { job, claim }.");
-      const beat = await deps.store.update((state) => heartbeat(state, id, running, deps.now()));
+      const beat = heartbeat(state, id, running, deps.now());
       return reply(200, beat);
     }
     case "claim": {
-      const wait = typeof body.wait === "number" && body.wait >= 0 ? Math.min(MAX_WAIT, body.wait) : 0;
-      const until = deps.now() + wait * 1000;
-      for (;;) {
-        const claimId = deps.id();
-        const result = await deps.store.update((state) => {
-          const worker = state.workers[id];
-          const job = claimNext(state, id, deps.now(), claimId, body.supportsModel === true);
-          return { disabled: Boolean(worker?.disabled), job: job ? { ...job } : null };
-        });
-        if (result.job) return reply(200, { job: await handOver(deps, result.job) });
-        if (result.disabled || deps.now() + POLL_MS > until) return reply(200, { job: null, disabled: result.disabled });
-        await deps.sleep(POLL_MS);
+      const job = claimNext(state, id, deps.now(), claimId, body.supportsModel === true);
+      if (job) {
+        const claimed = { ...job };
+        return async () => reply(200, { job: await handOver(deps, claimed) });
       }
+      const disabled = state.workers[id].disabled;
+      // Leave time for the next request to pick up an offer made during this hold.
+      const wait = typeof body.wait === "number" ? Math.min(MAX_WAIT, claimSeconds(process.env) / 2, body.wait) : 0;
+      return async () => {
+        if (!disabled && wait > 0) await deps.sleep(wait * 1000);
+        return reply(200, { job: null, disabled });
+      };
     }
     case "progress": {
       const claim = text(body.claim, 200);
       const line = text(body.text, 2000);
       if (!call.job || claim === null || line === null) return bad("Send claim and text.");
-      const out = await deps.store.update((state) => {
-        const verdict = progress(state, call.job!, claim, redact(line).replace(/\s+/g, " ").trim().slice(0, PROGRESS_MAX), deps.now(), id);
-        const job = state.jobs[call.job!];
-        return { verdict, job: job ? { id: job.id, agent: job.agent, model: job.model, statusLine: job.statusLine, text: job.progress ?? "" } : null, who: state.workers[id]?.name ?? "a worker" };
-      });
-      if (out.verdict === "claim_lost") return lost();
-      if (out.verdict === "unknown" || !out.job) return reply(404, { error: "No such job." });
-      if (out.verdict === "post") await deps.post(out.job, `${out.job.agent} · ${out.job.model || "CLI default"} · ${out.who} — ${out.job.text}\nReply "stop" to end this.`).catch(() => {});
+      const verdict = progress(state, call.job, claim, redact(line).replace(/\s+/g, " ").trim().slice(0, PROGRESS_MAX), deps.now(), id);
+      const job = state.jobs[call.job];
+      if (verdict === "claim_lost") return lost();
+      if (verdict === "unknown" || !job) return reply(404, { error: "No such job." });
+      if (verdict === "post") {
+        const target = { id: job.id, agent: job.agent, statusLine: job.statusLine };
+        const message = `${job.agent} · ${job.model || "CLI default"} · ${state.workers[id].name} — ${job.progress ?? ""}\nReply "stop" to end this.`;
+        return async () => {
+          await deps.post(target, message).catch(() => {});
+          return reply(200, { ok: true });
+        };
+      }
       return reply(200, { ok: true });
     }
     case "finish": {
@@ -144,7 +155,7 @@ export async function handleWorker(deps: Deps, call: { op: string; token: string
       const answer = body.answer === undefined ? "" : text(body.answer, MAX_ANSWER);
       const problem = body.problem === undefined ? "" : text(body.problem, MAX_PROBLEM);
       if (answer === null || problem === null) return bad("The answer or problem is too long.");
-      const verdict = await deps.store.update((state) => finish(state, call.job!, claim, { outcome: outcome as Outcome, answer: redact(answer), problem: redact(problem) }, deps.now(), id));
+      const verdict = finish(state, call.job, claim, { outcome: outcome as Outcome, answer: redact(answer), problem: redact(problem) }, deps.now(), id);
       if (verdict === "claim_lost") return lost();
       if (verdict === "unknown") return reply(404, { error: "No such job." });
       return reply(200, { ok: true });

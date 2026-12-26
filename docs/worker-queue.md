@@ -28,7 +28,7 @@ A job is **eligible** for a worker only when all hold:
 2. The job has **no approval grant**. Approved (write) jobs use the firewall-injected GitHub token, broker tickets and
    one-approval-per-job rules that only exist in Sandbox, so they always run there. Existing approval rules are
    untouched, and a worker never holds a GitHub write credential.
-3. At least one enabled worker is online (heartbeat within `ONLINE_SECONDS` = 45) with that CLI and a free slot.
+3. At least one enabled worker is online (registration, claim or heartbeat recorded within `ONLINE_SECONDS` = 90) with that CLI and a free slot.
 
 Otherwise the job goes straight to Sandbox with no delay. An eligible job is put in the queue and waits up to
 `WORKER_CLAIM_SECONDS` (default 60) for a claim. If nobody claims it, the workflow **withdraws** it atomically and runs
@@ -73,7 +73,7 @@ behind Vercel Authentication (same as intake). Unknown, malformed or disabled to
 | --- | --- |
 | `POST /api/worker/register` `{ name, version, agents: ["codex"], maxJobs }` | Declares capabilities; idempotent. Returns `{ worker: id, claimSeconds, leaseSeconds, heartbeatSeconds }`. |
 | `POST /api/worker/heartbeat` `{ running: [{ job, claim }] }` | Marks the worker online and **renews the lease** of each running job. Returns `{ disabled, stop: [jobIds] }`. If `disabled` or listed in `stop`, kill that container. |
-| `POST /api/worker/claim` `{ wait: 0..25, supportsModel: true }` | Long-poll. Returns `{ job: null }` or `{ job: { id, claim, agent, model?, prompt, repo?, readToken?, seconds, leaseSeconds } }`. Atomic: one worker wins; the job gets a lease. |
+| `POST /api/worker/claim` `{ wait: 0..25, supportsModel: true }` | Long-poll. Returns `{ job: null, disabled }` or `{ job: { id, claim, agent, model?, prompt, repo?, readToken?, seconds, leaseSeconds } }`. Atomic: one worker wins; the job gets a lease. |
 | `POST /api/worker/jobs/:id/progress` `{ claim, text }` | Short progress line; edits the job's status line (clipped, redacted, throttled). |
 | `POST /api/worker/jobs/:id/finish` `{ claim, outcome: "ok"\|"failed"\|"timeout"\|"stopped", answer?, problem? }` | Final result. Idempotent for the same claim. |
 
@@ -81,6 +81,11 @@ behind Vercel Authentication (same as intake). Unknown, malformed or disabled to
 was re-queued or given to someone else) is told `409 claim_lost` and must stop. Same fencing idea as board tasks.
 
 ### Lease and re-queue
+
+Each claim checks the queue once. An empty response waits up to 25 seconds or half the configured claim
+window, whichever is shorter. A job offered during that wait is picked up on the next request. Idle workers
+skip heartbeats and refresh `lastSeen` on claims when it is at least 30 seconds old (normally every 50 seconds).
+Disabled claims return immediately. While disabled and idle, the daemon checks for re-enablement every 45 seconds.
 
 A claim holds a lease of `leaseSeconds` (90). Heartbeats every 15 s renew it. If the lease passes with no renewal the
 job is **re-queued** (back to `queued`, `attempts + 1`) by whichever call touches the store next, and the workflow's
@@ -144,7 +149,7 @@ Same daemon, same image, a different `worker.json` (name, token, `maxJobs`) and 
 
 ## Board UI
 
-Sidebar **Workers**: list with online/offline, name, CLIs, jobs running / max, last heartbeat; **Add worker** (shows the
+Sidebar **Workers**: list with online/offline, name, CLIs, jobs running / max, last contact; **Add worker** (shows the
 token once), **Disable/Enable**, **Remove**. Admin routes require a same-origin request, like other writes.
 
 ## Risks and open questions

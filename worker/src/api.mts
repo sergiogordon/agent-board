@@ -22,7 +22,7 @@ export class ApiError extends Error {
 export type Client = {
   register(info: { name: string; version: string; agents: string[]; maxJobs: number }): Promise<Registered>;
   heartbeat(running: { job: string; claim: string }[]): Promise<{ disabled: boolean; stop: string[] }>;
-  claim(wait: number, signal?: AbortSignal): Promise<{ job: Claimed | null }>;
+  claim(wait: number, signal?: AbortSignal): Promise<{ job: Claimed | null; disabled?: boolean }>;
   progress(job: string, claim: string, text: string): Promise<void>;
   finish(job: string, claim: string, result: { outcome: Outcome; answer?: string; problem?: string }): Promise<void>;
 };
